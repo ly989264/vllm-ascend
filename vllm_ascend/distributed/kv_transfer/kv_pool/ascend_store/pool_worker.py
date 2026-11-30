@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_compute_start_gate,
     reset_attention_compute_start_gate,
@@ -1258,9 +1259,10 @@ class KVPoolWorker:
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:
             return
-        for request in metadata.requests:
+        for request in pool_diag.each_in_task(metadata.requests, "load_submit" if self.load_async else "load", self.tp_rank):
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:  # load =0
+                pool_diag.outcome("missing_load_spec" if load_spec is None else "skipped")
                 logger.debug(
                     "KV pool worker skip get req=%s reason=%s",
                     request.req_id,
@@ -1292,6 +1294,7 @@ class KVPoolWorker:
                 self.kv_recv_thread.add_request(  # type: ignore[union-attr]
                     request,
                 )
+                pool_diag.outcome("submission_returned")
                 continue
 
             if self.tp_mismatch:
@@ -1349,6 +1352,7 @@ class KVPoolWorker:
                     size_list.append(size)
                     block_id_list.append(block_id)
             if not key_list:
+                pool_diag.outcome("no_task")
                 continue
             key_list_c = _circular_shift(key_list, self.tp_rank % len(key_list))
             addr_list_c = _circular_shift(addr_list, self.tp_rank % len(addr_list))
@@ -1363,7 +1367,7 @@ class KVPoolWorker:
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = pool_diag.get(self.m_store, key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -2331,6 +2335,7 @@ class KVPoolWorker:
         batch_size = self.layerwise_max_transfer_blocks if self.layerwise_max_transfer_blocks > 0 else max(1, len(keys))
         return [keys[start : start + batch_size] for start in range(0, len(keys), batch_size)]
 
+    @pool_diag.timed("lookup")
     def _filter_pool_existing_keys(self, keys: list[str]) -> list[str]:
         """Drop keys whose block is already readable in the pool.
 
@@ -2347,20 +2352,25 @@ class KVPoolWorker:
         Failing open (treat as missing) is intentional: an unreadable pool costs
         hits, while a bogus skip would cost the blocks themselves.
         """
+        pool_diag.add(candidate_keys=len(keys))
         if not keys:
             return []
         if not getattr(self.m_store, "requires_exists_before_put", True):
+            pool_diag.add(lookup_skipped_keys=len(keys))
             return keys
         exists = getattr(self.m_store, "exists", None)
         if not callable(exists):
             exists = getattr(self.m_store, "batch_is_exist", None)
         if not callable(exists):
+            pool_diag.add(lookup_skipped_keys=len(keys))
             return keys
 
         missing: list[str] = []
         for key_batch in self._layerwise_key_batches(keys):
             try:
                 states = exists(key_batch)
+                pool_diag.add(lookup_calls=1, lookup_keys=len(key_batch),
+                              lookup_hits=sum(int(state) == 1 for state in states))
                 if len(states) != len(key_batch):
                     raise RuntimeError(
                         "Block-key pool existence check returned unexpected number of states: "
@@ -2368,12 +2378,15 @@ class KVPoolWorker:
                     )
                 missing.extend(key for key, state in zip(key_batch, states, strict=True) if int(state) != 1)
             except Exception as exc:
+                pool_diag.add(lookup_failures=1)
                 logger.error(
                     "Block-key pool existence check failed keys=%d error=%s; treating all as missing",
                     len(key_batch),
                     exc,
                 )
                 missing.extend(key_batch)
+        pool_diag.add(missing_keys=len(missing), retained_keys=len(keys) - len(missing),
+                      all_hit_groups=int(bool(keys) and not missing))
         return missing
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
@@ -2452,10 +2465,13 @@ class KVPoolWorker:
         self._current_layerwise_request_ids.difference_update(req_ids)
         self._current_layerwise_last_chunk_req_ids.difference_update(req_ids)
 
+    @pool_diag.task("save_prepare")
+    @pool_diag.timed("prepare")
     def _prepare_layerwise_put_session(self, request: ReqMeta) -> None:
         request.save_block_keys = []
         request.save_last_block_key = None
         if not self._is_layerwise_save_owner() or not request.can_save:
+            pool_diag.outcome("skipped")
             return
 
         start_block = request.save_start_token // self.block_size
@@ -2481,11 +2497,13 @@ class KVPoolWorker:
             key_slots.append((request.save_last_block_key, None, request.partial_block_index))
 
         requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
+        pool_diag.add(candidate_keys=len(requested_keys))
         if not requested_keys:
             return
         with self._put_started_keys_lock:
             previously_started = set(requested_keys) & self._put_started_keys
             new_keys = [key for key in requested_keys if key not in self._put_started_keys]
+            pool_diag.add(inflight_keys=len(previously_started), missing_keys=len(new_keys))
 
         started = set(previously_started)
         if new_keys:
@@ -2515,6 +2533,8 @@ class KVPoolWorker:
             ((key, block_index) for key, _, block_index in key_slots if key in started),
         )
 
+    @pool_diag.task("load_key_prepare")
+    @pool_diag.timed("build_key")
     def _prepare_layerwise_get_session(self, request: ReqMeta) -> list[tuple[str, int, int | None]]:
         request.load_block_keys = []
         request.load_last_block_key = None
@@ -2562,6 +2582,7 @@ class KVPoolWorker:
             key_slots.append((key, request.block_ids[block_index], block_index))
         return key_slots
 
+    @pool_diag.task("load_prepare")
     def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None]]) -> None:
         if not request_key_slots:
             return
@@ -2644,7 +2665,7 @@ class KVPoolWorker:
                         break
                 if first_task is None:
                     continue
-                shared = self.kv_send_thread.build_shared_data(first_task)
+                shared = pool_diag.in_task(pool_diag.capture(first_task, "save_prepare", self.tp_rank, queued=False), lambda: self.kv_send_thread.build_shared_data(first_task))
                 if shared is not None:
                     all_save_keys.extend(shared.save_keys)
                     for layer_id in range(self.num_layers):
@@ -2667,7 +2688,7 @@ class KVPoolWorker:
                     break
             if first_task is None:
                 return
-            cached = self.kv_send_thread.build_cached_process_tokens(first_task)
+            cached = pool_diag.in_task(pool_diag.capture(first_task, "save_key_prepare", self.tp_rank, queued=False), lambda: self.kv_send_thread.build_cached_process_tokens(first_task))
             if cached is not None:
                 for layer_id in range(self.num_layers):
                     for task in self.layer_save_tasks[layer_id]:
@@ -2691,7 +2712,7 @@ class KVPoolWorker:
                         break
                 if first_task is None:
                     continue
-                shared = self.kv_recv_thread.build_shared_data(first_task)
+                shared = pool_diag.in_task(pool_diag.capture(first_task, "load_prepare", self.tp_rank, queued=False), lambda: self.kv_recv_thread.build_shared_data(first_task))
                 if shared is not None:
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
@@ -2715,7 +2736,7 @@ class KVPoolWorker:
                     )
                     key = (task.use_key_major_ranges, ranges)
                     if key not in shared_by_ranges:
-                        shared = self.kv_recv_thread.build_shared_data(task)
+                        shared = pool_diag.in_task(pool_diag.capture(task, "load_prepare", self.tp_rank, queued=False), lambda: self.kv_recv_thread.build_shared_data(task))
                         if shared is not None:
                             # The builder reuses scratch arrays on the next
                             # call; retain each selection's own snapshot.
@@ -2821,7 +2842,7 @@ class KVPoolWorker:
             num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
         else:
             num_local = self.num_layers
-        self._wait_for_final_layer_save(num_local, self.kv_send_thread)
+        pool_diag.save_wait(pool_diag.take_deferred_save_snapshot(self), lambda: self._wait_for_final_layer_save(num_local, self.kv_send_thread))
 
     def process_layer_data(self, requests: list[ReqMeta]) -> None:
         self._masked_runs_cache.clear()
@@ -2861,6 +2882,7 @@ class KVPoolWorker:
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
         self._build_shared_load_data()
+        pool_diag.note_final_layers(self)
 
     def _check_hybrid_load_errors(self) -> None:
         # A hybrid block ID can belong to SWA, compressed KV or compressor
@@ -3071,8 +3093,9 @@ class KVPoolWorker:
                 # start of the NEXT step's start_load_kv, absorbing the send
                 # thread's tail latency into the inter-step scheduling gap.
                 self._pending_last_save_drain = True
+                pool_diag.defer_save_snapshot(self, connector_metadata)
             else:
-                self._wait_for_final_layer_save(num_local, send_thread)
+                pool_diag.save_wait(pool_diag.save_wait_snapshot(self, connector_metadata), lambda: self._wait_for_final_layer_save(num_local, send_thread))
         self.current_layer += 1
 
     def _wait_for_final_layer_save(self, num_local: int, send_thread: KVTransferThread) -> None:
@@ -3131,6 +3154,7 @@ class KVPoolWorker:
             send_thread.wait_for_requests_saved(released_req_ids)
         # Layerwise saves are already synchronized at each step's final layer.
 
+    @pool_diag.task("save_submit")
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
         current_event = None
         assert self.kv_send_thread is not None
@@ -3140,6 +3164,7 @@ class KVPoolWorker:
         for request in connector_metadata.requests:
             can_save = request.can_save
             if can_save is None or not can_save:
+                pool_diag.add(save_eligibility_unknown=int(can_save is None), save_skipped=int(can_save is False))
                 continue
             if current_event is None:
                 current_event = torch.npu.Event()
@@ -3149,13 +3174,15 @@ class KVPoolWorker:
             requests.append(request)
 
         if not requests:
+            pool_diag.outcome("no_task")
             return
 
         if not isinstance(send_thread, KVCacheStoreSendingThread):
             raise TypeError(
                 f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
             )
-        self._previous_save_batch = send_thread.add_save_batch(requests)
+        self._previous_save_batch = pool_diag.in_stage("queue_submission", lambda: send_thread.add_save_batch(requests))
+        pool_diag.outcome("submission_returned")
 
     def retrieve_layer(
         self,
@@ -3383,6 +3410,7 @@ class KVPoolWorker:
             block_hashes, block_ids, token_len, mask_num
         )
         if not keys:
+            pool_diag.outcome("no_task")
             return
         offset = self.tp_rank % len(keys)
         keys_c = keys[offset:] + keys[:offset]
@@ -3395,7 +3423,7 @@ class KVPoolWorker:
             keys_c[:3],
         )
         load_get_start = time.perf_counter()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        ret = pool_diag.get(self.m_store, keys_c, addrs_c, sizes_c)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,
@@ -3433,23 +3461,27 @@ class KVPoolWorker:
                 shard_size=self.pcp_size,
             )
             if not keys:
+                pool_diag.outcome("no_task")
                 return
+            pool_diag.add(candidate_keys=len(keys))
             exists_states = send_thread.lookup(keys)  # type: ignore[attr-defined]
             missing_indices = [i for i, exists in enumerate(exists_states) if not exists]
+            pool_diag.add(missing_keys=len(missing_indices), retained_keys=len(keys) - len(missing_indices))
             if not missing_indices:
+                pool_diag.add(all_hit_groups=1)
                 return
             keys = [keys[i] for i in missing_indices]
             addrs = [addrs[i] for i in missing_indices]
             sizes = [sizes[i] for i in missing_indices]
             if req_meta.current_event is not None:
-                req_meta.current_event.synchronize()
+                pool_diag.in_stage("sync", lambda: req_meta.current_event.synchronize())
             logger.debug(
                 "KV pool worker tp_mismatch put req=%s keys=%d sample_keys=%s",
                 req_id,
                 len(keys),
                 keys[:3],
             )
-            self.m_store.put(keys, addrs, sizes)
+            pool_diag.put(self.m_store, keys, addrs, sizes)
 
             if self.enable_kv_events:
                 event_block_size = (

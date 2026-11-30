@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
@@ -317,7 +318,7 @@ def _prepare_group_sessions(worker: KVPoolWorker, requests: list[ReqMeta]) -> di
     tracker = worker._layerwise_session_tracker
     worker._current_layerwise_request_ids = {request.req_id for request in requests}
     worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
-    for request in requests:
+    for request in pool_diag.each_in_task(requests, "session_prepare", worker.tp_rank):
         cached_tokens = request.save_start_token
         if request.load_spec is not None and request.load_spec.can_load:
             cached_tokens = request.load_spec.kvpool_cached_tokens
