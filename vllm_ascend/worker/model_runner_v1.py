@@ -238,6 +238,7 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataTaskProvider,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
+from vllm_ascend.worker import pd_device_timing
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.utils import (
     AscendKVBlockZeroer,
@@ -2224,6 +2225,7 @@ class NPUModelRunner(GPUModelRunner):
         return cut_tokens
 
     @torch.inference_mode()
+    @pd_device_timing.execution
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -2282,7 +2284,7 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
-        with record_function_or_nullcontext("prepare input"):
+        with record_function_or_nullcontext("prepare input"), pd_device_timing.stage(self, "prepare_inputs"):
             with self.synchronize_input_prep():
                 # Fix up prev_req_id_to_index for requests that were discarded
                 # in the previous sample_tokens step. If a request has
@@ -2387,6 +2389,7 @@ class NPUModelRunner(GPUModelRunner):
                     force_eager=self.model_config.enforce_eager,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
                 )
+                pd_device_timing.note_cudagraph_mode(self, cudagraph_stats, cudagraph_mode)
 
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
@@ -2630,8 +2633,9 @@ class NPUModelRunner(GPUModelRunner):
                     self._finalize_dump_data()
                     return output
 
-                sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                with pd_device_timing.stage(self, "lm_head"):
+                    sample_hidden_states = hidden_states[logits_indices]
+                    logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -2760,6 +2764,7 @@ class NPUModelRunner(GPUModelRunner):
         self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
 
     @torch.inference_mode()
+    @pd_device_timing.sample
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
@@ -2781,6 +2786,7 @@ class NPUModelRunner(GPUModelRunner):
             output.kv_connector_output = kv_connector_output
             return output
 
+        pd_device_timing.begin_sample(self)
         # Unpack ephemeral state.
         (
             scheduler_output,
@@ -2824,6 +2830,7 @@ class NPUModelRunner(GPUModelRunner):
             spec_decode_common_attn_metadata
         )
 
+        @pd_device_timing.staged_function(self, "draft")
         def propose_draft_token_ids(sampled_token_ids):
             if not input_fits_in_drafter:
                 self._skip_drafting(
@@ -2950,10 +2957,11 @@ class NPUModelRunner(GPUModelRunner):
                 self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
 
         if not self.use_async_scheduling:
+            pd_device_timing.end_sample(self, read_now=True)
             return model_runner_output
 
         # R3 is served by the V2 runner through vLLM's AuxOutput connector.
-        async_output = AsyncGPUModelRunnerOutput(
+        async_output = pd_device_timing.async_output_class(AsyncGPUModelRunnerOutput)(
             model_runner_output=model_runner_output,
             sampled_token_ids=sampler_output.sampled_token_ids,
             logprobs_tensors=sampler_output.logprobs_tensors,
@@ -2966,6 +2974,7 @@ class NPUModelRunner(GPUModelRunner):
             async_output.sampled_token_ids_cpu,
             async_output.async_copy_ready_event,
         )
+        pd_device_timing.end_sample(self, read_now=False, async_output=async_output)
         return async_output
 
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
@@ -2976,20 +2985,20 @@ class NPUModelRunner(GPUModelRunner):
         if spec_decode_metadata is None:
             if lmhead_tp_enable() and logits is not None:
                 logits = logits[: self.input_batch.num_reqs]
-            return self.sampler(
+            return pd_device_timing.sampling(self, "sampler", lambda: self.sampler(
                 logits=logits,
                 sampling_metadata=sampling_metadata,
-            )
+            ))
 
         if lmhead_tp_enable() and logits is not None:
             logits = logits[: len(spec_decode_metadata.logits_indices)]
         draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
-        sampler_output = self.rejection_sampler(
+        sampler_output = pd_device_timing.sampling(self, "rejection", lambda: self.rejection_sampler(
             spec_decode_metadata,
             draft_probs,
             logits,
             sampling_metadata,
-        )
+        ))
         return sampler_output
 
     def _get_nans_in_logits(self, logits: torch.Tensor | None) -> dict[str, int]:
@@ -3238,7 +3247,7 @@ class NPUModelRunner(GPUModelRunner):
                         **self._get_engram_device_inputs(),
                     )
                 )
-        run_model = partial(self.model, **model_inputs)
+        run_model = pd_device_timing.forward(self, partial(self.model, **model_inputs))
 
         try:
             if self.enable_enpu:

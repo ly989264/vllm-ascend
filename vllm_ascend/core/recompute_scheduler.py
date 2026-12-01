@@ -42,6 +42,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
+from vllm_ascend.core import recompute_diagnostics as pd_recompute
 from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
@@ -177,6 +178,7 @@ class RecomputeScheduler(Scheduler):
             (request.request_id, request.client_index)
         ]
 
+    @pd_recompute.schedule_scope
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -478,6 +480,7 @@ class RecomputeScheduler(Scheduler):
                 assert request_queue is not None
 
                 request = request_queue.peek_request()
+                pd_recompute.queue_transition(request, "candidate")
                 request_id = request.request_id
 
                 # try to promote blocked statuses while traversing skipped queue.
@@ -543,7 +546,7 @@ class RecomputeScheduler(Scheduler):
                         # sub-block tail without racing its copy-on-write.
                         partial_tail = num_new_local_computed_tokens % self.block_size
                         block_aligned_local = num_new_local_computed_tokens - partial_tail
-                        ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
+                        ext_tokens, load_kv_async = pd_recompute.lookup(self, self.connector.get_num_new_matched_tokens)(
                             request, block_aligned_local
                         )
 
@@ -959,6 +962,7 @@ class RecomputeScheduler(Scheduler):
             scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
 
         scheduler_output = RecomputeSchedulerOutput(
+            pd_execution_id=pd_recompute.execution_id(),
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -1003,6 +1007,9 @@ class RecomputeScheduler(Scheduler):
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
+
+        pd_recompute.scheduled(self, scheduler_output, num_scheduled_tokens, scheduled_spec_decode_tokens,
+                               total_num_scheduled_tokens, preempted_reqs)
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)

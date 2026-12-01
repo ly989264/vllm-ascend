@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_compute_start_gate,
     reset_attention_compute_start_gate,
@@ -1258,7 +1259,7 @@ class KVPoolWorker:
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:
             return
-        for request in metadata.requests:
+        for request in pool_diag.each_in_task(metadata.requests, "load_submit" if self.load_async else "load", self.tp_rank):
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:  # load =0
                 logger.debug(
@@ -1292,6 +1293,7 @@ class KVPoolWorker:
                 self.kv_recv_thread.add_request(  # type: ignore[union-attr]
                     request,
                 )
+                pool_diag.outcome("submission_returned")
                 continue
 
             if self.tp_mismatch:
@@ -1363,7 +1365,7 @@ class KVPoolWorker:
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = pool_diag.get(self.m_store, key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -2861,6 +2863,7 @@ class KVPoolWorker:
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
         self._build_shared_load_data()
+        pool_diag.note_final_layers(self)
 
     def _check_hybrid_load_errors(self) -> None:
         # A hybrid block ID can belong to SWA, compressed KV or compressor
@@ -3395,7 +3398,7 @@ class KVPoolWorker:
             keys_c[:3],
         )
         load_get_start = time.perf_counter()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        ret = pool_diag.get(self.m_store, keys_c, addrs_c, sizes_c)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,
@@ -3442,14 +3445,14 @@ class KVPoolWorker:
             addrs = [addrs[i] for i in missing_indices]
             sizes = [sizes[i] for i in missing_indices]
             if req_meta.current_event is not None:
-                req_meta.current_event.synchronize()
+                pool_diag.in_stage("sync", lambda: req_meta.current_event.synchronize())
             logger.debug(
                 "KV pool worker tp_mismatch put req=%s keys=%d sample_keys=%s",
                 req_id,
                 len(keys),
                 keys[:3],
             )
-            self.m_store.put(keys, addrs, sizes)
+            pool_diag.put(self.m_store, keys, addrs, sizes)
 
             if self.enable_kv_events:
                 event_block_size = (
