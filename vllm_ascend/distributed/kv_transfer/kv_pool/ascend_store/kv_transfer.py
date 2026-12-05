@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionComputeStartGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
@@ -102,6 +103,7 @@ class KVTransferThread(threading.Thread):
             if self._fatal_error is not None:
                 logger.error("Reject KV transfer submission to failed thread %s: %s", self.name, self._fatal_error)
                 return
+            pool_diag.before_queue(self, request)
             self.request_queue.put(request)
 
     def stop(self) -> None:
@@ -327,10 +329,10 @@ class KVTransferThread(threading.Thread):
                     if request_data is None:
                         return
                     continue
-                self._handle_request(request_data)
+                pool_diag.dispatch_call(self, request_data, self._handle_request)
             except Exception as e:
                 with self._request_submit_lock:
-                    self._fatal_error = e
+                    pool_diag.set_fatal_error(self, e)
                     try:
                         self._handle_request_exception(request_data)
                     except Exception:
@@ -350,6 +352,7 @@ class KVTransferThread(threading.Thread):
         """Allow subclasses to complete queue/request bookkeeping on errors."""
         pass
 
+    @pool_diag.timed("lookup")
     def lookup(
         self,
         keys: list[str],
@@ -569,10 +572,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             for request in requests:
                 self.add_stored_request(request)
             for request in requests:
+                pool_diag.before_queue(self, request)
                 self.request_queue.put(request)
             self.request_queue.put(save_batch)
         return save_batch
 
+    @pool_diag.wait_for_put_fence
     def wait_for_requests_saved(self, req_ids: set[str] | None) -> None:
         """Block until every queued save chunk of these requests completed.
 
@@ -766,7 +771,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if not tracked_request:
                 return
             # Only explicit success may advance the saved offset; failures return False.
-            succeeded = self._handle_stored_request(req_meta)
+            succeeded = pool_diag.store_result(self._handle_stored_request(req_meta))
             if succeeded is True:
                 self.record_saved_offset(req_meta, req_meta.token_len_chunk)
                 self._clear_retry_token_ids(req_meta)
@@ -972,8 +977,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 )
                 return False
             if current_event is not None:
-                current_event.synchronize()
-            put_result = self.m_store.put(keys, addrs, sizes)
+                pool_diag.in_stage("sync", lambda: current_event.synchronize())
+            put_result = pool_diag.put(self.m_store, keys, addrs, sizes)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1116,7 +1121,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = pool_diag.get(self.m_store, key_list_c, addr_list_c, size_list_c)
             if self._record_operation_cb is not None:
                 self._record_operation_cb(
                     "load_get",

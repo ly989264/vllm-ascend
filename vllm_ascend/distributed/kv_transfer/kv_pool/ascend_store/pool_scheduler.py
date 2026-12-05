@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -756,6 +757,7 @@ class KVPoolScheduler:
         meta = AscendConnectorMetadata(
             scheduler_output.preempted_req_ids,
             self._loading_req_ids.copy(),
+            pd_execution_id=getattr(scheduler_output, "pd_execution_id", None),
         )
         # Immediate block free: requests finished in the previous output
         # processing and requests preempted by this schedule released their
@@ -816,6 +818,7 @@ class KVPoolScheduler:
                     self.touch_sending_mamba_blocks(req_meta)
                     meta.add_request(req_meta)
 
+        pool_diag.emit_load_links(self, meta, scheduler_output)
         return meta
 
     def get_sending_event_id(self):

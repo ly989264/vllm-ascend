@@ -35,6 +35,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.metrics import pd_hooks
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -111,6 +112,7 @@ from vllm_ascend.utils import (
     set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
 )
+from vllm_ascend.worker import pd_device_timing
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -405,6 +407,7 @@ class NPUModelRunner(GPUModelRunner):
         self.execute_model_state = state
 
     @runtime_guard_sample_tokens
+    @pd_device_timing.sample_v2
     def sample_tokens(self, grammar_output):
         if (
             lmhead_tp_enable()
@@ -703,6 +706,7 @@ class NPUModelRunner(GPUModelRunner):
     # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
     @runtime_guard_step
+    @pd_device_timing.execution_v2
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -1207,7 +1211,7 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
+        logits = pd_hooks.worker.device_stage(self, "lm_head", self.model.compute_logits)(hidden_states[sample_indices])
         logits = logits[:num_logits]
 
         # Dispatch tail mirrors GPUModelRunner.sample; refresh it on main bumps.
@@ -1234,12 +1238,12 @@ class NPUModelRunner(GPUModelRunner):
 
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = pd_hooks.worker.sampling("sampler", self.sampler, self)(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
+            sampler_output = pd_hooks.worker.sampling("rejection", self.rejection_sampler, self)(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
