@@ -58,6 +58,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector_pd_diag as pd_diag
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     PD_QOS_DEFAULT,
@@ -136,6 +137,7 @@ class ReqMeta:
     remote_block_size: int
     local_full_block_ids: BlockIds = tuple()
     do_virtual: bool = False
+    pd_execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -582,6 +584,7 @@ class KVCacheRecvingThread(threading.Thread):
         shard_idx: int = 0,
         local_block_ids_replicate_k: BlockIds | None = None,
         remote_block_ids_replicate_k: BlockIds | None = None,
+        pd_execution_id: str | None = None,
     ):
         """Add a new request to the queue for processing."""
         if remote_port_send_num is None:
@@ -604,6 +607,7 @@ class KVCacheRecvingThread(threading.Thread):
             "remote_block_size": remote_block_size,
         }
         logger.debug("Adding request %s to the queue.Trans info:%s", request_id, trans_info)
+        pd_diag.add_request(self, trans_info, pd_execution_id)
         self.request_queue.put(trans_info)
 
     def get_and_clear_finished_requests(self) -> set[str]:
@@ -717,6 +721,7 @@ class KVCacheRecvingThread(threading.Thread):
             self.finished_request_markers.discard(request_id)
             return has_finished_marker
 
+    @pd_diag.handle_request
     def _handle_request(self, req_meta: dict[str, Any]):
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
@@ -730,12 +735,15 @@ class KVCacheRecvingThread(threading.Thread):
             if transfer_failed:
                 self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                 logger.warning("Skipping KV cache transfer for request. remote_request_id=%s. ", remote_request_id)
+                pd_diag.set_outcome(req_meta, "skipped")
             else:
                 try:
                     logger.debug("Starting to transfer KV cache for request %s.", remote_request_id)
                     self._transfer_kv_cache_all_groups(req_meta)
+                    pd_diag.transfer_succeeded(req_meta)
                     logger.debug("Finished transferring KV cache for request %s.", remote_request_id)
                 except Exception as e:
+                    pd_diag.transfer_failed(req_meta, e)
                     transfer_failed = True
                     self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                     logger.exception("Failed to transfer KV cache for request %s: %s", remote_request_id, e)
@@ -749,6 +757,7 @@ class KVCacheRecvingThread(threading.Thread):
                     try:
                         self._reformat_pending_kv_caches(request_id)
                     except Exception as e:
+                        pd_diag.set_outcome(req_meta, "failed", e)
                         transfer_failed = True
                         self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                         with self.pending_reformat_lock:
@@ -759,6 +768,7 @@ class KVCacheRecvingThread(threading.Thread):
                             e,
                         )
                 self.task_tracker.update_done_task_count(request_id)
+                pd_diag.mark_request_done(req_meta)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
                 self._clear_failed_recv_request(request_id)
@@ -802,9 +812,11 @@ class KVCacheRecvingThread(threading.Thread):
         # P worker that we have the blocks we need.
         num_local_blocks = sum(len(group_block_ids) for group_block_ids in local_block_ids)
         if num_local_blocks == 0 and not has_replicate_k_blocks:
+            pd_diag.transfer_status(req_meta, "skipped")
             return
 
         # Check if we have the remote metadata cached.
+        pd_diag.stage_begin(req_meta, "meta_fetch")
         with self.remote_metadata_lock:
             has_remote_metadata = (
                 remote_engine_id in self.kv_caches_base_addr
@@ -821,10 +833,12 @@ class KVCacheRecvingThread(threading.Thread):
                 remote_handshake_port,
                 self.kv_group2layeridx,
             )
+        pd_diag.stage_end(req_meta, "meta_fetch", failed=False)
         remote_layer_name_to_idx = build_layer_name_to_metadata_idx(remote_kv_group2layeridx)
         session_id = f"{remote_host}:{remote_transfer_port}"
 
         req_start_time = time.perf_counter()
+        pd_diag.stage_begin(req_meta, "prepare")
         src_list: list[int] = []
         dst_list: list[int] = []
         length_list: list[int] = []
@@ -1028,7 +1042,9 @@ class KVCacheRecvingThread(threading.Thread):
                         inner_offset,
                         session_id,
                     )
+        pd_diag.stage_end(req_meta, "prepare", failed=False)
         if not src_list:
+            pd_diag.transfer_status(req_meta, "no_work")
             return
 
         logger.debug(
@@ -1039,7 +1055,7 @@ class KVCacheRecvingThread(threading.Thread):
             dst_list,
             length_list,
         )
-        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        ret = pd_diag.transfer_batch(self, req_meta, session_id, src_list, dst_list, length_list, req_start_time)
         if ret < 0:
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
@@ -1994,6 +2010,7 @@ class MooncakeConnectorScheduler:
                 num_external_tokens=num_external_tokens,
                 kv_transfer_params=req.kv_transfer_params,
             )
+            pd_diag.consumer_link(self, meta, req_id, scheduler_output)
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()
@@ -3922,6 +3939,7 @@ class MooncakeConnectorWorker:
                         remote_block_size=meta.remote_block_size,
                         local_block_ids_replicate_k=local_block_ids_replicate_k_for_port,
                         remote_block_ids_replicate_k=remote_block_ids_replicate_k_for_port,
+                        pd_execution_id=getattr(meta, "pd_execution_id", None),
                     )
 
         if self.kv_send_thread is not None and self.dcp_size == 1:

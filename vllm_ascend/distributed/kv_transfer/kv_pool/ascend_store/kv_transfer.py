@@ -17,6 +17,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
 from vllm_ascend import envs
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     require_aligned_batch_results,
@@ -453,6 +454,7 @@ class LayerBatchBuilder:
             load_keys=all_load_keys,
         )
 
+    @pool_diag.timed("prepare")
     def build_addrs(
         self,
         shared: SharedBlockData,
@@ -549,6 +551,7 @@ class KVTransferThread(threading.Thread):
         return self.block_size
 
     def add_request(self, request: Any) -> None:
+        pool_diag.before_queue(self, request)
         self.request_queue.put(request)
 
     def get_and_clear_finished_requests(
@@ -772,9 +775,9 @@ class KVTransferThread(threading.Thread):
                     logger.warning("Received a None request. This indicates queue shutdown or invalid request.")
                     self.request_queue.task_done()
                     continue
-                self._handle_request(request_data)
+                pool_diag.dispatch_call(self, request_data, self._handle_request)
             except Exception as e:
-                self._fatal_error = e
+                pool_diag.set_fatal_error(self, e)
                 logger.error(
                     "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check thread state and request processing.",
                     self.name,
@@ -790,6 +793,7 @@ class KVTransferThread(threading.Thread):
         """Allow subclasses to complete queue/request bookkeeping on errors."""
         pass
 
+    @pool_diag.timed("lookup")
     def lookup(
         self,
         keys: list[str],
@@ -940,10 +944,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
         for request in requests:
             self.add_stored_request(request.req_id)
         for request in requests:
+            pool_diag.before_queue(self, request)
             self.request_queue.put(request)
         self.request_queue.put(save_batch)
         return save_batch
 
+    @pool_diag.wait_for_put_fence
     def wait_for_requests_saved(self, req_ids: set[str] | None) -> None:
         """Block until every queued save chunk of these requests completed.
 
@@ -1201,8 +1207,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     kv_cache_group_id=group_id,
                 )
             if current_event is not None:
-                current_event.synchronize()
-            self.m_store.put(keys, addrs, sizes)
+                pool_diag.in_stage("sync", lambda: current_event.synchronize())
+            pool_diag.put(self.m_store, keys, addrs, sizes)
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
 
@@ -1312,7 +1318,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = pool_diag.get(self.m_store, key_list_c, addr_list_c, size_list_c)
             if self._record_operation_cb is not None:
                 self._record_operation_cb(
                     "load_get",
@@ -1503,8 +1509,8 @@ class KVCacheStoreKeyLayerSendingThread(KVTransferThread):
             addrs_to_put = [addr_list[index] for index in missing_indices]
             sizes_to_put = [size_list[index] for index in missing_indices]
             if keys_to_put:
-                self.sync_save_events[layer_id].synchronize()
-                self.m_store.put(keys_to_put, addrs_to_put, sizes_to_put)
+                pool_diag.in_stage("sync", lambda: self.sync_save_events[layer_id].synchronize())
+                pool_diag.put(self.m_store, keys_to_put, addrs_to_put, sizes_to_put)
 
         if layer_id == self.final_layer_id:
             for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
@@ -1607,7 +1613,7 @@ class KVCacheStoreKeyLayerRecvingThread(KVTransferThread):
             key_list_c = _circular_shift(key_list, shift)
             addr_list_c = _circular_shift(addr_list, shift)
             size_list_c = _circular_shift(size_list, shift)
-            self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            pool_diag.get(self.m_store, key_list_c, addr_list_c, size_list_c)
 
         if layer_id == self.final_layer_id:
             for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
@@ -1722,7 +1728,7 @@ class KVCacheStoreLayerSendingThread(KVTransferThread):
         active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
         active_keys = [req_meta.keys[index] for index in active_indices]
         if active_keys:
-            self.sync_save_events[layer_id].synchronize()
+            pool_diag.in_stage("sync", lambda: self.sync_save_events[layer_id].synchronize())
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
@@ -1848,7 +1854,7 @@ class KVCacheStoreLayerSendingThread(KVTransferThread):
             all_addrs.append(req_meta.addr_array)
             all_sizes.append(req_meta.size_array)
         if has_any_save:
-            self.sync_save_events[physical_layer].synchronize()
+            pool_diag.in_stage("sync", lambda: self.sync_save_events[physical_layer].synchronize())
             gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
@@ -2202,6 +2208,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 res,
             )
         if res != 0:
+            pool_diag.outcome("failed")
             if self.raise_on_transfer_failure:
                 raise RuntimeError(f"Layerwise {layer_id} load batch_copy failed with return code {res}")
             self._mark_invalid_transfer_task_blocks(transfer_tasks)
