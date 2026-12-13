@@ -385,7 +385,7 @@ def _pd_receiver_finish_task(
                 calls=0,
                 status=("skipped" if task["transfer_status"] in ("skipped", "no_work") else "unmeasured"),
             )
-        _finish_later(record, dict(
+        fields = dict(
             status=status,
             error_type=error_type,
             end_ns=end_ns,
@@ -408,7 +408,13 @@ def _pd_receiver_finish_task(
             associated_stages=task["associated_stages"],
             incomplete=bool(task["native_calls_dropped"]),
             complete=not task["native_calls_dropped"],
-        ))
+        )
+        # The request counts below never depend on the hand-over: when the delayed writer cannot take the record
+        # (e.g. its thread cannot be started), the record is written here at once.
+        try:
+            _finish_later(record, fields)
+        except Exception:
+            _finish_now(record, fields)
         completed = None
         with receiver.request_task_counts_lock:
             summary = receiver.pd_request_tasks.get(req_meta["request_id"])

@@ -38,6 +38,7 @@ import math
 import os
 import threading
 import time
+import weakref
 from collections import deque
 from contextlib import contextmanager
 from typing import Any
@@ -708,14 +709,24 @@ def execution_v2(method):
 
 def _read_after_output(timing: DeviceTiming, output: Any) -> None:
     """The Worker calls get_output() on the V2 runner's AsyncOutput for synchronous and asynchronous runs alike: read
-    this step's events after it, on that instance (vLLM creates the object)."""
-    get_output = getattr(output, "get_output", None)
-    if get_output is None:
+    this step's events after it, on that instance (vLLM creates the object).
+
+    The replacement holds the class's method and a weak reference to the instance, so the instance does not refer to
+    itself through it: the object is freed by reference counting as soon as the Worker drops it, as without the patch.
+    An instance that already carries its own get_output, or cannot be weakly referenced, is left as it is."""
+    method = getattr(type(output), "get_output", None)
+    if method is None or "get_output" in getattr(output, "__dict__", {}):
+        return
+    try:
+        ref = weakref.ref(output)
+    except TypeError:
         return
 
-    @functools.wraps(get_output)
     def get_output_then_read():
-        result = get_output()
+        instance = ref()
+        if instance is None:  # the caller holds the instance while it calls this; kept for safety
+            raise ReferenceError("AsyncOutput already released")
+        result = method(instance)
         timing.collect()
         return result
 

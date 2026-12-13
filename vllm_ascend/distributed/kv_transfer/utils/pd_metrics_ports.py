@@ -184,9 +184,13 @@ def _port(kind: str, scheduler_client: bool = False) -> int | None:
 
 def _set_te_env(port: int, kind: str) -> None:
     conf = _conf or {}
-    os.environ["MC_TE_METRIC"] = "1"
-    os.environ["MC_TE_METRIC_INTERVAL_SECONDS"] = str(int(conf.get("te_metric_interval_s", 3600)))
-    os.environ["MC_TE_METRIC_HTTP_PORT"] = str(port)
+    # Every value is computed before the first variable is written: an error leaves the environment unchanged.
+    values = {
+        "MC_TE_METRIC": "1",
+        "MC_TE_METRIC_INTERVAL_SECONDS": str(int(conf.get("te_metric_interval_s", 3600))),
+        "MC_TE_METRIC_HTTP_PORT": str(int(port)),
+    }
+    os.environ.update(values)
     _set_by_us.add("MC_TE_METRIC_HTTP_PORT")
     logger.info("PD_METRICS transfer engine (%s) metrics port %d", kind, port)
 
