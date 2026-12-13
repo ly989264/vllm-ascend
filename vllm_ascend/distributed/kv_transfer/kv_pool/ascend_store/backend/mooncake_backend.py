@@ -486,9 +486,15 @@ class MooncakeBackend(Backend):
             ssd_kwargs["ssd_offload_path"] = rank_path
         # The config-dict overload (needed to forward knobs) cannot share the
         # global TransferEngine; the keyword path keeps shared-TE mode.
-        from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+        try:
+            from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
 
-        self._pd_client_http = pd_metrics_ports.store_setup(self)
+            self._pd_client_http = pd_metrics_ports.store_setup(self)
+        except Exception as _pd_exc:  # the metrics ports never stop the KV pool or the transfer engine
+            self._pd_client_http = {}
+            import logging as _pd_logging
+
+            _pd_logging.getLogger("vllm.pd_metrics").warning("PD_METRICS metrics ports not set up: %r", _pd_exc)
         if self._prefetch_conf.use_dict_setup:
             ret = self._setup_store_config_dict(store, local_hostname, ssd_kwargs)
         else:

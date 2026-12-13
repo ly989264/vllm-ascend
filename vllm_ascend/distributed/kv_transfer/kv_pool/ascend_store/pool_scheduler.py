@@ -168,9 +168,14 @@ class BaseKVPoolScheduler(ABC):
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
-        from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+        try:
+            from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
 
-        pd_metrics_ports.register(vllm_config.parallel_config, vllm_config)
+            pd_metrics_ports.register(vllm_config.parallel_config, vllm_config)
+        except Exception as _pd_exc:  # the metrics ports never stop the KV pool or the transfer engine
+            import logging as _pd_logging
+
+            _pd_logging.getLogger("vllm.pd_metrics").warning("PD_METRICS metrics ports not set up: %r", _pd_exc)
         self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
 
         model_config = vllm_config.model_config

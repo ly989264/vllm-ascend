@@ -30,7 +30,8 @@ import threading
 
 from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+# Under vLLM's logger, so the PD_METRICS lines (INFO included) reach the vLLM log through vLLM's own handlers.
+logger = init_logger("vllm.pd_metrics")
 
 NODE_FILE = "pd_metrics.json"
 _lock = threading.Lock()

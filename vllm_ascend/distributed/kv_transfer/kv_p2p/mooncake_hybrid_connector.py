@@ -1811,9 +1811,14 @@ class MooncakeConnectorWorker:
         self.handshake_port = self.side_channel_port + device_index
         self.sockets: dict = {}
         inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
-        from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+        try:
+            from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
 
-        pd_metrics_ports.register(vllm_config.parallel_config, vllm_config)
+            pd_metrics_ports.register(vllm_config.parallel_config, vllm_config)
+        except Exception as _pd_exc:  # the metrics ports never stop the KV pool or the transfer engine
+            import logging as _pd_logging
+
+            _pd_logging.getLogger("vllm.pd_metrics").warning("PD_METRICS metrics ports not set up: %r", _pd_exc)
         self.engine = global_te.get_transfer_engine(self.side_channel_host, device_name=None)
         self.te_rpc_port = self.engine.get_rpc_port()
 
