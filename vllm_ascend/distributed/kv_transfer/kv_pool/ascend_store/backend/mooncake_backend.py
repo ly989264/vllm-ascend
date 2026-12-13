@@ -16,6 +16,7 @@ from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
@@ -485,6 +486,9 @@ class MooncakeBackend(Backend):
             ssd_kwargs["ssd_offload_path"] = rank_path
         # The config-dict overload (needed to forward knobs) cannot share the
         # global TransferEngine; the keyword path keeps shared-TE mode.
+        from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+
+        self._pd_client_http = pd_metrics_ports.store_setup(self)
         if self._prefetch_conf.use_dict_setup:
             ret = self._setup_store_config_dict(store, local_hostname, ssd_kwargs)
         else:
@@ -544,6 +548,7 @@ class MooncakeBackend(Backend):
         setup_cfg.update(self._prefetch_conf.knobs)
         if self._prefetch_conf.enabled:
             setup_cfg["enable_ssd_prefetch"] = True
+        setup_cfg.update(getattr(self, "_pd_client_http", {}))
         cfg_str = _stringify_setup_cfg(setup_cfg)
         logger.info(
             "Mooncake store.setup(config) enable_ssd_prefetch=%s",
@@ -559,6 +564,7 @@ class MooncakeBackend(Backend):
     ) -> int:
         setup_kwargs = dict(ssd_kwargs)
         setup_kwargs.update(self._prefetch_conf.knobs)
+        setup_kwargs.update(getattr(self, "_pd_client_http", {}))
         if self.config.tenant_id != DEFAULT_TENANT_ID:
             setup_kwargs["tenant_id"] = self.config.tenant_id
         # Scheduler clients only query the master. rpc_only skips TransferEngine
@@ -699,7 +705,11 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, operation, None)
         if not callable(method):
             raise RuntimeError(f"Mooncake client does not support {operation}")
-        return require_aligned_batch_results(operation, keys, method(*args))
+        sizes, mode = pool_diag.layerwise_call_shape(operation, args)
+        with pool_diag.backend(operation, len(keys), sizes, mode) as call:
+            results = require_aligned_batch_results(operation, keys, method(*args))
+            call.result(results)
+            return results
 
     def batch_put_start(self, keys: list[str], sizes: list[int]) -> list[int]:
         return self._call_layerwise_batch(
@@ -758,7 +768,10 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, "batch_get_session_end", None)
         if not callable(method):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
-        return int(method(keys))
+        with pool_diag.backend("batch_get_session_end", len(keys)) as call:
+            result = int(method(keys))
+            call.batch_result(result)
+            return result
 
     def put(
         self,
@@ -775,7 +788,7 @@ class MooncakeBackend(Backend):
         try:
             config = self._build_replicate_config()
             _emit_whole_key_debug_event("put", len(keys))
-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+            res = pool_diag.native_call("mooncake_put", len(keys), sizes, "nonnegative", lambda: self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config))
             failed_codes = [int(value) for value in res if value < 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -830,8 +843,10 @@ class MooncakeBackend(Backend):
         )
         try:
             _emit_whole_key_debug_event("get", len(keys))
-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            res_list = list(res)
+            with pool_diag.backend("mooncake_get", len(keys), sizes, mode="nonnegative") as call:
+                res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+                res_list = list(res)
+                call.result(res_list)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))

@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -167,6 +168,9 @@ class BaseKVPoolScheduler(ABC):
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
+        from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+
+        pd_metrics_ports.register(vllm_config.parallel_config, vllm_config)
         self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
 
         model_config = vllm_config.model_config
@@ -677,6 +681,7 @@ class BaseKVPoolScheduler(ABC):
         meta = AscendConnectorMetadata(
             scheduler_output.preempted_req_ids,
             self._async_loading_req_ids.copy(),
+            pd_execution_id=getattr(scheduler_output, "pd_execution_id", None),
             cancelled_load_req_ids=cancelled_load_req_ids,
         )
 
@@ -761,6 +766,7 @@ class BaseKVPoolScheduler(ABC):
         self._finished_partial_tail_metas.clear()
         for req_meta in meta.requests:
             self.retain_blocks_for_save(req_meta)
+        pool_diag.emit_load_links(self, meta, scheduler_output)
         return meta
 
     def _handle_boundary_state_offloads(

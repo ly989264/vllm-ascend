@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     require_aligned_batch_results,
@@ -143,6 +144,7 @@ class KVTransferThread(threading.Thread):
             if self._fatal_error is not None:
                 self._reject_failed_submission(request)
                 return
+            pool_diag.before_queue(self, request)
             self.request_queue.put(request)
 
     def stop(self) -> None:
@@ -373,10 +375,10 @@ class KVTransferThread(threading.Thread):
                     if request_data is None:
                         return
                     continue
-                self._handle_request(request_data)
+                pool_diag.dispatch_call(self, request_data, self._handle_request)
             except Exception as e:
                 with self._request_submit_lock:
-                    self._fatal_error = e
+                    pool_diag.set_fatal_error(self, e)
                     try:
                         self._handle_request_exception(request_data)
                     except Exception:
@@ -399,6 +401,7 @@ class KVTransferThread(threading.Thread):
     def _reject_failed_submission(self, request_data: Any) -> None:
         logger.error("Reject KV transfer submission to failed thread %s: %s", self.name, self._fatal_error)
 
+    @pool_diag.timed("lookup")
     def lookup(
         self,
         keys: list[str],
@@ -636,6 +639,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             for request in requests:
                 self.add_stored_request(request)
             for request in requests:
+                pool_diag.before_queue(self, request)
                 self.request_queue.put(request)
             self.request_queue.put(save_batch)
         return save_batch
@@ -805,7 +809,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not tracked_request:
                 return
             # Only explicit success may advance the saved offset; failures return False.
-            succeeded = self._handle_stored_request(req_meta)
+            succeeded = pool_diag.store_result(self._handle_stored_request(req_meta))
             if succeeded is True:
                 self.record_saved_offset(req_meta, req_meta.token_len_chunk)
                 self._clear_retry_token_ids(req_meta)
@@ -829,7 +833,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
         if current_event is not None:
-            current_event.synchronize()
+            pool_diag.in_stage("sync", lambda: current_event.synchronize())
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
@@ -851,7 +855,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        result = pool_diag.put(self.m_store, keys, adds, sizes)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1135,7 +1139,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 )
                 return False
             if current_event is not None:
-                current_event.synchronize()
+                pool_diag.in_stage("sync", lambda: current_event.synchronize())
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
             put_result: bool | list[bool] | None
@@ -1143,12 +1147,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = pool_diag.put(self.m_store, keys, addrs, sizes, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = pool_diag.put(self.m_store, keys, addrs, sizes)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1334,7 +1338,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
             if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
+                ret = pool_diag.get(self.m_store, key_list, addr_list, size_list)
             else:
                 ret = get_bulk_by_memory_location(
                     self.m_store,

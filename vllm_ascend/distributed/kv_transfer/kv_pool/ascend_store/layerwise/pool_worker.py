@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import diagnostics as pool_diag
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_gates,
@@ -1534,6 +1535,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             result[group_id] = mask
         return tuple(result)
 
+    @pool_diag.previous_save_fence
     def wait_for_previous_save(self) -> None:
         self._drain_deferred_last_save()
 

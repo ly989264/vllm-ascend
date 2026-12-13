@@ -9,6 +9,7 @@ Core retains residency scheduling, DMA and the Host write completion fence.
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+from vllm.v1.metrics import pd_hooks
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
@@ -144,6 +145,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
         load_kwargs["num_tokens"] = count
         return load_kwargs
 
+    @pd_hooks.worker.load_submit_scope
     def _start_load_kv(self):
         # Empty kwargs mark a no_forward step without a batch. Run Core's lifecycle and skip PCP query binding.
         runs_forward = bool(self._pending_load_kwargs)
@@ -164,6 +166,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
                 )
                 cache.host_mirror_required = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
 
+    @pd_hooks.worker.connector_scope
     def finish_forward(self):
         if not self._disabled:
             self.prepare_host_mirror()

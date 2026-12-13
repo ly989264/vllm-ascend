@@ -97,6 +97,9 @@ class GlobalTE:
                     # retries once the minimum supported version includes that
                     # fix and repeated-failure resource cleanup is verified.
                     self._initialization_attempted = True
+                    from vllm_ascend.distributed.kv_transfer.utils import pd_metrics_ports
+
+                    pd_metrics_ports.before_global_te()
                     engine = TransferEngine()
                     device_name = device_name if device_name is not None else ""
                     ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
