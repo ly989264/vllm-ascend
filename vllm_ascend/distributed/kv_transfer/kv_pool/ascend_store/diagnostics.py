@@ -747,8 +747,11 @@ def emit_load_links(scheduler: Any, meta: Any, scheduler_output: Any) -> None:
 
 def inherit_execution_id(meta: Any, req_meta: Any) -> None:
     """AscendConnectorMetadata.add_request: a request without its own execution id takes the step's."""
+    execution_id = getattr(meta, "pd_execution_id", None)
+    if execution_id is None or not hasattr(req_meta, "pd_execution_id"):
+        return
     if req_meta.pd_execution_id is None:
-        req_meta.pd_execution_id = meta.pd_execution_id
+        req_meta.pd_execution_id = execution_id
 
 
 _SIZED_LAYERWISE_CALLS = ("batch_put_from_multi_buffer_ranges", "batch_get_into_multi_buffer_ranges")
