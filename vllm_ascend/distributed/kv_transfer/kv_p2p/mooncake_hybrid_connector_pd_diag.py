@@ -21,6 +21,14 @@ from typing import Any
 
 from vllm.v1.metrics import pd_diagnostics as diag
 
+from vllm_ascend import pd_diag_gate as gate
+
+# The two anchors of this file that a node-side wrapper point can take over, asked of pd_diag_gate before the patch
+# records them. The remaining anchors of this file (-08..-18) stay in place permanently; they only read the state of
+# the request-task coupling group, so they step aside with that group's breaker instead (see _pd_task).
+_ANCHOR_QUEUE = "mooncake_hybrid_connector-04"  # the receive task's identity and queue time
+_ANCHOR_SCOPE = "mooncake_hybrid_connector-05"  # the task scope around _handle_request
+
 MAX_TRANSFER_NATIVE_CALLS = 64
 # The per-task record (pd_transfer_summary, scope task) is written this long after the task ends, by one daemon
 # thread instead of the receiving thread, far inside the node filter's hold of candidate values (120 s). The
@@ -89,8 +97,16 @@ def _write_all_tasks() -> None:
         _finish_now(record, fields)
 
 
-def _pd_task(req_meta: dict[str, Any]) -> dict[str, Any] | None:
-    """Diagnostics of a receive task; None when it was queued without them."""
+def _pd_task(req_meta: dict[str, Any], reader: str) -> dict[str, Any] | None:
+    """Diagnostics of a receive task; None when it was queued without them.
+
+    Also None once the breaker of the request-task coupling group has tripped: `reader` then steps aside silently and
+    leaves one self-check entry (C35). Every caller treats None as "record nothing" and still does, unchanged, the
+    work it observes.
+    """
+    if gate.bypassed_group(gate.GROUP_HYBRID_REQUEST_TASKS):
+        gate.note("reader_bypassed", group=gate.GROUP_HYBRID_REQUEST_TASKS, reader=reader)
+        return None
     return req_meta.get("_pd_diag") or None
 
 
@@ -108,14 +124,14 @@ def _pd_record_stage(task: dict[str, Any], name: str, started: int, ended: int, 
 
 def stage_begin(req_meta: dict[str, Any], name: str) -> None:
     """Open an ancillary stage over a code block without re-indenting it."""
-    task = _pd_task(req_meta)
+    task = _pd_task(req_meta, "stage_begin")
     if task is not None:
         task.setdefault("open_stages", {})[name] = time.monotonic_ns()
 
 
 def stage_end(req_meta: dict[str, Any], name: str | None = None, *, failed: bool) -> None:
     """Close one open stage, or with name=None every stage still open; the caller says whether it failed."""
-    task = _pd_task(req_meta)
+    task = _pd_task(req_meta, "stage_end")
     if task is None:
         return
     open_stages = task.get("open_stages", {})
@@ -129,7 +145,7 @@ def stage_end(req_meta: dict[str, Any], name: str | None = None, *, failed: bool
 def mark_request_done(req_meta: dict[str, Any]) -> None:
     """Note when the task tracker marked the request done: the end of the KV-load envelope. Never raises."""
     try:
-        task = _pd_task(req_meta)
+        task = _pd_task(req_meta, "mark_request_done")
         if task is not None:
             task["request_done_ns"] = time.monotonic_ns()
     except Exception:
@@ -169,6 +185,16 @@ def _pd_requests(receiver: Any) -> dict[str, dict[str, Any]]:
         receiver.pd_diag_level = _pd_diag_level()
         requests = receiver.pd_request_tasks = {}
     return requests
+
+
+def request_tasks(receiver: Any) -> dict[str, dict[str, Any]]:
+    """The one `pd_request_tasks` table of this receiving thread, for the node-side wrapper package.
+
+    The wrapper and the patch left in this image share a single in-process state instance (C35): a wrapper that takes
+    over a point of this group reaches the table through here instead of creating a parallel one of its own. The
+    caller holds receiver.request_task_counts_lock, as _pd_requests requires.
+    """
+    return _pd_requests(receiver)
 
 
 # ---------------------------------------------------------------- KVCacheRecvingThread
@@ -265,7 +291,13 @@ def add_request(receiver: Any, trans_info: dict[str, Any], pd_execution_id: str 
 
 
 def put_request(receiver: Any, pd_execution_id: str | None, put: Any):
-    """add_request: put (request_queue.put) of the receive task's dict, after add_request has noted it."""
+    """add_request: put (request_queue.put) of the receive task's dict, after add_request has noted it.
+
+    Once the node-side wrapper has taken this point over (mooncake_hybrid_connector-04) the put is returned
+    untouched: the task is queued exactly as upstream queues it and only the wrapper notes it.
+    """
+    if not gate.records_in_patch(_ANCHOR_QUEUE):
+        return put
 
     def queue(trans_info: dict[str, Any]) -> Any:
         try:  # diagnostics must never stop the task from being queued
@@ -280,12 +312,14 @@ def put_request(receiver: Any, pd_execution_id: str | None, put: Any):
 def handle_request(func):
     """Decorator of KVCacheRecvingThread._handle_request: run it inside the task's diagnostics context.
 
-    The task's status is kept in req_meta["_pd_diag"] (set_outcome, transfer_succeeded, transfer_failed).
+    The task's status is kept in req_meta["_pd_diag"] (set_outcome, transfer_succeeded, transfer_failed). Once the
+    node-side wrapper has taken this point over (mooncake_hybrid_connector-05) the scope is opened there instead and
+    this decorator only calls through, so the task is never scoped twice.
     """
 
     @functools.wraps(func)
     def wrapper(receiver: Any, req_meta: dict[str, Any]) -> None:
-        task = _pd_task(req_meta)
+        task = _pd_task(req_meta, "handle_request") if gate.records_in_patch(_ANCHOR_SCOPE) else None
         if task is None:
             return func(receiver, req_meta)
         start_ns = time.monotonic_ns()
@@ -325,7 +359,7 @@ def handle_request(func):
 
 def set_outcome(req_meta: dict[str, Any], status: str, exc: BaseException | None = None) -> None:
     """The task's status, and with exc the class name of the exception it failed with."""
-    task = _pd_task(req_meta)
+    task = _pd_task(req_meta, "set_outcome")
     if task is None:
         return
     if exc is None:
@@ -336,7 +370,7 @@ def set_outcome(req_meta: dict[str, Any], status: str, exc: BaseException | None
 
 def transfer_succeeded(req_meta: dict[str, Any]) -> None:
     """The transfer returned: succeeded, or skipped when it had nothing to read."""
-    task = _pd_task(req_meta)
+    task = _pd_task(req_meta, "transfer_succeeded")
     if task is not None:
         task["status"] = "skipped" if task.get("transfer_status") in ("skipped", "no_work") else "succeeded"
 
@@ -356,8 +390,9 @@ def transfer_raised(req_meta: dict[str, Any]) -> None:
 
 def transfer_status(req_meta: dict[str, Any], status: str) -> None:
     """An early return of the transfer: "skipped" (full prefix hit) or "no_work" (no read descriptors)."""
-    if _pd_task(req_meta) is not None:
-        req_meta["_pd_diag"]["transfer_status"] = status
+    task = _pd_task(req_meta, "transfer_status")
+    if task is not None:
+        task["transfer_status"] = status
 
 
 def _pd_receiver_finish_task(
@@ -417,7 +452,10 @@ def _pd_receiver_finish_task(
             _finish_now(record, fields)
         completed = None
         with receiver.request_task_counts_lock:
-            summary = receiver.pd_request_tasks.get(req_meta["request_id"])
+            # The summary table and the level belong to the queueing point (-04): absent once that point records on
+            # the node side or its breaker has tripped, and this task record then stands on its own.
+            summaries = getattr(receiver, "pd_request_tasks", None) or {}
+            summary = summaries.get(req_meta["request_id"])
             if summary is None:
                 return
             summary["pending_tasks"] -= 1
@@ -431,7 +469,7 @@ def _pd_receiver_finish_task(
                 summary["first_queued_ns"] = task["queued_ns"]
             if task.get("request_done_ns") is not None:
                 summary["request_done_ns"] = task["request_done_ns"]
-            if receiver.pd_diag_level >= 2:
+            if getattr(receiver, "pd_diag_level", 3) >= 2:
                 stages = task["associated_stages"]
                 for key, value in (
                     ("task_max_queue_wait_ns", start_ns - task["queued_ns"]),
@@ -441,7 +479,7 @@ def _pd_receiver_finish_task(
                     if value is not None and (summary[key] is None or value > summary[key]):
                         summary[key] = value
             if summary["pending_tasks"] == 0 and summary["final_task_queued"]:
-                completed = receiver.pd_request_tasks.pop(req_meta["request_id"])
+                completed = summaries.pop(req_meta["request_id"])
         if completed is not None:
             request_status = (
                 "failed"
@@ -479,7 +517,7 @@ def _pd_receiver_finish_task(
                 complete=not completed["native_calls_dropped"],
                 incomplete=bool(completed["native_calls_dropped"]),
             )
-            if receiver.pd_diag_level < 2:
+            if getattr(receiver, "pd_diag_level", 3) < 2:
                 for key in _PD_LEVEL2_REQUEST_FIELDS:
                     del fields[key]
             diag.emit("pd_transfer_summary", **fields)
@@ -497,7 +535,7 @@ def transfer_batch(
     req_start_time: float,
 ) -> int:
     """Observe one native batch without changing its return/exception behavior."""
-    task = _pd_task(req_meta)
+    task = _pd_task(req_meta, "transfer_batch")
     if task is None:
         return receiver.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
     submitted_bytes = sum(length_list)
@@ -527,8 +565,12 @@ def transfer_batch(
                 task["transfer_start_ns"] = start_ns
             task["transfer_end_ns"] = end_ns
             with receiver.request_task_counts_lock:
-                summary = receiver.pd_request_tasks.get(req_meta["request_id"])
-                if summary is not None and receiver.pd_diag_level >= 2:
+                # The summary table belongs to the queueing point (-04). With that point recorded on the node side,
+                # or once the group's breaker has tripped, the table and the level may not be on the thread at all;
+                # this reader then leaves the native read's own timings as the only record of the batch.
+                summaries = getattr(receiver, "pd_request_tasks", None) or {}
+                summary = summaries.get(req_meta["request_id"])
+                if summary is not None and getattr(receiver, "pd_diag_level", 3) >= 2:
                     if summary["transfer_start_ns"] is None:
                         summary["transfer_start_ns"] = start_ns
                     else:

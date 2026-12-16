@@ -14,6 +14,8 @@ from typing import Any
 
 from vllm.v1.metrics import pd_diagnostics as diag
 
+from vllm_ascend import pd_diag_gate as gate
+
 MAX_MEMBERS = 128
 MAX_NATIVE_CALLS = 64
 _RETAINED_STAGES = frozenset(("build_key", "lookup", "prepare", "sync", "put"))
@@ -522,6 +524,16 @@ def _thread_state(thread: Any) -> Any:
     return thread
 
 
+def pending_state(thread: Any) -> Any:
+    """The one diagnostic state of this transfer thread, for the node-side wrapper package.
+
+    The wrapper and the patch left in this image share a single in-process state instance (C35): a wrapper that takes
+    over a point of the pending-table group reaches `_diagnostic_pending` and `_diagnostic_lock` through here, under
+    the same first-use invariant, instead of creating a parallel table of its own.
+    """
+    return _thread_state(thread)
+
+
 def _operation(thread: Any) -> str:
     """The task operation of a transfer thread, by its class: save for the sending threads, load for the receiving
     ones, unknown otherwise."""
@@ -534,7 +546,14 @@ def _operation(thread: Any) -> str:
 
 def before_queue(thread: Any, request: Any) -> None:
     """KVTransferThread.add_request and KVCacheStoreSendingThread.add_save_batch, right before a request is queued.
-    After a fatal error of the thread no snapshot is taken."""
+    After a fatal error of the thread no snapshot is taken.
+
+    Both call sites (kv_transfer-02, -06) belong to the pending-table coupling group: once the node-side wrapper
+    records that group, the snapshot is taken there and this notification does nothing, so one submission never
+    enters the table twice.
+    """
+    if not gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+        return
     if thread._fatal_error is None:
         with _thread_state(thread)._diagnostic_lock:
             _capture_pending(thread, request)
@@ -566,24 +585,41 @@ def set_fatal_error(thread: Any, error: BaseException) -> None:
     the same critical section, writes every queued snapshot as not processed (before_queue takes no snapshot once
     it is set)."""
     with _thread_state(thread)._diagnostic_lock:
-        thread._fatal_error = error
-        discard_pending(thread)
+        thread._fatal_error = error  # the thread's own state, never gated: the producer side reads it under this lock
+        if gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+            discard_pending(thread)
 
 
 def discard_pending(thread: Any) -> None:
     """KVTransferThread.run, after a fatal error, under the thread's diagnostic lock: every queued snapshot is written
-    as a task that was not processed."""
-    for pending in thread._diagnostic_pending.values():
+    as a task that was not processed.
+
+    With the group's breaker tripped the table is left untouched and one self-check entry says so (C35).
+    """
+    if gate.bypassed_group(gate.GROUP_POOL_PENDING):
+        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="discard_pending")
+        return
+    table = getattr(thread, "_diagnostic_pending", None)
+    if table is None:  # nothing was ever registered on this thread: no snapshot can be waiting
+        return
+    for pending in table.values():
         for snapshot, _ in pending:
             task = Task(snapshot)
             task.status = "not_processed"
             task.finish(incomplete=True)
-    thread._diagnostic_pending.clear()
+    table.clear()
 
 
 def dispatch_call(thread: Any, request: Any, handle: Any) -> None:
     """KVTransferThread.run, in place of `self._handle_request(request_data)`: handle(request) in the task scope of
-    dispatch()."""
+    dispatch().
+
+    Once the node-side wrapper records this point (kv_transfer-03) it opens the task scope around the same call, so
+    here the request is only handled -- exactly once either way, and the scope is never opened twice.
+    """
+    if not gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+        handle(request)
+        return
     with dispatch(thread, request):
         handle(request)
 
@@ -591,7 +627,15 @@ def dispatch_call(thread: Any, request: Any, handle: Any) -> None:
 @contextmanager
 def dispatch(thread: Any, request: Any):
     """The task scope around one dequeued request's _handle_request. Layerwise requests of one queued batch share a
-    task until its final layer."""
+    task until its final layer.
+
+    With the pending-table group's breaker tripped the table is not read at all and the request is handled plainly,
+    leaving one self-check entry (C35).
+    """
+    if gate.bypassed_group(gate.GROUP_POOL_PENDING):
+        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="dispatch")
+        yield
+        return
     with _thread_state(thread)._diagnostic_lock:
         pending = thread._diagnostic_pending.get(id(request))
         entry = pending.popleft() if pending else None
