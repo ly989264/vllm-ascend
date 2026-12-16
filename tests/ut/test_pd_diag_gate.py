@@ -72,26 +72,58 @@ def test_a_named_group_moves_every_member():
     for member in ("kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06"):
         assert not gate.records_in_patch(member), member
     assert gate.point_hooked(group=gate.GROUP_POOL_PENDING)
-    assert gate.hooked().partial_groups == ()
+    assert gate.hooked().closed_groups == ()
     # The other group is untouched, and so is every permanently in-place point.
     assert gate.records_in_patch("mooncake_hybrid_connector-04")
     assert gate.records_in_patch("mooncake_hybrid_connector-08")
 
 
-def test_a_group_named_by_halves_leaves_the_rest_with_the_patch():
-    """The state the audit reproduced as R4: the node side registers the one point the list names, so a sibling the
-    list does not name has to keep recording here -- otherwise neither side records it."""
+def test_a_member_named_in_the_list_moves_its_whole_group():
+    """C34: a coupling group is the smallest unit that can be moved, so naming one member moves the group -- which
+    is what the node side and the vLLM side do with the same table, and what the cross-side check compares."""
     gate = _with_env(" kv_transfer-03 ")
     assert gate.hooked().ids == frozenset({"kv_transfer-03"})
-    assert gate.hooked().partial_groups == (gate.GROUP_POOL_PENDING,)
+    assert gate.hooked().closed_groups == (gate.GROUP_POOL_PENDING,)
     assert not gate.records_in_patch("kv_transfer-03"), "the point the list names is handed over"
     for sibling in ("kv_transfer-02", "kv_transfer-04", "kv_transfer-06"):
-        assert gate.records_in_patch(sibling), sibling
-    assert gate.records_in_patch("kv_transfer-02", "kv_transfer-06"), "one wrapper over both submission sites"
-    # Asking by group reports the half-named group and hands nothing over.
-    assert not gate.point_hooked(anchor_id="kv_transfer-02", group=gate.GROUP_POOL_PENDING)
+        assert not gate.records_in_patch(sibling), sibling
+    assert not gate.records_in_patch("kv_transfer-02", "kv_transfer-06"), "one wrapper over both submission sites"
+    assert gate.point_hooked(anchor_id="kv_transfer-02", group=gate.GROUP_POOL_PENDING)
+    assert gate.records_in_patch("mooncake_hybrid_connector-05"), "the other group is untouched"
     events = [entry["event"] for entry in gate.selfcheck_records()]
-    assert "gate_read" in events and "group_closure_partial" in events
+    assert "gate_read" in events and "group_closure" in events
+    closure = [entry for entry in gate.selfcheck_records() if entry["event"] == "group_closure"][0]
+    assert closure["group"] == gate.GROUP_POOL_PENDING and closure["listed"] == ["kv_transfer-03"]
+
+
+def test_a_closed_group_with_anchors_the_image_does_not_gate_is_reported():
+    """The ruling's second item: group 2 is a second-phase group, so nothing switches it this round, but a list that
+    reached it would leave its members recording here and a wrapper registered for one of them would record twice."""
+    gate = _with_env("metadata-06")
+    assert gate.point_hooked(anchor_id="metadata-07", group="group:pool_execution_id")
+    assert gate.records_in_patch("metadata-07"), "the image does not gate this anchor, so the patch keeps recording"
+    uncovered = [entry for entry in gate.selfcheck_records() if entry["event"] == "group_closure_uncovered"]
+    assert uncovered and uncovered[0]["group"] == "group:pool_execution_id"
+    assert "metadata-07" in uncovered[0]["uncovered"] and uncovered[0]["permanent"] == []
+
+
+def test_the_permanently_in_place_members_are_named_as_such():
+    gate = _with_env(gate_group := "group:hybrid_request_tasks")
+    assert not gate.records_in_patch("mooncake_hybrid_connector-05")
+    uncovered = [entry for entry in gate.selfcheck_records() if entry["event"] == "group_closure_uncovered"]
+    assert uncovered[0]["group"] == gate_group
+    assert uncovered[0]["permanent"] == ["mooncake_hybrid_connector-13", "mooncake_hybrid_connector-18"]
+    assert uncovered[0]["uncovered"] == uncovered[0]["permanent"], "nothing else of this group is ungated"
+
+
+def test_a_cross_repository_group_reports_only_the_members_of_this_repository():
+    """Group 1 spans both repositories: the vLLM members are not this image's business, and the one member of this
+    repository is permanently in place (C35), which the entry says in as many words."""
+    gate = _with_env("V19")
+    assert gate.point_hooked(anchor_id="V24", group="group:scheduler_output_execution_id")
+    uncovered = [entry for entry in gate.selfcheck_records() if entry["event"] == "group_closure_uncovered"]
+    assert uncovered[0]["uncovered"] == ["recompute_scheduler-05"] == uncovered[0]["permanent"]
+    assert "V24" not in uncovered[0]["uncovered"], "a vLLM anchor is not asked of this image"
 
 
 def test_a_point_with_no_wrapper_counterpart_always_stays_with_the_patch():
@@ -192,7 +224,7 @@ def test_the_list_may_name_a_point_by_its_anchor_or_its_hook():
     assert not gate.records_in_patch("kv_transfer-04")
     assert gate.point_hooked(anchor_id="kv_transfer-04")
     assert gate.point_hooked(hook_id="kv_transfer-04")
-    assert not gate.point_hooked(group=gate.GROUP_POOL_PENDING), "a group named by halves hands nothing over"
+    assert gate.point_hooked(group=gate.GROUP_POOL_PENDING), "the group moves with the member the list names"
     assert not gate.point_hooked(hook_id="mooncake_hybrid_connector-05")
     assert not gate.point_hooked()
 
@@ -269,6 +301,32 @@ def test_a_failing_breaker_query_is_treated_as_not_tripped():
 
     gate.set_bypass_query(raises)
     assert not gate.bypassed("kv_transfer-03")
+
+
+def test_the_image_side_of_the_cross_side_matrix():
+    """The scenarios of the cross-side check (p0_probe_rerun/xcheck_final.py), as this image answers them.
+
+    Each row is a list value, the anchor asked about, and whether the patch in this image records it. The node side
+    answers the opposite for every row that has a wrapper this round, which is what makes the two sides exclusive;
+    the rows kept here are this side's half of that matrix, so a change in the closure cannot pass unnoticed.
+    """
+    pool = ("kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06")
+    rows = []
+    # a member names the group: the whole group is handed over (the four rows the cross-side check found double)
+    rows += [("kv_transfer-02", anchor_id, False) for anchor_id in pool]
+    # the group names itself: unchanged
+    rows += [("group:pool_pending", anchor_id, False) for anchor_id in pool]
+    # the Hybrid table, by a member and by the group
+    rows += [
+        ("mooncake_hybrid_connector-05", "mooncake_hybrid_connector-04", False),
+        ("group:hybrid_request_tasks", "mooncake_hybrid_connector-04", False),
+        ("group:hybrid_request_tasks", "mooncake_hybrid_connector-13", True),  # no wrapper: in place for good
+    ]
+    # nothing listed, and a value that names only the other repository: everything stays here
+    rows += [(None, "kv_transfer-02", True), ("V19", "kv_transfer-02", True)]
+    for listed, anchor_id, expected in rows:
+        gate = _gate() if listed is None else _with_env(listed)
+        assert gate.records_in_patch(anchor_id) is expected, (listed, anchor_id)
 
 
 def test_the_startup_line_names_the_value_and_where_it_came_from():

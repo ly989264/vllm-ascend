@@ -124,6 +124,28 @@ MOVABLE_ANCHORS: frozenset[str] = frozenset({
     "pcp-02", "pcp-03",
 })
 
+#: How an anchor of this repository is told from one of vLLM's: the file-by-file anchor tables of 02 number them
+#: with these prefixes. Only this repository's anchors are the image gate's business.
+_OWN_PREFIXES = (
+    "kv_transfer-", "mooncake_hybrid_connector-", "mooncake_backend-", "metadata-",
+    "pool_scheduler-", "pool_worker-", "recompute_scheduler-", "pcp-",
+)
+
+#: Anchors of this repository that stay in the patch for good (C35, 03:279): they have no wrapper counterpart, so
+#: their absence from MOVABLE_ANCHORS is by definition and not a gap in the gate.
+PERMANENT_ANCHORS: frozenset[str] = frozenset({
+    "mooncake_hybrid_connector-13",
+    "mooncake_hybrid_connector-18",
+    "recompute_scheduler-03",
+    "recompute_scheduler-05",
+})
+
+
+def _ours(anchor_id: str) -> bool:
+    """Whether this anchor is an edit of this repository, as opposed to one of the vLLM side."""
+    return anchor_id.startswith(_OWN_PREFIXES)
+
+
 # A point that only reads state a coupling group produces is not a member of that group (C34: a one-way read of state
 # that stays is no reason to keep a point in place), but it must step aside when the group's breaker trips. This map
 # serves that bypass only: a reader that finds no value writes a self-check entry and never counts a failure (C4), so
@@ -171,15 +193,15 @@ def declare_group(group: str, *identifiers: str) -> None:
 class Hooked(NamedTuple):
     """What PD_DIAG_HOOKED named: the identifiers the wrapper records, and where the value came from.
 
-    `ids` holds exactly what the value named, with nothing added: a point is handed over only where the list says so
-    in as many words. `partial_groups` names the coupling groups the value named by halves, which is a mistake in the
-    list rather than a state to act on -- the points it did not name keep recording here and the self-check record
-    says the list is half a group.
+    `ids` holds exactly what the value named, with nothing added; the coupling groups are resolved where the gate is
+    read, not here. `closed_groups` names the groups the value reached through a member rather than through the
+    group's own identifier: the whole group moves either way (C34), and the record says which member named it, so
+    that a release list written point by point can be read back.
     """
 
     ids: frozenset[str]
     source: str  # "default" (unset or empty), "env", "invalid"
-    partial_groups: tuple[str, ...] = ()
+    closed_groups: tuple[str, ...] = ()
 
 
 def parse_hooked(raw: str | None) -> Hooked:
@@ -197,14 +219,13 @@ def parse_hooked(raw: str | None) -> Hooked:
     if not tokens or any(_TOKEN.match(token) is None for token in tokens):
         return Hooked(frozenset(), "invalid")
     ids = frozenset(anchor_of_token(token) for token in tokens)
-    partial: list[str] = []
+    closed: list[str] = []
     for group, members in _GROUP_MEMBERS.items():
         if group in ids:
             continue
-        listed = [member for member in members if member in ids]
-        if listed and len(listed) < len(members):
-            partial.append(group)
-    return Hooked(ids, "env", tuple(sorted(partial)))
+        if any(member in ids for member in members):
+            closed.append(group)
+    return Hooked(ids, "env", tuple(sorted(closed)))
 
 
 _hooked_read: list[Hooked] = []
@@ -229,7 +250,7 @@ def hooked() -> Hooked:
             "gate_read",
             source=first.source,
             anchors=sorted(first.ids),
-            partial_groups=list(first.partial_groups),
+            closed_groups=list(first.closed_groups),
         )
     return _hooked_read[0]
 
@@ -240,10 +261,10 @@ def records_in_patch(*anchor_ids: str) -> bool:
     Several anchors are passed where one node-side wrapper takes over several of them at once -- the two
     `before_queue` call sites of the pool are one wrapper on one queue -- and the answer then holds for all of them.
 
-    Exactly one side records a point at any moment. A point is handed over only where the list says so in as many
-    words: its anchor id, the hook id that replaces it, or its coupling group's id. A list that names a sibling of
-    the point and nothing else leaves this point with the patch, because the node side registers that sibling alone
-    and would record nothing here (R4, the state the audit reproduced); the half-named group is reported instead.
+    Exactly one side records a point at any moment. A point is handed over where the list names its anchor id (a
+    hook id is read as its anchor), its coupling group's id, or any other member of that group: a coupling group is
+    the smallest unit that can be moved (C34), so naming one member moves the whole group on both sides. The node
+    side and the vLLM side close over a group the same way, and this is the decision the cross-side check compares.
     Never raises: anything unexpected leaves the point with the patch, the behaviour the image had before the gate.
     """
     try:
@@ -253,8 +274,7 @@ def records_in_patch(*anchor_ids: str) -> bool:
         for anchor_id in anchor_ids:
             if anchor_id not in MOVABLE_ANCHORS:
                 continue  # no wrapper point: the patch records it whatever the list says
-            group = _GROUP_OF_ANCHOR.get(anchor_id)
-            if anchor_id in ids or (group is not None and group in ids):
+            if anchor_id in ids or _closed_over([anchor_id], _GROUP_OF_ANCHOR.get(anchor_id), ids):
                 return False
         return True
     except Exception:
@@ -265,9 +285,9 @@ def point_hooked(hook_id: str | None = None, anchor_id: str | None = None, group
     """Whether the node-side wrapper records the point these identifiers name: the question in the wording the
     plugin package (`pd_diag_hooks.is_hooked`) and the vLLM side (`pd_diagnostics.point_hooked`) use.
 
-    Any one of the three being named in the list takes the point over; a group named by halves does not, which is
-    what `_closed_over` on the node side answers for the groups of this repository as well (their membership is
-    deliberately kept out of the node package's table, so its closure holds only for a group named as a group).
+    Any one of the three being named in the list takes the point over, and so does any other member of its coupling
+    group -- the closure of C34, in the same terms as `pd_diag_hooks.gate._closed_over` on the node side, whose table
+    now carries the members of this repository's groups as well.
     Never raises: anything unexpected answers False, leaving the point with the patch.
     """
     try:
@@ -283,10 +303,15 @@ def point_hooked(hook_id: str | None = None, anchor_id: str | None = None, group
 
 
 def _closed_over(own: list[str], group: str | None, listed: frozenset[str]) -> bool:
-    """Whether a coupling group named as a group hands this point over, and the report when it was named by halves.
+    """Whether this point's coupling group hands it over: the list names the group, or names any of its members.
 
-    Mirrors `pd_diag_hooks.gate._closed_over`: the group moves as a whole only where the list names the group, and a
-    list that names some of its members and not the group leaves one self-check entry and changes nothing.
+    Mirrors `pd_diag_hooks.gate._closed_over`: a coupling group is the smallest unit that can be moved (C34), so the
+    whole group goes with any one of its members, and the two sides reach the same answer from the same table. A
+    group named through a member leaves one self-check entry saying which member named it.
+
+    Where a closed-over group holds anchors of this repository that the image gate does not cover, the entry is
+    written at warning level: those anchors keep recording here whatever the list says, and a wrapper registered for
+    one of them before the image gate reaches it would record twice.
     """
     resolved = group
     if resolved is None:
@@ -296,12 +321,22 @@ def _closed_over(own: list[str], group: str | None, listed: frozenset[str]) -> b
                 break
     if not resolved:
         return False
-    if resolved in listed:
-        return True
-    named_members = sorted(member for member in _GROUP_MEMBERS.get(resolved, ()) if member in listed)
+    members = _GROUP_MEMBERS.get(resolved, frozenset())
+    named_members = sorted(member for member in members if member in listed)
+    if resolved not in listed and not named_members:
+        return False
     if named_members:
-        _note("group_closure_partial", group=resolved, listed=named_members, applied_to=own[0] if own else None)
-    return False
+        _note("group_closure", group=resolved, listed=named_members, applied_to=own[0] if own else None)
+    uncovered = sorted(member for member in members if _ours(member) and member not in MOVABLE_ANCHORS)
+    if uncovered:
+        _note(
+            "group_closure_uncovered",
+            group=resolved,
+            uncovered=uncovered,
+            permanent=sorted(member for member in uncovered if member in PERMANENT_ANCHORS),
+            level="warn",
+        )
+    return True
 
 
 def movable(anchor_id: str) -> bool:
@@ -485,8 +520,12 @@ def _default_state(event: str, fields: dict[str, Any]) -> bool:
     return event == "gate_read" and fields.get("source") == "default"
 
 
-def _note(event: str, **fields: Any) -> None:
-    """One self-check entry. Never raises, and never writes the same event twice for the same point."""
+def _note(event: str, level: str = "info", **fields: Any) -> None:
+    """One self-check entry. Never raises, and never writes the same event twice for the same point.
+
+    `level` is "warn" for a state the lab has to see even in a deployment that writes nothing else: such an entry
+    reaches the log whether or not the node package registered a sink for it.
+    """
     try:
         entry = dict(fields, event=event)
         key = "%s/%s" % (event, fields.get("anchor_id") or fields.get("group") or "")
@@ -494,6 +533,9 @@ def _note(event: str, **fields: Any) -> None:
             first = key not in _selfcheck_seen
             _selfcheck_seen.add(key)
             _selfcheck.append(entry)
+        if level == "warn":
+            if first:
+                logger.warning("PD_DIAG_HOOKS gate %s", entry)
         sink = _selfcheck_sink
         if sink is not None:
             try:
@@ -502,6 +544,8 @@ def _note(event: str, **fields: Any) -> None:
                 return
             except Exception:
                 pass
+        if level == "warn":
+            return  # already written above
         # With no node files and nothing switched over, the image behaves as it did before the gate existed: the
         # entry is kept in this process and no line is written (audit 4-1).
         if first and not _default_state(event, fields):
