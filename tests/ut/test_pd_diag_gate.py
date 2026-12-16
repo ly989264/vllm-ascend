@@ -92,6 +92,24 @@ def test_a_point_with_no_wrapper_counterpart_always_stays_with_the_patch():
     assert not gate.records_in_patch("mooncake_hybrid_connector-05")
 
 
+def test_the_coupling_group_number_of_the_consensus_names_both_tables():
+    gate = _with_env("group-5")
+    for member in ("kv_transfer-03", "mooncake_hybrid_connector-04", "mooncake_hybrid_connector-05"):
+        assert not gate.records_in_patch(member), member
+    assert not gate.records_in_patch_group(gate.GROUP_POOL_PENDING)
+    assert not gate.records_in_patch_group(gate.GROUP_HYBRID_REQUEST_TASKS)
+
+
+def test_the_list_may_name_a_point_by_its_anchor_or_its_hook():
+    gate = _with_env("kv_transfer-04")
+    assert not gate.records_in_patch("kv_transfer-04")
+    assert gate.point_hooked(anchor_id="kv_transfer-04")
+    assert gate.point_hooked(hook_id="kv_transfer-04")
+    assert gate.point_hooked(group=gate.GROUP_POOL_PENDING), "the group was closed over"
+    assert not gate.point_hooked(hook_id="mooncake_hybrid_connector-05")
+    assert not gate.point_hooked()
+
+
 def test_the_readers_of_a_group_step_aside_with_its_breaker():
     gate = _gate()
     reader = "mooncake_hybrid_connector-12"

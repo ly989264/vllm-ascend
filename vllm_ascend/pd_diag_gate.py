@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 
 ENV_HOOKED = "PD_DIAG_HOOKED"
 GROUP_PREFIX = "group:"
-BREAKER_LIMIT = 3  # consecutive failures at one point before it stops recording (G5)
+BREAKER_LIMIT = 5  # consecutive failures at one point before it stops recording (G5); the plugin package's
+#                    pd_diag_hooks.breaker.FAILURE_THRESHOLD holds the same number
 _SELFCHECK_KEPT = 256
 
 # A token of PD_DIAG_HOOKED: a hook id such as "kv_transfer-02", or a group id such as "group:pool_pending".
@@ -75,6 +76,12 @@ _GROUP_MEMBERS: dict[str, tuple[str, ...]] = {
 
 _GROUP_OF_HOOK: dict[str, str] = {
     hook: group for group, members in _GROUP_MEMBERS.items() for hook in members
+}
+
+# C34 numbers the coupling groups; its group 5 is the two pending tables together, one on each side of this
+# repository. A list written with that number names both groups of this module.
+_GROUP_ALIASES: dict[str, tuple[str, ...]] = {
+    "group-5": (GROUP_POOL_PENDING, GROUP_HYBRID_REQUEST_TASKS),
 }
 
 # anchor_id -> hook_id, for the anchors a wrapper point can take over. An anchor that is absent from this table has
@@ -119,15 +126,20 @@ def parse_hooked(raw: str | None) -> Hooked:
     if not tokens or any(_TOKEN.match(token) is None for token in tokens):
         return Hooked(frozenset(), "invalid")
     named = set(tokens)
-    ids: set[str] = set(tokens)
+    for alias, groups in _GROUP_ALIASES.items():
+        if alias in named:
+            named.update(groups)
+    ids: set[str] = set(named)
     partial: list[str] = []
     for group, members in _GROUP_MEMBERS.items():
         if group in named:
             ids.update(members)
         elif any(member in named for member in members):
             # Half a coupling group on each side would leave its table silently empty or doubly written (R4), so the
-            # group is closed over here and the self-check record says the value named only part of it.
+            # group is closed over here -- its own id included, so that asking by group answers the same -- and the
+            # self-check record says the value named only part of it.
             ids.update(members)
+            ids.add(group)
             partial.append(group)
     return Hooked(frozenset(ids), "env", tuple(sorted(partial)))
 
@@ -155,14 +167,32 @@ def hooked() -> Hooked:
 def records_in_patch(anchor_id: str) -> bool:
     """True when the patch in this image records this anchor, False when the node-side wrapper does.
 
-    Exactly one side records a point at any moment. Never raises: anything unexpected leaves the point with the
-    patch, which is the behaviour the image had before the gate existed.
+    Exactly one side records a point at any moment. The list may name the point by its anchor id or by the hook id
+    that replaces it; either takes the point over, as on the vLLM side. Never raises: anything unexpected leaves the
+    point with the patch, which is the behaviour the image had before the gate existed.
     """
     try:
         hook_id = _HOOK_OF_ANCHOR.get(anchor_id)
-        return hook_id is None or hook_id not in hooked().ids
+        if hook_id is None:
+            return True
+        ids = hooked().ids
+        return anchor_id not in ids and hook_id not in ids
     except Exception:
         return True
+
+
+def point_hooked(hook_id: str | None = None, anchor_id: str | None = None, group: str | None = None) -> bool:
+    """Whether the node-side wrapper records the point these identifiers name: the question in the wording the
+    plugin package (`pd_diag_hooks.is_hooked`) and the vLLM side (`pd_diagnostics.point_hooked`) use.
+
+    Any one of the three being named in the list takes the point over. Never raises: anything unexpected answers
+    False, leaving the point with the patch.
+    """
+    try:
+        ids = hooked().ids
+        return any(name is not None and name in ids for name in (hook_id, anchor_id, group))
+    except Exception:
+        return False
 
 
 def records_in_patch_group(group_id: str) -> bool:
@@ -324,7 +354,7 @@ def _note(event: str, **fields: Any) -> None:
             except Exception:
                 pass
         if first:
-            logger.info("PD_DIAG gate %s", entry)
+            logger.info("PD_DIAG_HOOKS gate %s", entry)
     except Exception:
         pass
 
