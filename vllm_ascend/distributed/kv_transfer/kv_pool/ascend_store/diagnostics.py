@@ -16,6 +16,70 @@ from vllm.v1.metrics import pd_diagnostics as diag
 
 from vllm_ascend import pd_diag_gate as gate
 
+# The anchors of the pending-table coupling group that the call sites below stand for. before_queue serves two of
+# them: both queue onto the same queue.put, which one node-side wrapper takes over as a whole (02's table).
+_ANCHOR_SUBMIT = ("kv_transfer-02", "kv_transfer-06")
+_ANCHOR_DISPATCH = "kv_transfer-03"
+_ANCHOR_FATAL = "kv_transfer-04"
+
+# Which anchor each decorated function stands for. The decorators below are shared: one `timed("prepare")` serves
+# metadata-02 and -03, `timed("lookup")` serves kv_transfer-05, and `previous_save_fence` serves the two
+# wait_for_previous_save definitions. The gate answers per anchor (C35), so the anchor is resolved from the function
+# the decorator was applied to -- its module and qualified name -- which leaves the anchor lines themselves untouched
+# and the anchors.json hits unchanged.
+_STORE = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+_ANCHOR_OF_FUNCTION: dict[tuple[str, str], str] = {
+    (_STORE + ".metadata", "ChunkedTokenDatabase.prepare_value"): "metadata-02",
+    (_STORE + ".metadata", "ChunkedTokenDatabase.prepare_value_layer"): "metadata-03",
+    (_STORE + ".metadata", "ChunkedTokenDatabase.process_tokens"): "metadata-04",
+    (_STORE + ".metadata", "ChunkedTokenDatabase.process_token_key_strings_with_block_ids"): "metadata-05",
+    (_STORE + ".kv_transfer", "KVTransferThread.lookup"): "kv_transfer-05",
+    (_STORE + ".pool_worker", "BaseKVPoolWorker.wait_for_previous_save"): "pool_worker-02",
+    (_STORE + ".layerwise.pool_worker", "LayerwiseKVPoolWorker.wait_for_previous_save"): "pool_worker-02",
+}
+
+
+def _patch_records(function: Any) -> Any:
+    """Whether the patch records the anchor this decorated function stands for, asked once per process.
+
+    The answer cannot change while the process runs -- the variable is read once and a change needs a restart -- so
+    it is settled on the first call and kept, which keeps the decorated call paths as they were. A function that no
+    anchor of the table names is recorded by the patch, as before the gate existed.
+    """
+    anchor_id = _ANCHOR_OF_FUNCTION.get(
+        (getattr(function, "__module__", ""), getattr(function, "__qualname__", ""))
+    )
+    if anchor_id is None:
+        return lambda: True
+    decided: list[bool] = []
+
+    def records() -> bool:
+        if not decided:
+            decided.append(gate.records_in_patch(anchor_id))
+        return decided[0]
+
+    return records
+
+
+def set_bypass_query(query: Any) -> None:
+    """Registration stub of `pd_diag_hooks.patchside`: the node package's breaker, `query(point, group=None)`.
+
+    Forwarded to pd_diag_gate, where the state every gated point of this repository asks is kept (C35). Never raises.
+    """
+    try:
+        gate.set_bypass_query(query)
+    except Exception:
+        pass
+
+
+def set_selfcheck_sink(sink: Any) -> None:
+    """Registration stub of `pd_diag_hooks.patchside`: its self-check sink, `sink(point, reason)`. Forwarded as
+    above, so a silent skip of a permanently in-place point appears in the hooking self-check record."""
+    try:
+        gate.set_selfcheck_sink(sink)
+    except Exception:
+        pass
+
 MAX_MEMBERS = 128
 MAX_NATIVE_CALLS = 64
 _RETAINED_STAGES = frozenset(("build_key", "lookup", "prepare", "sync", "put"))
@@ -294,8 +358,12 @@ def stage(name: str):
 
 def timed(name: str):
     def decorate(function):
+        records = _patch_records(function)
+
         @wraps(function)
         def wrapped(*args, **kwargs):
+            if not records():  # the node-side wrapper times this call instead
+                return function(*args, **kwargs)
             with stage(name):
                 return function(*args, **kwargs)
 
@@ -322,8 +390,13 @@ def in_stage(name: str, call: Any) -> Any:
 
 def timed_iterator(name: str):
     def decorate(function):
+        records = _patch_records(function)
+
         @wraps(function)
         def wrapped(*args, **kwargs):
+            if not records():  # the node-side wrapper times the iteration instead
+                yield from function(*args, **kwargs)
+                return
             iterator = iter(function(*args, **kwargs))
             while True:
                 try:
@@ -548,11 +621,18 @@ def before_queue(thread: Any, request: Any) -> None:
     """KVTransferThread.add_request and KVCacheStoreSendingThread.add_save_batch, right before a request is queued.
     After a fatal error of the thread no snapshot is taken.
 
-    Both call sites (kv_transfer-02, -06) belong to the pending-table coupling group: once the node-side wrapper
-    records that group, the snapshot is taken there and this notification does nothing, so one submission never
-    enters the table twice.
+    Both call sites (kv_transfer-02, -06) are one wrapper on the node side -- the queue's own put -- so the hand-over
+    covers them together: once the wrapper takes it, the snapshot is taken there and this notification does nothing,
+    and one submission never enters the table twice.
+
+    With the group's breaker tripped no snapshot is taken either: the consumer and the cleanup are bypassed as well,
+    so a snapshot entered here would stay in the table, which grows without bound and mismatches once an id(request)
+    is reused (C34's reverse consequence of this group).
     """
-    if not gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+    if not gate.records_in_patch(*_ANCHOR_SUBMIT):
+        return
+    if gate.bypassed_group(gate.GROUP_POOL_PENDING):
+        gate.note("producer_bypassed", group=gate.GROUP_POOL_PENDING, reader="before_queue")
         return
     if thread._fatal_error is None:
         with _thread_state(thread)._diagnostic_lock:
@@ -586,8 +666,27 @@ def set_fatal_error(thread: Any, error: BaseException) -> None:
     it is set)."""
     with _thread_state(thread)._diagnostic_lock:
         thread._fatal_error = error  # the thread's own state, never gated: the producer side reads it under this lock
-        if gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+        if gate.records_in_patch(_ANCHOR_FATAL):
             discard_pending(thread)
+
+
+def _drop_pending(thread: Any, reader: str) -> None:
+    """Drop what the tripped group left waiting: the queued snapshots and the open layerwise task.
+
+    The caller holds the thread's diagnostic lock. Writes one self-check entry naming the reader that found the group
+    tripped, and never raises -- a bypassed path changes nothing about the transfer it observes.
+    """
+    try:
+        table = getattr(thread, "_diagnostic_pending", None)
+        waiting = sum(len(pending) for pending in table.values()) if table else 0
+        if table:
+            table.clear()
+        if getattr(thread, "_diagnostic_layer_task", None) is not None:
+            thread._diagnostic_layer_task = None
+            thread._diagnostic_layer_key = None
+        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader=reader, dropped=waiting)
+    except Exception:
+        pass
 
 
 def discard_pending(thread: Any) -> None:
@@ -597,7 +696,9 @@ def discard_pending(thread: Any) -> None:
     With the group's breaker tripped the table is left untouched and one self-check entry says so (C35).
     """
     if gate.bypassed_group(gate.GROUP_POOL_PENDING):
-        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="discard_pending")
+        # Already under the thread's diagnostic lock: drop what is waiting instead of leaving it to accumulate by
+        # object id, which is this group's reverse consequence in C34 (audit 1-8).
+        _drop_pending(thread, "discard_pending")
         return
     table = getattr(thread, "_diagnostic_pending", None)
     if table is None:  # nothing was ever registered on this thread: no snapshot can be waiting
@@ -617,7 +718,7 @@ def dispatch_call(thread: Any, request: Any, handle: Any) -> None:
     Once the node-side wrapper records this point (kv_transfer-03) it opens the task scope around the same call, so
     here the request is only handled -- exactly once either way, and the scope is never opened twice.
     """
-    if not gate.records_in_patch_group(gate.GROUP_POOL_PENDING):
+    if not gate.records_in_patch(_ANCHOR_DISPATCH):
         handle(request)
         return
     with dispatch(thread, request):
@@ -633,7 +734,8 @@ def dispatch(thread: Any, request: Any):
     leaving one self-check entry (C35).
     """
     if gate.bypassed_group(gate.GROUP_POOL_PENDING):
-        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="dispatch")
+        with _thread_state(thread)._diagnostic_lock:
+            _drop_pending(thread, "dispatch")
         yield
         return
     with _thread_state(thread)._diagnostic_lock:
@@ -728,8 +830,12 @@ def previous_save_fence(function):
     """Decorator of KVPoolWorker.wait_for_previous_save(self): the whole call is the fence wait of the previous
     save batch. The call names no requests, so the stage carries no released_requests field."""
 
+    records = _patch_records(function)
+
     @wraps(function)
     def wrapped(*args, **kwargs):
+        if not records():  # the node-side wrapper times the fence instead
+            return function(*args, **kwargs)
         with _save_fence("previous_batch_save_fence", None):
             return function(*args, **kwargs)
 

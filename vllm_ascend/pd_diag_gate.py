@@ -26,9 +26,12 @@ The variable is read on first use and kept for the life of the process, the conv
 follows: a change needs the instance restarted.
 
 Three kinds of identifier are kept apart (C38): `anchor_id` names an edit this repository carries, `hook_id` names a
-wrapper point of the plugin package, `contract_id` names a contract assertion. Call sites here pass their own
-`anchor_id`; the table below maps it to the `hook_id` that would replace it, and PD_DIAG_HOOKED holds `hook_id`s and
-group ids, never anchor ids.
+wrapper point of the plugin package (written H-<anchor_id>-<nn>, and used in the registration and the self-check
+record only), `contract_id` names a contract assertion. PD_DIAG_HOOKED is keyed by anchor id and group id, which are
+what both repositories share; a hook id in the list is read as the anchor it replaces.
+
+The gate answers for every anchor of this repository that a wrapper point can take over in the first phase, from
+batch 0 on (C20), so that a batch's stage A needs node files and the variable only and no new image.
 
 Besides the gate the module holds the point-level circuit breaker of G5 and its group-level bypass (C35): a reader of
 state that a tripped point or group produces skips silently instead of reading a half-written or absent table.
@@ -50,74 +53,142 @@ logger = logging.getLogger(__name__)
 
 ENV_HOOKED = "PD_DIAG_HOOKED"
 GROUP_PREFIX = "group:"
+HOOK_PREFIX = "H-"
 BREAKER_LIMIT = 5  # consecutive failures at one point before it stops recording (G5); the plugin package's
 #                    pd_diag_hooks.breaker.FAILURE_THRESHOLD holds the same number
 _SELFCHECK_KEPT = 256
 
-# A token of PD_DIAG_HOOKED: a hook id such as "kv_transfer-02", or a group id such as "group:pool_pending".
+# A token of PD_DIAG_HOOKED: an anchor id such as "kv_transfer-02", a group id such as "group:pool_pending", or a
+# hook id such as "H-kv_transfer-02-01", which is read as the anchor it replaces.
 _TOKEN = re.compile(r"\A[A-Za-z0-9_.:-]+\Z")
+_HOOK_ID = re.compile(r"\AH-(?P<anchor>.+)-(?P<serial>[0-9]+)\Z")
 
-# The coupling groups of this repository (C34 group 5): the two pending tables, each a smallest unit of migration.
-# A group moves as a whole, so naming any one member in PD_DIAG_HOOKED moves all of them.
-GROUP_POOL_PENDING = GROUP_PREFIX + "pool_pending"
-GROUP_HYBRID_REQUEST_TASKS = GROUP_PREFIX + "hybrid_request_tasks"
+# The coupling groups, copied from the node package's own table (pd_diag_hooks/groups.py), members included, so that
+# a list naming a group resolves to the same points on both sides; a unit test compares the two tables in full. One
+# group has exactly one identifier of the form group:<name>; the numbers of C34 are not gate tokens.
+GROUP_ENGINE_STEP_FRAME = "group:engine_step_frame"
+GROUP_POOL_PENDING = "group:pool_pending"
+GROUP_HYBRID_REQUEST_TASKS = "group:hybrid_request_tasks"
 
-_GROUP_MEMBERS: dict[str, tuple[str, ...]] = {
-    # Pool `_diagnostic_pending`, keyed by id(request): entry, exit and cleanup.
-    GROUP_POOL_PENDING: ("kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06"),
-    # Hybrid `pd_request_tasks`, keyed by request id: the producer and the paths that take entries out of it.
-    GROUP_HYBRID_REQUEST_TASKS: (
+_GROUP_MEMBERS: dict[str, frozenset[str]] = {
+    # C34 group 6, on the vLLM side: {V44, V46, V48} with the in-place V49, V50 and the tier-3 V47 share _FRAME and
+    # _pd_queued. Listed here as well, so that a list naming it resolves to the same set in both images.
+    GROUP_ENGINE_STEP_FRAME: frozenset({"V44", "V46", "V47", "V48", "V49", "V50"}),
+    # C34 group 5, one group per pending table, as the gate switches them separately.
+    GROUP_POOL_PENDING: frozenset({"kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06"}),
+    GROUP_HYBRID_REQUEST_TASKS: frozenset({
         "mooncake_hybrid_connector-04",
         "mooncake_hybrid_connector-05",
         "mooncake_hybrid_connector-13",
         "mooncake_hybrid_connector-18",
-    ),
+    }),
 }
 
-_GROUP_OF_HOOK: dict[str, str] = {
-    hook: group for group, members in _GROUP_MEMBERS.items() for hook in members
+# The remaining coupling groups of C34, whose identifiers the node package has not settled yet. Their members are
+# taken from C34 itself so that a list naming one of them resolves here too; the identifier of each is provisional
+# and is replaced by `declare_group` as soon as the node package declares it (the comparison test says which ones are
+# still provisional). Group 2's members span the metadata and pool scheduler anchors; group 1 and group 4 span both
+# repositories, so the vLLM-side members are listed here as well.
+_PROVISIONAL_GROUPS: dict[str, frozenset[str]] = {
+    # C34 group 1: SchedulerOutput.pd_execution_id, its reader and the keyword argument that passes it.
+    "group:scheduler_output_execution_id": frozenset({"V19", "V24", "recompute_scheduler-05"}),
+    # C34 group 2: the execution id inherited onto the pool's connector metadata.
+    "group:pool_execution_id": frozenset({
+        "metadata-06", "metadata-07", "metadata-08", "metadata-09", "metadata-10", "metadata-11",
+        "pool_scheduler-02", "pool_scheduler-03",
+    }),
+    # C34 group 3: the submission start of a streamed input.
+    "group:submission_start": frozenset({"V36", "V55"}),
+    # C34 group 4: the candidate wait of the recompute scheduler.
+    "group:candidate_wait": frozenset({"V22", "recompute_scheduler-03"}),
+    # C34 group 7: the harmony render timing and the boundary that reads it.
+    "group:harmony_render": frozenset({"V13", "V14"}),
+}
+_GROUP_MEMBERS.update(_PROVISIONAL_GROUPS)
+
+_GROUP_OF_ANCHOR: dict[str, str] = {
+    anchor: group for group, members in _GROUP_MEMBERS.items() for anchor in members
 }
 
-# C34 numbers the coupling groups; its group 5 is the two pending tables together, one on each side of this
-# repository. A list written with that number names both groups of this module.
-_GROUP_ALIASES: dict[str, tuple[str, ...]] = {
-    "group-5": (GROUP_POOL_PENDING, GROUP_HYBRID_REQUEST_TASKS),
-}
-
-# anchor_id -> hook_id, for the anchors a wrapper point can take over. An anchor that is absent from this table has
-# no wrapper counterpart -- the permanently in-place points -- so the patch always records it.
-# Batch 0 fills in the minimal set batch 0 is verified against; the remaining anchors join it in each batch's stage A.
-_HOOK_OF_ANCHOR: dict[str, str] = {
-    "kv_transfer-02": "kv_transfer-02",
-    "kv_transfer-03": "kv_transfer-03",
-    "kv_transfer-04": "kv_transfer-04",
-    "kv_transfer-06": "kv_transfer-06",
-    "mooncake_hybrid_connector-04": "mooncake_hybrid_connector-04",
-    "mooncake_hybrid_connector-05": "mooncake_hybrid_connector-05",
-}
+# Every anchor of this repository that a node-side wrapper point can take over in the first phase: the gate answers
+# for all of them from batch 0 on, so that a batch's stage A needs node files and the variable only, and no new
+# image (C20). An anchor absent from this set has no wrapper point -- the permanently in-place ones -- and the patch
+# always records it. Later batches add their anchors here and nowhere else.
+MOVABLE_ANCHORS: frozenset[str] = frozenset({
+    # the pending table of the pool (C34 group 5) and the Hybrid connector's receive tasks
+    "kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06",
+    "mooncake_hybrid_connector-04", "mooncake_hybrid_connector-05",
+    # the C32 whitelist of this side: the shared decorators of the pool and the two PCP connector methods
+    "metadata-02", "metadata-03", "metadata-04", "metadata-05",
+    "kv_transfer-05", "pool_worker-02",  # 02:105 names both wait_for_previous_save definitions this way
+    "pcp-02", "pcp-03",
+})
 
 # A point that only reads state a coupling group produces is not a member of that group (C34: a one-way read of state
-# that stays is no reason to keep a point in place), but it must step aside when the group's breaker trips.
+# that stays is no reason to keep a point in place), but it must step aside when the group's breaker trips. This map
+# serves that bypass only: a reader that finds no value writes a self-check entry and never counts a failure (C4), so
+# nothing here can trip a group.
 _READS_GROUP: dict[str, str] = {
     "mooncake_hybrid_connector-%02d" % number: GROUP_HYBRID_REQUEST_TASKS for number in range(8, 19)
 }
 
 
+def hook_id(anchor_id: str, serial: int = 1) -> str:
+    """The hook id of the wrapper point that replaces this anchor: H-<anchor_id>-<nn> (C38's three columns).
+
+    It names the wrapper in the registration and in the self-check record; the gate itself answers by anchor id, and
+    reads a hook id in the list as the anchor it replaces.
+    """
+    return "%s%s-%02d" % (HOOK_PREFIX, anchor_id, serial)
+
+
+def anchor_of_token(token: str) -> str:
+    """The anchor a list token names: a hook id reduced to its anchor, anything else unchanged."""
+    match = _HOOK_ID.match(token)
+    return match.group("anchor") if match else token
+
+
+def declare_group(group: str, *identifiers: str) -> None:
+    """The node package declares a coupling group it knows, so both sides close over the same set (C34).
+
+    Used for the groups whose identifier this table still carries provisionally: declaring the settled identifier
+    adds it with its members, and the provisional entry is dropped when it holds the same members.
+    """
+    try:
+        members = frozenset(value for value in identifiers if value)
+        _GROUP_MEMBERS[group] = _GROUP_MEMBERS.get(group, frozenset()) | members
+        for name, provisional in list(_PROVISIONAL_GROUPS.items()):
+            if name != group and provisional and provisional <= _GROUP_MEMBERS[group]:
+                _GROUP_MEMBERS.pop(name, None)
+                _PROVISIONAL_GROUPS.pop(name, None)
+        for anchor in _GROUP_MEMBERS[group]:
+            _GROUP_OF_ANCHOR[anchor] = group
+        _note("group_declared", group=group, members=sorted(_GROUP_MEMBERS[group]))
+    except Exception:
+        pass
+
+
 class Hooked(NamedTuple):
-    """What PD_DIAG_HOOKED named: the hook ids the wrapper records, and where the value came from."""
+    """What PD_DIAG_HOOKED named: the identifiers the wrapper records, and where the value came from.
+
+    `ids` holds exactly what the value named, with nothing added: a point is handed over only where the list says so
+    in as many words. `partial_groups` names the coupling groups the value named by halves, which is a mistake in the
+    list rather than a state to act on -- the points it did not name keep recording here and the self-check record
+    says the list is half a group.
+    """
 
     ids: frozenset[str]
     source: str  # "default" (unset or empty), "env", "invalid"
-    partial_groups: tuple[str, ...] = ()  # groups the value named only part of, closed over by this module
+    partial_groups: tuple[str, ...] = ()
 
 
 def parse_hooked(raw: str | None) -> Hooked:
-    """PD_DIAG_HOOKED to the set of hook ids the wrapper records.
+    """PD_DIAG_HOOKED to the identifiers the wrapper records.
 
-    Unset or empty: nothing, "default". A comma-separated list of hook ids and group ids: those ids with every
-    coupling group closed over, "env"; surrounding blanks of a token are dropped, the way VLLM_PD_DEVICE_STAGES
-    already reads a list. Anything else (a token with a space or any other character outside the set, or a value
-    with no token at all): nothing, "invalid" -- every point stays with the patch.
+    Unset or empty: nothing, "default". A comma-separated list of hook ids, anchor ids and group ids: exactly those,
+    "env"; surrounding blanks of a token are dropped, the way VLLM_PD_DEVICE_STAGES already reads a list. Anything
+    else (a token with a space or any other character outside the set, or a value with no token at all): nothing,
+    "invalid" -- every point stays with the patch.
     """
     if raw is None or raw.strip() == "":
         return Hooked(frozenset(), "default")
@@ -125,23 +196,15 @@ def parse_hooked(raw: str | None) -> Hooked:
     tokens = [token for token in tokens if token != ""]
     if not tokens or any(_TOKEN.match(token) is None for token in tokens):
         return Hooked(frozenset(), "invalid")
-    named = set(tokens)
-    for alias, groups in _GROUP_ALIASES.items():
-        if alias in named:
-            named.update(groups)
-    ids: set[str] = set(named)
+    ids = frozenset(anchor_of_token(token) for token in tokens)
     partial: list[str] = []
     for group, members in _GROUP_MEMBERS.items():
-        if group in named:
-            ids.update(members)
-        elif any(member in named for member in members):
-            # Half a coupling group on each side would leave its table silently empty or doubly written (R4), so the
-            # group is closed over here -- its own id included, so that asking by group answers the same -- and the
-            # self-check record says the value named only part of it.
-            ids.update(members)
-            ids.add(group)
+        if group in ids:
+            continue
+        listed = [member for member in members if member in ids]
+        if listed and len(listed) < len(members):
             partial.append(group)
-    return Hooked(frozenset(ids), "env", tuple(sorted(partial)))
+    return Hooked(ids, "env", tuple(sorted(partial)))
 
 
 _hooked_read: list[Hooked] = []
@@ -149,34 +212,51 @@ _hooked_lock = threading.Lock()
 
 
 def hooked() -> Hooked:
-    """What this process runs with, read from the environment on first use and kept for its life."""
+    """What this process runs with, read from the environment on first use and kept for its life.
+
+    The self-check entry of that first read is written after the lock is released: the entry may reach a logger, and
+    this function is reached from inside the transfer threads' own locks, so nothing here may hold a lock of its own
+    while logging (audit 4-1).
+    """
+    first = None
     if not _hooked_read:
         with _hooked_lock:
             if not _hooked_read:
-                answer = parse_hooked(os.environ.get(ENV_HOOKED))
-                _hooked_read.append(answer)
-                _note(
-                    "gate_read",
-                    source=answer.source,
-                    hook_ids=sorted(answer.ids),
-                    partial_groups=list(answer.partial_groups),
-                )
+                first = parse_hooked(os.environ.get(ENV_HOOKED))
+                _hooked_read.append(first)
+    if first is not None:
+        _note(
+            "gate_read",
+            source=first.source,
+            anchors=sorted(first.ids),
+            partial_groups=list(first.partial_groups),
+        )
     return _hooked_read[0]
 
 
-def records_in_patch(anchor_id: str) -> bool:
-    """True when the patch in this image records this anchor, False when the node-side wrapper does.
+def records_in_patch(*anchor_ids: str) -> bool:
+    """True when the patch in this image records these anchors, False when the node-side wrapper does.
 
-    Exactly one side records a point at any moment. The list may name the point by its anchor id or by the hook id
-    that replaces it; either takes the point over, as on the vLLM side. Never raises: anything unexpected leaves the
-    point with the patch, which is the behaviour the image had before the gate existed.
+    Several anchors are passed where one node-side wrapper takes over several of them at once -- the two
+    `before_queue` call sites of the pool are one wrapper on one queue -- and the answer then holds for all of them.
+
+    Exactly one side records a point at any moment. A point is handed over only where the list says so in as many
+    words: its anchor id, the hook id that replaces it, or its coupling group's id. A list that names a sibling of
+    the point and nothing else leaves this point with the patch, because the node side registers that sibling alone
+    and would record nothing here (R4, the state the audit reproduced); the half-named group is reported instead.
+    Never raises: anything unexpected leaves the point with the patch, the behaviour the image had before the gate.
     """
     try:
-        hook_id = _HOOK_OF_ANCHOR.get(anchor_id)
-        if hook_id is None:
-            return True
         ids = hooked().ids
-        return anchor_id not in ids and hook_id not in ids
+        if not ids:
+            return True
+        for anchor_id in anchor_ids:
+            if anchor_id not in MOVABLE_ANCHORS:
+                continue  # no wrapper point: the patch records it whatever the list says
+            group = _GROUP_OF_ANCHOR.get(anchor_id)
+            if anchor_id in ids or (group is not None and group in ids):
+                return False
+        return True
     except Exception:
         return True
 
@@ -185,38 +265,89 @@ def point_hooked(hook_id: str | None = None, anchor_id: str | None = None, group
     """Whether the node-side wrapper records the point these identifiers name: the question in the wording the
     plugin package (`pd_diag_hooks.is_hooked`) and the vLLM side (`pd_diagnostics.point_hooked`) use.
 
-    Any one of the three being named in the list takes the point over. Never raises: anything unexpected answers
-    False, leaving the point with the patch.
+    Any one of the three being named in the list takes the point over; a group named by halves does not, which is
+    what `_closed_over` on the node side answers for the groups of this repository as well (their membership is
+    deliberately kept out of the node package's table, so its closure holds only for a group named as a group).
+    Never raises: anything unexpected answers False, leaving the point with the patch.
     """
     try:
         ids = hooked().ids
-        return any(name is not None and name in ids for name in (hook_id, anchor_id, group))
+        own = [anchor_of_token(name) if name and not name.startswith(GROUP_PREFIX) else name
+               for name in (hook_id, anchor_id, group) if name]
+        for name in own:
+            if name in ids:
+                return True
+        return _closed_over(own, group, ids)
     except Exception:
         return False
 
 
-def records_in_patch_group(group_id: str) -> bool:
-    """True when the patch in this image records the points of this coupling group.
+def _closed_over(own: list[str], group: str | None, listed: frozenset[str]) -> bool:
+    """Whether a coupling group named as a group hands this point over, and the report when it was named by halves.
 
-    A coupling group switches as a whole (C34), so the answer holds for every member; a shared helper that several
-    members of one group reach asks this instead of naming one of them.
+    Mirrors `pd_diag_hooks.gate._closed_over`: the group moves as a whole only where the list names the group, and a
+    list that names some of its members and not the group leaves one self-check entry and changes nothing.
     """
-    try:
-        ids = hooked().ids
-        return not any(member in ids for member in _GROUP_MEMBERS.get(group_id, ()))
-    except Exception:
+    resolved = group
+    if resolved is None:
+        for name in own:
+            resolved = _GROUP_OF_ANCHOR.get(anchor_of_token(name)) or _READS_GROUP.get(name)
+            if resolved:
+                break
+    if not resolved:
+        return False
+    if resolved in listed:
         return True
+    named_members = sorted(member for member in _GROUP_MEMBERS.get(resolved, ()) if member in listed)
+    if named_members:
+        _note("group_closure_partial", group=resolved, listed=named_members, applied_to=own[0] if own else None)
+    return False
 
 
-def hook_of(anchor_id: str) -> str | None:
-    """The wrapper point that can take this anchor over, or None for a permanently in-place point."""
-    return _HOOK_OF_ANCHOR.get(anchor_id)
+def movable(anchor_id: str) -> bool:
+    """Whether a node-side wrapper point can take this anchor over at all; False for an in-place point."""
+    return anchor_id in MOVABLE_ANCHORS
 
 
 def group_of(anchor_id: str) -> str | None:
     """The coupling group this anchor belongs to, or the one it reads from; None when it touches neither."""
-    hook_id = _HOOK_OF_ANCHOR.get(anchor_id, anchor_id)
-    return _GROUP_OF_HOOK.get(hook_id) or _READS_GROUP.get(anchor_id)
+    return _GROUP_OF_ANCHOR.get(anchor_id) or _READS_GROUP.get(anchor_id)
+
+
+def group_members() -> dict[str, frozenset[str]]:
+    """The whole table, for the test that compares it with the node package's own."""
+    return dict(_GROUP_MEMBERS)
+
+
+def provisional_groups() -> tuple[str, ...]:
+    """The groups whose identifier the node package has not settled yet."""
+    return tuple(sorted(_PROVISIONAL_GROUPS))
+
+
+def ungate(owner: Any, anchors: dict[str, str]) -> tuple[str, ...]:
+    """Take the in-place decorators off the attributes a node-side wrapper has taken over. Returns what it undid.
+
+    `anchors` maps an attribute of `owner` to the anchor id its decorator stands for. Where the list hands that
+    anchor over, the attribute is put back to the function the decorator wrapped (`__wrapped__`), so that exactly one
+    side records and the anchor line itself stays as it is. Read once, when the module is first imported, which is
+    the same "first use, then a restart to change it" the rest of the gate follows. Never raises.
+    """
+    undone = []
+    for attribute, anchor_id in anchors.items():
+        try:
+            if records_in_patch(anchor_id):
+                continue
+            wrapper = getattr(owner, attribute, None)
+            original = getattr(wrapper, "__wrapped__", None)
+            if original is None:
+                _note("ungate_failed", anchor_id=anchor_id, reason="no __wrapped__ on %s" % attribute)
+                continue
+            setattr(owner, attribute, original)
+            undone.append(anchor_id)
+            _note("ungated", anchor_id=anchor_id, attribute=attribute)
+        except Exception as error:
+            _note("ungate_failed", anchor_id=anchor_id, reason=type(error).__name__)
+    return tuple(undone)
 
 
 # ---------------------------------------------------------------- circuit breaker (G5) and its group bypass (C35)
@@ -228,11 +359,12 @@ _tripped_groups: set[str] = set()
 _bypass_query: Callable[[str], bool] | None = None
 
 
-def set_bypass_query(query: Callable[[str], bool] | None) -> None:
-    """The plugin package registers its own breaker here, so both sides step aside at the same moment.
+def set_bypass_query(query: Callable[..., bool] | None) -> None:
+    """Registration stub: the node package hands its breaker here, so both sides step aside at the same moment.
 
-    The query takes an anchor id and answers whether that point must not record. It is asked before this module's own
-    state; an error in it is treated as "not tripped".
+    The signature is the one `pd_diag_hooks.patchside` hands over: `query(point, group=None) -> bool`, answering
+    whether that point or that coupling group must stop recording. It is asked before this module's own state; an
+    error in it, or a signature that does not take the group, is treated as "not tripped".
     """
     global _bypass_query
     _bypass_query = query
@@ -249,7 +381,7 @@ def bypassed(anchor_id: str) -> bool:
         query = _bypass_query
         if query is not None:
             try:
-                if query(anchor_id):
+                if query(anchor_id, group_of(anchor_id)):
                     return True
             except Exception:
                 pass
@@ -275,7 +407,7 @@ def bypassed_group(group_id: str) -> bool:
         if query is None:
             return False
         try:
-            return bool(query(group_id))
+            return bool(query(None, group_id))
         except Exception:
             return False
     except Exception:
@@ -283,8 +415,13 @@ def bypassed_group(group_id: str) -> bool:
 
 
 def failed(anchor_id: str, reason: str) -> None:
-    """One failure of the diagnostics at this point. BREAKER_LIMIT in a row stop it recording (G5), and with it the
-    coupling group it produces or reads state for (C35). Never raises."""
+    """One failure of a write path of the diagnostics: a record this point could not write.
+
+    BREAKER_LIMIT failures in a row stop the point recording (G5), and with it the coupling group whose state it
+    produces (C35). Only write paths count: a reader that finds no value writes a self-check entry and counts
+    nothing (C4), so a group is never tripped by the readers of state it keeps -- a missing value is the silent class
+    of C34, not a fault of the point that reads it. `anchor_id` may name a coupling group where one write path
+    serves several anchors of it. Never raises."""
     try:
         with _breaker_lock:
             count = _failures.get(anchor_id, 0) + 1
@@ -301,8 +438,10 @@ def failed(anchor_id: str, reason: str) -> None:
 
 
 def succeeded(anchor_id: str) -> None:
-    """The diagnostics at this point ran: the run of consecutive failures ends. A tripped point stays tripped for the
-    life of the process. Never raises."""
+    """A write path of this point wrote its record: the run of consecutive failures ends.
+
+    Counted per record written, not per step of writing it, so a point that fails the same way every time reaches the
+    limit instead of oscillating. A tripped point stays tripped for the life of the process. Never raises."""
     try:
         if _failures.get(anchor_id):
             with _breaker_lock:
@@ -330,11 +469,20 @@ _selfcheck_seen: set[str] = set()
 _selfcheck_sink: Callable[[dict[str, Any]], None] | None = None
 
 
-def set_selfcheck_sink(sink: Callable[[dict[str, Any]], None] | None) -> None:
-    """The plugin package registers its self-check record sink here; until it does, records are kept in this process
-    and can be read with selfcheck_records()."""
+def set_selfcheck_sink(sink: Callable[..., None] | None) -> None:
+    """Registration stub: the node package hands its self-check record sink here.
+
+    The signature is the one `pd_diag_hooks.patchside` hands over: `sink(point, reason) -> None`, where a permanently
+    in-place point reports a silent skip. Until it is registered the entries are kept in this process and can be read
+    with selfcheck_records().
+    """
     global _selfcheck_sink
     _selfcheck_sink = sink
+
+
+def _default_state(event: str, fields: dict[str, Any]) -> bool:
+    """Whether this entry only says that nothing is switched over: the state of an image without node files."""
+    return event == "gate_read" and fields.get("source") == "default"
 
 
 def _note(event: str, **fields: Any) -> None:
@@ -349,11 +497,14 @@ def _note(event: str, **fields: Any) -> None:
         sink = _selfcheck_sink
         if sink is not None:
             try:
-                sink(entry)
+                point = fields.get("anchor_id") or fields.get("group") or fields.get("reader") or "pd_diag_gate"
+                sink(point, "%s %s" % (event, {name: value for name, value in fields.items() if name != "event"}))
                 return
             except Exception:
                 pass
-        if first:
+        # With no node files and nothing switched over, the image behaves as it did before the gate existed: the
+        # entry is kept in this process and no line is written (audit 4-1).
+        if first and not _default_state(event, fields):
             logger.info("PD_DIAG_HOOKS gate %s", entry)
     except Exception:
         pass

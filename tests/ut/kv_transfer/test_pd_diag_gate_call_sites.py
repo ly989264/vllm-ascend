@@ -32,6 +32,19 @@ _GATE = os.path.join(_ROOT, "vllm_ascend", "pd_diag_gate.py")
 _HYBRID = os.path.join(_ROOT, "vllm_ascend", "distributed", "kv_transfer", "kv_p2p",
                        "mooncake_hybrid_connector_pd_diag.py")
 _POOL = os.path.join(_ROOT, "vllm_ascend", "distributed", "kv_transfer", "kv_pool", "ascend_store", "diagnostics.py")
+_STORE = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+
+
+def _counting_stage(entered):
+    """A stand-in for the module's own `stage`, so a test can see whether a call was timed on this side."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def stage(name, retained=True):
+        entered.append(name)
+        yield
+
+    return stage
 
 
 def _load(name, path):
@@ -103,8 +116,25 @@ def test_a_tripped_group_makes_the_in_place_readers_skip():
     hybrid.stage_begin(req_meta, "prepare")
     hybrid.transfer_status(req_meta, "skipped")
     hybrid.mark_request_done(req_meta)
-    assert req_meta["_pd_diag"] == {"open_stages": {}}, "a bypassed reader writes nothing and raises nothing"
+    # A bypassed reader writes nothing, raises nothing, and takes the task's own state with it (audit 1-8).
+    assert req_meta == {"request_id": "r-1"}
     assert any(entry["event"] == "reader_bypassed" for entry in gate.selfcheck_records())
+
+
+def test_a_tripped_group_drops_the_request_summaries_in_flight():
+    """Audit 1-8: a bypassed task never reaches the path that takes its request out of the summary table."""
+    import threading
+
+    gate, hybrid = _hybrid(None)
+    receiver = types.SimpleNamespace(request_task_counts_lock=threading.Lock(),
+                                     pd_request_tasks={"r-1": {"pending_tasks": 1}}, pd_diag_level=3)
+    handled = []
+    wrapped = hybrid.handle_request(lambda receiver, req_meta: handled.append(req_meta["request_id"]))
+    for _ in range(gate.BREAKER_LIMIT):
+        gate.failed("mooncake_hybrid_connector-13", "injected")
+    wrapped(receiver, {"request_id": "r-2", "all_task_done": True})
+    assert handled == ["r-2"], "the receive task runs as it always did"
+    assert receiver.pd_request_tasks == {}, "nothing is left in flight"
 
 
 def test_the_in_place_readers_tolerate_a_task_that_was_never_created():
@@ -123,7 +153,7 @@ def test_the_submission_snapshot_is_taken_by_one_side_only():
     thread = types.SimpleNamespace(_fatal_error=None, tp_rank=0)
     pool.before_queue(thread, object())  # the wrapper takes the snapshot; nothing is created here
     assert not hasattr(thread, "_diagnostic_pending")
-    assert not gate.records_in_patch_group(gate.GROUP_POOL_PENDING)
+    assert not gate.records_in_patch("kv_transfer-02", "kv_transfer-06")
 
 
 def test_the_dequeue_still_handles_the_request_when_the_wrapper_scopes_it():
@@ -143,14 +173,123 @@ def test_the_fatal_error_is_set_whichever_side_clears_the_table():
     assert thread._fatal_error is error, "the assignment is the thread's own work, never gated"
 
 
-def test_a_tripped_group_leaves_the_pending_table_alone():
+def test_a_tripped_group_stops_the_producer_too():
+    """B3: with the consumer and the cleanup bypassed, a snapshot taken here would never leave the table."""
     gate, pool = _pool(None)
     thread = types.SimpleNamespace(_fatal_error=None, tp_rank=0)
-    pool.pending_state(thread)._diagnostic_pending["kept"] = "not written as not_processed"
+    for _ in range(gate.BREAKER_LIMIT):
+        gate.failed("kv_transfer-02", "injected")
+    pool.before_queue(thread, object())
+    assert not hasattr(thread, "_diagnostic_pending"), "nothing is entered into the table once the group tripped"
+    entries = [entry for entry in gate.selfcheck_records() if entry["event"] == "producer_bypassed"]
+    assert entries and entries[-1]["reader"] == "before_queue"
+
+
+def test_a_tripped_group_drops_what_is_waiting_in_the_pending_table():
+    """Audit 1-8: the consumer and the cleanup are bypassed, so a snapshot left in the table would stay there for
+    the life of the thread and mismatch once an id(request) is reused."""
+    gate, pool = _pool(None)
+    thread = types.SimpleNamespace(_fatal_error=None, tp_rank=0)
+    state = pool.pending_state(thread)
+    state._diagnostic_pending[id(thread)] = ["a snapshot taken before the breaker tripped"]
+    state._diagnostic_layer_task = "an open layerwise task"
     for _ in range(gate.BREAKER_LIMIT):
         gate.failed("kv_transfer-04", "injected")
     pool.discard_pending(thread)
-    assert thread._diagnostic_pending == {"kept": "not written as not_processed"}
+    assert thread._diagnostic_pending == {}, "nothing is left waiting"
+    assert thread._diagnostic_layer_task is None
+    dropped = [entry for entry in gate.selfcheck_records() if entry.get("dropped")]
+    assert dropped and dropped[-1]["reader"] == "discard_pending"
+
+
+def test_a_tripped_group_drops_the_table_from_the_consumer_as_well():
+    gate, pool = _pool(None)
+    thread = types.SimpleNamespace(_fatal_error=None, tp_rank=0)
+    pool.pending_state(thread)._diagnostic_pending[id(thread)] = ["waiting"]
+    for _ in range(gate.BREAKER_LIMIT):
+        gate.failed("kv_transfer-03", "injected")
+    handled = []
+    with pool.dispatch(thread, "request"):
+        handled.append("the request is handled all the same")
+    assert handled and thread._diagnostic_pending == {}
+
+
+def _as(function, module, qualname):
+    """The function as the decorator sees it where the anchor is: its module and qualified name are what the
+    decorator reads to tell one anchor of a shared decorator from another."""
+    function.__module__ = module
+    function.__qualname__ = qualname
+    return function
+
+
+def test_a_shared_decorator_tells_its_anchors_apart():
+    """One `timed` serves several anchors (audit 3-4): the anchor comes from the function it was applied to."""
+    gate, pool = _pool("kv_transfer-05")
+    entered = []
+    pool.stage = _counting_stage(entered)
+
+    def prepare_value(self):
+        return "prepared"
+
+    def lookup(self):
+        return "looked up"
+
+    prepare = pool.timed("prepare")(_as(prepare_value, _STORE + ".metadata", "ChunkedTokenDatabase.prepare_value"))
+    looked = pool.timed("lookup")(_as(lookup, _STORE + ".kv_transfer", "KVTransferThread.lookup"))
+    assert prepare(None) == "prepared"
+    assert looked(None) == "looked up"
+    assert entered == ["prepare"], "kv_transfer-05 is recorded on the node side, metadata-02 still here"
+    assert not gate.records_in_patch("kv_transfer-05") and gate.records_in_patch("metadata-02")
+
+
+def test_the_fence_of_both_pool_workers_answers_for_one_anchor():
+    gate, pool = _pool("pool_worker-02")
+    entered = []
+    pool._save_fence = _counting_stage(entered)
+
+    def wait_for_previous_save(self):
+        return "waited"
+
+    for module, qualname in ((_STORE + ".pool_worker", "BaseKVPoolWorker.wait_for_previous_save"),
+                             (_STORE + ".layerwise.pool_worker", "LayerwiseKVPoolWorker.wait_for_previous_save")):
+        fenced = pool.previous_save_fence(_as(wait_for_previous_save, module, qualname))
+        assert fenced(None) == "waited"
+    assert entered == [], "both definitions are one anchor, and it is recorded on the node side"
+    assert not gate.records_in_patch("pool_worker-02")
+
+
+def test_a_handed_over_iterator_point_stays_a_generator():
+    import inspect
+
+    gate, pool = _pool("metadata-04")
+    entered = []
+    pool.stage = _counting_stage(entered)
+
+    def process_tokens(self):
+        yield "one"
+        yield "two"
+
+    wrapped = pool.timed_iterator("build_key")(
+        _as(process_tokens, _STORE + ".metadata", "ChunkedTokenDatabase.process_tokens")
+    )
+    assert inspect.isgeneratorfunction(wrapped), "the protocol is the same whichever side records"
+    assert list(wrapped(None)) == ["one", "two"]
+    assert entered == [], "the node side times the iteration"
+    assert not gate.records_in_patch("metadata-04")
+
+
+def test_nothing_is_switched_over_by_default():
+    gate, pool = _pool(None)
+    entered = []
+    pool.stage = _counting_stage(entered)
+
+    def prepare_value(self):
+        return "prepared"
+
+    prepare = pool.timed("prepare")(_as(prepare_value, _STORE + ".metadata", "ChunkedTokenDatabase.prepare_value"))
+    assert prepare(None) == "prepared"
+    assert entered == ["prepare"], "with no list every point is timed by the patch"
+    assert gate.records_in_patch("metadata-02")
 
 
 if __name__ == "__main__":  # runnable without pytest, torch or vllm

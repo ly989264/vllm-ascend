@@ -28,6 +28,30 @@ from vllm_ascend import pd_diag_gate as gate
 # the request-task coupling group, so they step aside with that group's breaker instead (see _pd_task).
 _ANCHOR_QUEUE = "mooncake_hybrid_connector-04"  # the receive task's identity and queue time
 _ANCHOR_SCOPE = "mooncake_hybrid_connector-05"  # the task scope around _handle_request
+_ANCHOR_DONE = "mooncake_hybrid_connector-08"  # the end of the KV-load envelope
+_ANCHOR_NATIVE = "mooncake_hybrid_connector-13"  # the native batch read, with -18 on the other path
+
+
+def set_bypass_query(query: Any) -> None:
+    """Registration stub of `pd_diag_hooks.patchside`: the node package's breaker, `query(point, group=None)`.
+
+    The node files hand it to this module because the patch of this file is what the node package knows by name; the
+    state it governs is kept in pd_diag_gate, which every gated point of this repository asks, so it is forwarded
+    there (C35). Never raises: the process starts whether or not node files are present.
+    """
+    try:
+        gate.set_bypass_query(query)
+    except Exception:
+        pass
+
+
+def set_selfcheck_sink(sink: Any) -> None:
+    """Registration stub of `pd_diag_hooks.patchside`: its self-check sink, `sink(point, reason)`. Forwarded as
+    above, so a silent skip of a permanently in-place point appears in the hooking self-check record."""
+    try:
+        gate.set_selfcheck_sink(sink)
+    except Exception:
+        pass
 
 MAX_TRANSFER_NATIVE_CALLS = 64
 # The per-task record (pd_transfer_summary, scope task) is written this long after the task ends, by one daemon
@@ -97,6 +121,36 @@ def _write_all_tasks() -> None:
         _finish_now(record, fields)
 
 
+def _receiver_level(receiver: Any) -> int:
+    """This receiving thread's diagnostics level: what the queueing point wrote on it, else this process's own.
+
+    With the queueing point recorded on the node side the attribute may not be there; falling back to the highest
+    level would write the request fields that PD_DIAG_LEVEL=1 leaves out, so the process's own level is read instead
+    (audit 4-2).
+    """
+    level = getattr(receiver, "pd_diag_level", None)
+    return level if type(level) is int and level in (1, 2, 3) else _pd_diag_level()
+
+
+def _drop_request_tasks(receiver: Any, reader: str) -> None:
+    """Drop the request summaries a tripped group left behind, under the lock that guards them.
+
+    A bypassed task writes no record and never reaches the path that takes its request out of the table, so the
+    entries in flight at the moment the breaker tripped would stay there for the life of the thread (audit 1-8).
+    Never raises.
+    """
+    try:
+        summaries = getattr(receiver, "pd_request_tasks", None)
+        if not summaries:
+            return
+        with receiver.request_task_counts_lock:
+            dropped = len(summaries)
+            summaries.clear()
+        gate.note("reader_bypassed", group=gate.GROUP_HYBRID_REQUEST_TASKS, reader=reader, dropped=dropped)
+    except Exception:
+        pass
+
+
 def _pd_task(req_meta: dict[str, Any], reader: str) -> dict[str, Any] | None:
     """Diagnostics of a receive task; None when it was queued without them.
 
@@ -106,6 +160,8 @@ def _pd_task(req_meta: dict[str, Any], reader: str) -> dict[str, Any] | None:
     """
     if gate.bypassed_group(gate.GROUP_HYBRID_REQUEST_TASKS):
         gate.note("reader_bypassed", group=gate.GROUP_HYBRID_REQUEST_TASKS, reader=reader)
+        if isinstance(req_meta, dict):
+            req_meta.pop("_pd_diag", None)  # the task's own state goes with it, so nothing is left half written
         return None
     return req_meta.get("_pd_diag") or None
 
@@ -148,8 +204,9 @@ def mark_request_done(req_meta: dict[str, Any]) -> None:
         task = _pd_task(req_meta, "mark_request_done")
         if task is not None:
             task["request_done_ns"] = time.monotonic_ns()
-    except Exception:
-        pass
+            gate.succeeded(_ANCHOR_DONE)
+    except Exception as error:
+        gate.failed(_ANCHOR_DONE, type(error).__name__)
 
 
 # Request-level fields left out at diagnostics level 1; the per-task records keep their own timings.
@@ -319,6 +376,9 @@ def handle_request(func):
 
     @functools.wraps(func)
     def wrapper(receiver: Any, req_meta: dict[str, Any]) -> None:
+        if gate.bypassed_group(gate.GROUP_HYBRID_REQUEST_TASKS):
+            _drop_request_tasks(receiver, "handle_request")
+            return func(receiver, req_meta)
         task = _pd_task(req_meta, "handle_request") if gate.records_in_patch(_ANCHOR_SCOPE) else None
         if task is None:
             return func(receiver, req_meta)
@@ -454,8 +514,8 @@ def _pd_receiver_finish_task(
         with receiver.request_task_counts_lock:
             # The summary table and the level belong to the queueing point (-04): absent once that point records on
             # the node side or its breaker has tripped, and this task record then stands on its own.
-            summaries = getattr(receiver, "pd_request_tasks", None) or {}
-            summary = summaries.get(req_meta["request_id"])
+            summaries = getattr(receiver, "pd_request_tasks", None)
+            summary = summaries.get(req_meta["request_id"]) if summaries is not None else None
             if summary is None:
                 return
             summary["pending_tasks"] -= 1
@@ -469,7 +529,7 @@ def _pd_receiver_finish_task(
                 summary["first_queued_ns"] = task["queued_ns"]
             if task.get("request_done_ns") is not None:
                 summary["request_done_ns"] = task["request_done_ns"]
-            if getattr(receiver, "pd_diag_level", 3) >= 2:
+            if _receiver_level(receiver) >= 2:
                 stages = task["associated_stages"]
                 for key, value in (
                     ("task_max_queue_wait_ns", start_ns - task["queued_ns"]),
@@ -517,12 +577,13 @@ def _pd_receiver_finish_task(
                 complete=not completed["native_calls_dropped"],
                 incomplete=bool(completed["native_calls_dropped"]),
             )
-            if getattr(receiver, "pd_diag_level", 3) < 2:
+            if _receiver_level(receiver) < 2:
                 for key in _PD_LEVEL2_REQUEST_FIELDS:
                     del fields[key]
             diag.emit("pd_transfer_summary", **fields)
-    except Exception:
-        pass
+        gate.succeeded(_ANCHOR_SCOPE)
+    except Exception as error:
+        gate.failed(_ANCHOR_SCOPE, type(error).__name__)
 
 
 def transfer_batch(
@@ -568,9 +629,9 @@ def transfer_batch(
                 # The summary table belongs to the queueing point (-04). With that point recorded on the node side,
                 # or once the group's breaker has tripped, the table and the level may not be on the thread at all;
                 # this reader then leaves the native read's own timings as the only record of the batch.
-                summaries = getattr(receiver, "pd_request_tasks", None) or {}
-                summary = summaries.get(req_meta["request_id"])
-                if summary is not None and getattr(receiver, "pd_diag_level", 3) >= 2:
+                summaries = getattr(receiver, "pd_request_tasks", None)
+                summary = summaries.get(req_meta["request_id"]) if summaries is not None else None
+                if summary is not None and _receiver_level(receiver) >= 2:
                     if summary["transfer_start_ns"] is None:
                         summary["transfer_start_ns"] = start_ns
                     else:
@@ -585,8 +646,9 @@ def transfer_batch(
                 exceptions=int(error_type is not None),
                 completion="native_read_return",
             )
-        except Exception:
-            pass
+            gate.succeeded(_ANCHOR_NATIVE)
+        except Exception as error:
+            gate.failed(_ANCHOR_NATIVE, type(error).__name__)
 
 
 # ---------------------------------------------------------------- MooncakeConnectorScheduler
