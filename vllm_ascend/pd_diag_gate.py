@@ -58,10 +58,10 @@ BREAKER_LIMIT = 5  # consecutive failures at one point before it stops recording
 #                    pd_diag_hooks.breaker.FAILURE_THRESHOLD holds the same number
 _SELFCHECK_KEPT = 256
 
-# A token of PD_DIAG_HOOKED: an anchor id such as "kv_transfer-02", a group id such as "group:pool_pending", or a
-# hook id such as "H-kv_transfer-02-01", which is read as the anchor it replaces.
+# A token of PD_DIAG_HOOKED: an anchor id such as "kv_transfer-02", or a group id such as "group:pool_pending".
+# A hook id (H-<anchor_id>-<nn>) is not a key of this list: the node package and the vLLM side do not read one
+# either, so a value that holds one hands nothing over here -- the token is simply not an identifier any point has.
 _TOKEN = re.compile(r"\A[A-Za-z0-9_.:-]+\Z")
-_HOOK_ID = re.compile(r"\AH-(?P<anchor>.+)-(?P<serial>[0-9]+)\Z")
 
 # The coupling groups, copied from the node package's own table (pd_diag_hooks/groups.py), members included, so that
 # a list naming a group resolves to the same points on both sides; a unit test compares the two tables in full. One
@@ -122,7 +122,28 @@ MOVABLE_ANCHORS: frozenset[str] = frozenset({
     "metadata-02", "metadata-03", "metadata-04", "metadata-05",
     "kv_transfer-05", "pool_worker-02",  # 02:105 names both wait_for_previous_save definitions this way
     "pcp-02", "pcp-03",
+    # the rest of this repository's first-phase deletable anchors (anchors_v524.json: phase1_stage_b_deletable),
+    # each asked where the patch's own helper decides to record
+    "kv_transfer-07", "kv_transfer-09", "kv_transfer-11", "kv_transfer-12", "kv_transfer-13",
+    "pool_worker-05", "pool_worker-06", "pool_worker-08",
+    "mooncake_hybrid_connector-06", "mooncake_hybrid_connector-07", "mooncake_hybrid_connector-19",
+    "recompute_scheduler-02", "recompute_scheduler-04", "recompute_scheduler-06",
 })
+
+#: The anchors a single helper serves together: the node side binds one wrapper per object (anchors_v524.json gives
+#: `binding: instance` for these), so that wrapper intercepts every call site of that object and the gate answers for
+#: them as one. Naming any of them in the list hands all of them over.
+NATIVE_PUT_ANCHORS = ("kv_transfer-09", "kv_transfer-11", "kv_transfer-12", "pool_worker-08")
+NATIVE_GET_ANCHORS = ("kv_transfer-13", "pool_worker-05", "pool_worker-06")
+
+#: One wrapper serves each of these sets, so the gate hands the whole set over as soon as the list names any of its
+#: anchors -- the same closure a coupling group gets, for the same reason: naming one and not the others would leave
+#: the rest recorded by both sides. They are not coupling groups of C34 (they share no process state), so they carry
+#: no group identifier and the list cannot name them as a set.
+_SHARED_BINDINGS: tuple[frozenset[str], ...] = (
+    frozenset(NATIVE_PUT_ANCHORS),
+    frozenset(NATIVE_GET_ANCHORS),
+)
 
 #: How an anchor of this repository is told from one of vLLM's: the file-by-file anchor tables of 02 number them
 #: with these prefixes. Only this repository's anchors are the image gate's business.
@@ -165,9 +186,9 @@ def hook_id(anchor_id: str, serial: int = 1) -> str:
 
 
 def anchor_of_token(token: str) -> str:
-    """The anchor a list token names: a hook id reduced to its anchor, anything else unchanged."""
-    match = _HOOK_ID.match(token)
-    return match.group("anchor") if match else token
+    """The anchor a list token names. Kept for the call sites' sake: a token is its own anchor id, and a hook id is
+    not reduced to one -- the three sides read anchor ids and group ids only, so any other token names no point."""
+    return token
 
 
 def declare_group(group: str, *identifiers: str) -> None:
@@ -207,16 +228,18 @@ class Hooked(NamedTuple):
 def parse_hooked(raw: str | None) -> Hooked:
     """PD_DIAG_HOOKED to the identifiers the wrapper records.
 
-    Unset or empty: nothing, "default". A comma-separated list of hook ids, anchor ids and group ids: exactly those,
-    "env"; surrounding blanks of a token are dropped, the way VLLM_PD_DEVICE_STAGES already reads a list. Anything
-    else (a token with a space or any other character outside the set, or a value with no token at all): nothing,
-    "invalid" -- every point stays with the patch.
+    Unset, empty, or holding separators only (","): nothing, "default" -- the answer the node package and the vLLM
+    side give for the same value. A comma-separated list of anchor ids and group ids: exactly those, "env";
+    surrounding blanks of a token are dropped, the way VLLM_PD_DEVICE_STAGES already reads a list. A token with a
+    space or any other character outside the set: nothing, "invalid" -- every point stays with the patch.
     """
     if raw is None or raw.strip() == "":
         return Hooked(frozenset(), "default")
     tokens = [part.strip() for part in raw.split(",")]
     tokens = [token for token in tokens if token != ""]
-    if not tokens or any(_TOKEN.match(token) is None for token in tokens):
+    if not tokens:
+        return Hooked(frozenset(), "default")  # "," or ",,": nothing named, the same answer all three sides give
+    if any(_TOKEN.match(token) is None for token in tokens):
         return Hooked(frozenset(), "invalid")
     ids = frozenset(anchor_of_token(token) for token in tokens)
     closed: list[str] = []
@@ -274,7 +297,7 @@ def records_in_patch(*anchor_ids: str) -> bool:
         for anchor_id in anchor_ids:
             if anchor_id not in MOVABLE_ANCHORS:
                 continue  # no wrapper point: the patch records it whatever the list says
-            if anchor_id in ids or _closed_over([anchor_id], _GROUP_OF_ANCHOR.get(anchor_id), ids):
+            if _handed_over(anchor_id, ids):
                 return False
         return True
     except Exception:
@@ -297,9 +320,31 @@ def point_hooked(hook_id: str | None = None, anchor_id: str | None = None, group
         for name in own:
             if name in ids:
                 return True
-        return _closed_over(own, group, ids)
+        if _closed_over(own, group, ids):
+            return True
+        return any(_handed_over(name, ids) for name in own if not name.startswith(GROUP_PREFIX))
     except Exception:
         return False
+
+
+def _handed_over(anchor_id: str, listed: frozenset[str]) -> bool:
+    """Whether the node side records this anchor: the list names it, its coupling group, or a sibling of either.
+
+    "Sibling" covers both closures: a coupling group moves as a whole (C34), and so does a set of anchors that one
+    wrapper serves, because one wrapper on one object intercepts every call site of that object.
+    """
+    if anchor_id in listed:
+        return True
+    if _closed_over([anchor_id], _GROUP_OF_ANCHOR.get(anchor_id), listed):
+        return True
+    for members in _SHARED_BINDINGS:
+        if anchor_id not in members:
+            continue
+        named = sorted(member for member in members if member in listed)
+        if named:
+            _note("shared_binding_closure", anchor_id=anchor_id, listed=named)
+            return True
+    return False
 
 
 def _closed_over(own: list[str], group: str | None, listed: frozenset[str]) -> bool:
@@ -366,6 +411,13 @@ def ungate(owner: Any, anchors: dict[str, str]) -> tuple[str, ...]:
     anchor over, the attribute is put back to the function the decorator wrapped (`__wrapped__`), so that exactly one
     side records and the anchor line itself stays as it is. Read once, when the module is first imported, which is
     the same "first use, then a restart to change it" the rest of the gate follows. Never raises.
+
+    Two states are left alone: an attribute that wraps nothing (a decorator of the other repository read the same
+    list and returned the plain function, so it has already stepped aside) and one the node package wrapped itself
+    (`__pd_diag_hook__`), which this call must never undo. Neither counts as a failure.
+
+    No call site of this repository needs it while the decorators of both repositories read the list themselves; it
+    is kept for a deployment whose vLLM image predates that, and for the unit tests of this module.
     """
     undone = []
     for attribute, anchor_id in anchors.items():
@@ -373,9 +425,14 @@ def ungate(owner: Any, anchors: dict[str, str]) -> tuple[str, ...]:
             if records_in_patch(anchor_id):
                 continue
             wrapper = getattr(owner, attribute, None)
+            if hasattr(wrapper, "__pd_diag_hook__"):
+                # The node package's own wrapper. Taking this one off would undo the hand-over itself.
+                _note("ungate_skipped", anchor_id=anchor_id, reason="node-side wrapper on %s" % attribute)
+                continue
             original = getattr(wrapper, "__wrapped__", None)
             if original is None:
-                _note("ungate_failed", anchor_id=anchor_id, reason="no __wrapped__ on %s" % attribute)
+                # Nothing was wrapped: a decorator of the vLLM side that read the same list and returned the plain
+                # function. It has already stepped aside, which is the state this call wanted (audit P1-3).
                 continue
             setattr(owner, attribute, original)
             undone.append(anchor_id)

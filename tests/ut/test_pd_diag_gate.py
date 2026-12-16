@@ -58,11 +58,20 @@ def test_unset_leaves_every_point_with_the_patch():
 
 
 def test_malformed_value_leaves_every_point_with_the_patch():
-    for raw in ("kv_transfer 03", "kv_transfer-03;kv_transfer-02", ",", "ещё"):
+    for raw in ("kv_transfer 03", "kv_transfer-03;kv_transfer-02", "ещё"):
         gate = _with_env(raw)
         assert gate.hooked().source == "invalid", raw
         assert gate.records_in_patch("kv_transfer-03"), raw
         assert gate.records_in_patch("kv_transfer-02", "kv_transfer-06"), raw
+
+
+def test_a_value_of_separators_only_reads_as_unset():
+    """"," and ",,": nothing is named, which all three sides answer as "default" rather than as a malformed value."""
+    for raw in (",", ",,", " , "):
+        gate = _with_env(raw)
+        assert gate.hooked().source == "default", raw
+        assert gate.hooked().ids == frozenset(), raw
+        assert gate.records_in_patch("kv_transfer-03"), raw
 
 
 def test_a_named_group_moves_every_member():
@@ -133,27 +142,44 @@ def test_a_point_with_no_wrapper_counterpart_always_stays_with_the_patch():
     assert not gate.records_in_patch("mooncake_hybrid_connector-05")
 
 
-def test_the_list_is_keyed_by_anchor_and_group_and_reads_a_hook_id_as_its_anchor():
-    """The cross-repository key of PD_DIAG_HOOKED is the anchor id and group:<name>; a hook id names its anchor."""
+def test_a_hook_id_in_the_list_names_no_point_on_either_side():
+    """The key of PD_DIAG_HOOKED is the anchor id and group:<name>, and nothing else.
+
+    The node package and the vLLM side read a hook id as a token they do not know, so a value holding one hands
+    nothing over there. Reducing it to its anchor here would hand the whole group over on this side alone and leave
+    the four points of the pool table recorded by neither (R4, audit P1-2).
+    """
     gate = _with_env("H-kv_transfer-03-01")
-    assert gate.hooked().ids == frozenset({"kv_transfer-03"})
-    assert not gate.records_in_patch("kv_transfer-03")
+    assert gate.hooked().ids == frozenset({"H-kv_transfer-03-01"})
+    for anchor in ("kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06"):
+        assert gate.records_in_patch(anchor), anchor
+    assert not gate.point_hooked(anchor_id="kv_transfer-03", group=gate.GROUP_POOL_PENDING)
+    # The hook id itself stays the name of the wrapper in the registration and the self-check record.
     assert gate.hook_id("kv_transfer-03") == "H-kv_transfer-03-01"
     assert gate.hook_id("pool_worker-02", 2) == "H-pool_worker-02-02"
-    assert gate.anchor_of_token("group:pool_pending") == "group:pool_pending"
 
 
 def test_every_first_phase_movable_anchor_of_this_side_answers_from_batch_0():
     """C20: a batch's stage A needs node files and the variable, not a new image, so the gate answers for every
     anchor of the first phase -- the C32 whitelist of this side included -- from batch 0 on."""
     gate = _gate()
-    whitelist = (
+    whitelist = (  # the C32 whitelist of this side: 9 call sites, 8 anchor ids
         "metadata-02", "metadata-03", "metadata-04", "metadata-05",
         "kv_transfer-05", "pool_worker-02", "pcp-02", "pcp-03",
     )
-    for anchor in whitelist:
+    rest = (  # the remaining phase1_stage_b_deletable anchors that record something
+        "kv_transfer-07", "kv_transfer-09", "kv_transfer-11", "kv_transfer-12", "kv_transfer-13",
+        "pool_worker-05", "pool_worker-06", "pool_worker-08",
+        "mooncake_hybrid_connector-06", "mooncake_hybrid_connector-07", "mooncake_hybrid_connector-19",
+        "recompute_scheduler-02", "recompute_scheduler-04", "recompute_scheduler-06",
+    )
+    group_five = (  # the two pending tables, whose movable members are gated at their own call sites
+        "kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06",
+        "mooncake_hybrid_connector-04", "mooncake_hybrid_connector-05",
+    )
+    assert gate.MOVABLE_ANCHORS == frozenset(whitelist + rest + group_five)
+    for anchor in whitelist + rest:
         assert gate.movable(anchor), anchor
-    for anchor in whitelist:
         switched = _with_env(anchor)
         assert not switched.records_in_patch(anchor), anchor
         assert switched.records_in_patch("mooncake_hybrid_connector-08"), "an in-place point is untouched"
@@ -206,6 +232,31 @@ def test_a_handed_over_decorator_is_taken_off_the_class():
     assert Connector._start_load_kv(None) == "recorded by the patch"
 
 
+def test_ungate_leaves_an_unwrapped_attribute_and_a_node_wrapper_alone():
+    """Audit P1-3: a decorator of the other repository that read the same list returned the plain function, which is
+    the state this call wanted -- not a failure; a wrapper the node package installed must never be taken off."""
+    gate = _with_env("pcp-02,pcp-03")
+
+    def plain(self):
+        return "stepped aside already"
+
+    def node_wrapper(self):
+        return "recorded by the node package"
+
+    node_wrapper.__wrapped__ = plain
+    node_wrapper.__pd_diag_hook__ = "H-pcp-03-01"
+
+    class Connector:
+        _start_load_kv = plain
+        finish_forward = node_wrapper
+
+    assert gate.ungate(Connector, {"_start_load_kv": "pcp-02", "finish_forward": "pcp-03"}) == ()
+    assert Connector.finish_forward(None) == "recorded by the node package"
+    events = [entry["event"] for entry in gate.selfcheck_records()]
+    assert "ungate_failed" not in events, "an attribute that wraps nothing is not a failure"
+    assert "ungate_skipped" in events
+
+
 def test_the_group_is_named_by_its_own_identifier_only():
     """The two tables are two groups, named as the node package names them; the number of C34 is not a gate token."""
     gate = _with_env("group-5")
@@ -219,13 +270,13 @@ def test_the_group_is_named_by_its_own_identifier_only():
     assert gate.records_in_patch("kv_transfer-03"), "the other group is untouched"
 
 
-def test_the_list_may_name_a_point_by_its_anchor_or_its_hook():
+def test_the_list_names_a_point_by_its_anchor():
     gate = _with_env("kv_transfer-04")
     assert not gate.records_in_patch("kv_transfer-04")
     assert gate.point_hooked(anchor_id="kv_transfer-04")
-    assert gate.point_hooked(hook_id="kv_transfer-04")
     assert gate.point_hooked(group=gate.GROUP_POOL_PENDING), "the group moves with the member the list names"
-    assert not gate.point_hooked(hook_id="mooncake_hybrid_connector-05")
+    assert not gate.point_hooked(anchor_id="mooncake_hybrid_connector-05")
+    assert not gate.point_hooked(hook_id=gate.hook_id("kv_transfer-04")), "a hook id is not a key of the list"
     assert not gate.point_hooked()
 
 

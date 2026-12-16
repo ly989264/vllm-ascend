@@ -12,8 +12,6 @@ from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
 from vllm.v1.metrics import pd_hooks
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
-from vllm_ascend import pd_diag_gate
-
 
 def prepare_pcp_query_metadata(metadata, states, local_states, world_size):
     """Keep graph inputs at fixed addresses across capture and real steps."""
@@ -173,15 +171,6 @@ class PCPHiSparseConnector(ActiveKVConnector):
         if not self._disabled:
             self.prepare_host_mirror()
         return super().finish_forward()
-
-
-# P9 gate: these two methods carry diagnostics decorators of the vLLM side (pcp-02, pcp-03). Where the list hands one
-# of them to a node-side wrapper, the decorator is taken off again here, so that exactly one side records the call and
-# the decorated lines themselves stay as they are. Read once, when this module is first imported.
-pd_diag_gate.ungate(
-    PCPHiSparseConnector,
-    {"_start_load_kv": "pcp-02", "finish_forward": "pcp-03"},
-)
 
 
 def adapt_pcp_hisparse_connector(runner):

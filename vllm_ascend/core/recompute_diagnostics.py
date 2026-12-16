@@ -15,12 +15,32 @@ from typing import Any
 
 from vllm.v1.metrics import pd_hooks
 
+from vllm_ascend import pd_diag_gate as gate
+
+#: The anchors of recompute_scheduler.py that a node-side wrapper can take over in the first phase. Each helper of
+#: this module asks the gate for its own anchor, so that exactly one side records the call (C35); the one helper
+#: that is not asked is `queue_transition`, which recompute_scheduler-03 keeps in place for good.
+_ANCHOR_SCOPE = "recompute_scheduler-02"
+_ANCHOR_LOOKUP = "recompute_scheduler-04"
+_ANCHOR_SCHEDULED = "recompute_scheduler-06"
+
 queue_transition = pd_hooks.request.queue_transition
-lookup = pd_hooks.scheduler.lookup
+
+
+def lookup(sched: Any, get_num_new_matched_tokens: Any) -> Any:
+    """`lookup(self, connector.get_num_new_matched_tokens)(...)`: one external KV lookup, timed.
+
+    Handed over, the call is returned as it is, so the lookup runs exactly as it would without diagnostics.
+    """
+    if not gate.records_in_patch(_ANCHOR_LOOKUP):
+        return get_num_new_matched_tokens
+    return pd_hooks.scheduler.lookup(sched, get_num_new_matched_tokens)
 
 
 def schedule_scope(schedule):
     """Decorator of RecomputeScheduler.schedule: vLLM's scheduler record around the whole call."""
+    if not gate.records_in_patch(_ANCHOR_SCOPE):
+        return schedule  # the node-side wrapper opens the record around the same call
     scope = getattr(pd_hooks.scheduler, "schedule_scope", None)
     if scope is not None:
         return scope(schedule)
@@ -48,6 +68,8 @@ def scheduled(
     preempted_reqs: list[Any],
 ) -> None:
     """After the scheduler output is built, before _update_after_schedule(): vLLM's after_schedule hook."""
+    if not gate.records_in_patch(_ANCHOR_SCHEDULED):
+        return
     pd_hooks.scheduler.after_schedule(
         scheduler,
         num_scheduled_tokens,

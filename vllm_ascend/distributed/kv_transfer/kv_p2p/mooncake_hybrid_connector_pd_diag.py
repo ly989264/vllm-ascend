@@ -28,7 +28,10 @@ from vllm_ascend import pd_diag_gate as gate
 # the request-task coupling group, so they step aside with that group's breaker instead (see _pd_task).
 _ANCHOR_QUEUE = "mooncake_hybrid_connector-04"  # the receive task's identity and queue time
 _ANCHOR_SCOPE = "mooncake_hybrid_connector-05"  # the task scope around _handle_request
-_ANCHOR_DONE = "mooncake_hybrid_connector-08"  # the end of the KV-load envelope
+_ANCHOR_DONE = "mooncake_hybrid_connector-08"
+_ANCHOR_SUCCEEDED = "mooncake_hybrid_connector-06"
+_ANCHOR_RAISED = "mooncake_hybrid_connector-07"
+_ANCHOR_LINK = "mooncake_hybrid_connector-19"  # the end of the KV-load envelope
 _ANCHOR_NATIVE = "mooncake_hybrid_connector-13"  # the native batch read, with -18 on the other path
 
 
@@ -430,6 +433,8 @@ def set_outcome(req_meta: dict[str, Any], status: str, exc: BaseException | None
 
 def transfer_succeeded(req_meta: dict[str, Any]) -> None:
     """The transfer returned: succeeded, or skipped when it had nothing to read."""
+    if not gate.records_in_patch(_ANCHOR_SUCCEEDED):
+        return
     task = _pd_task(req_meta, "transfer_succeeded")
     if task is not None:
         task["status"] = "skipped" if task.get("transfer_status") in ("skipped", "no_work") else "succeeded"
@@ -443,6 +448,8 @@ def transfer_failed(req_meta: dict[str, Any], exc: BaseException) -> None:
 
 def transfer_raised(req_meta: dict[str, Any]) -> None:
     """In an except block around the transfer: transfer_failed with the exception being handled."""
+    if not gate.records_in_patch(_ANCHOR_RAISED):
+        return
     exc = sys.exc_info()[1]
     if exc is not None:
         transfer_failed(req_meta, exc)
@@ -658,7 +665,11 @@ def consumer_link(scheduler: Any, meta: Any, req_id: str, scheduler_output: Any)
     """build_connector_meta (D): map request req_id to this step's execution and to its producer request."""
     try:  # diagnostics must never break scheduling
         req_meta = meta.requests[req_id]
+        # The execution id travels with the request to the worker side, which reads it whichever side records the
+        # link, so it is set before the gate is asked -- the same treatment the thread's _fatal_error gets.
         req_meta.pd_execution_id = getattr(scheduler_output, "pd_execution_id", None)
+        if not gate.records_in_patch(_ANCHOR_LINK):
+            return
         link = diag.Batch(
             "pd_transfer_summary",
             scope="link",

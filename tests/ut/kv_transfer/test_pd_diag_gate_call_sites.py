@@ -195,11 +195,60 @@ def test_a_tripped_group_drops_what_is_waiting_in_the_pending_table():
     state._diagnostic_layer_task = "an open layerwise task"
     for _ in range(gate.BREAKER_LIMIT):
         gate.failed("kv_transfer-04", "injected")
-    pool.discard_pending(thread)
+    assert pool.discard_pending(thread) == 1, "the count goes back to the caller, which has the lock"
     assert thread._diagnostic_pending == {}, "nothing is left waiting"
     assert thread._diagnostic_layer_task is None
+    assert [entry for entry in gate.selfcheck_records() if entry.get("dropped")] == [], (
+        "no self-check entry is written while the caller holds the diagnostic lock (audit P2-1)")
+
+
+def test_the_fatal_error_path_writes_the_bypass_entry_after_the_lock():
+    gate, pool = _pool(None)
+    thread = types.SimpleNamespace(_fatal_error=None, tp_rank=0)
+    pool.pending_state(thread)._diagnostic_pending[id(thread)] = ["waiting"]
+    for _ in range(gate.BREAKER_LIMIT):
+        gate.failed("kv_transfer-04", "injected")
+    error = RuntimeError("the transfer thread died")
+    pool.set_fatal_error(thread, error)
+    assert thread._fatal_error is error, "the thread's own state is never gated"
+    assert thread._diagnostic_pending == {}
     dropped = [entry for entry in gate.selfcheck_records() if entry.get("dropped")]
-    assert dropped and dropped[-1]["reader"] == "discard_pending"
+    assert dropped and dropped[-1]["reader"] == "discard_pending" and dropped[-1]["dropped"] == 1
+
+
+def test_the_native_calls_are_handed_over_as_one_object():
+    """kv_transfer-09/-11/-12 and pool_worker-08 are one wrapper on one store object (binding: instance), so the
+    gate answers for them together; the call itself runs whichever side records it."""
+    gate, pool = _pool("kv_transfer-11,pool_worker-05")
+    calls = []
+
+    class Store:
+        def put(self, keys, addrs, sizes, **options):
+            calls.append(("put", options))
+            return [True]
+
+        def get(self, keys, addrs, sizes):
+            calls.append(("get", None))
+            return [True]
+
+    store = Store()
+    assert pool.put(store, ["k"], [[1]], [[2]], memory_location="host") == [True]
+    assert pool.get(store, ["k"], [[1]], [[2]]) == [True]
+    assert calls == [("put", {"memory_location": "host"}), ("get", None)]
+    for anchor in gate.NATIVE_PUT_ANCHORS:
+        assert not gate.records_in_patch(anchor), anchor
+    for anchor in gate.NATIVE_GET_ANCHORS:
+        assert not gate.records_in_patch(anchor), anchor
+    # The two objects are switched apart: a list that names only a write site leaves the read sites here.
+    write_only = _pool("kv_transfer-09")[0]
+    assert not write_only.records_in_patch("pool_worker-08")
+    assert write_only.records_in_patch("kv_transfer-13"), "the read path is a different wrapper"
+
+
+def test_the_store_result_hook_is_asked_for_its_own_anchor():
+    gate, pool = _pool("kv_transfer-07")
+    assert pool.store_result(False) is False, "the value the call site reads is never changed by the gate"
+    assert not gate.records_in_patch("kv_transfer-07")
 
 
 def test_a_tripped_group_drops_the_table_from_the_consumer_as_well():
@@ -276,6 +325,51 @@ def test_a_handed_over_iterator_point_stays_a_generator():
     assert list(wrapped(None)) == ["one", "two"]
     assert entered == [], "the node side times the iteration"
     assert not gate.records_in_patch("metadata-04")
+
+
+def _recompute(value):
+    """The scheduler record module of RecomputeScheduler, with vLLM's scheduler hooks stubbed."""
+    gate = _modules(value)
+    hooks = types.ModuleType("vllm.v1.metrics.pd_hooks")
+    calls = []
+    hooks.scheduler = types.SimpleNamespace(
+        lookup=lambda sched, call: (lambda *a, **k: calls.append("lookup") or call(*a, **k)),
+        schedule_scope=lambda schedule: (lambda *a, **k: calls.append("scope") or schedule(*a, **k)),
+        after_schedule=lambda *a, **k: calls.append("after_schedule"),
+    )
+    hooks.request = types.SimpleNamespace(queue_transition=lambda *a, **k: calls.append("queue_transition"))
+    sys.modules["vllm.v1.metrics"].pd_hooks = hooks
+    sys.modules["vllm.v1.metrics.pd_hooks"] = hooks
+    module = _load("recompute_diagnostics_under_test",
+                   os.path.join(_ROOT, "vllm_ascend", "core", "recompute_diagnostics.py"))
+    return gate, module, calls
+
+
+def test_the_scheduler_record_asks_for_each_of_its_three_anchors():
+    """recompute_scheduler-02, -04 and -06 share one module; -03 (queue_transition) stays in place for good."""
+    gate, recompute, calls = _recompute("recompute_scheduler-04")
+
+    def body(self, throttle_prefills=False):
+        return "scheduled"
+
+    assert recompute.schedule_scope(body)(None) == "scheduled"
+    assert recompute.lookup(None, lambda n: n)(7) == 7, "the lookup itself runs whichever side times it"
+    recompute.scheduled(None, None, {}, {}, 0, [])
+    assert calls == ["scope", "after_schedule"], "only the lookup was handed over"
+    assert not gate.records_in_patch("recompute_scheduler-04")
+    assert gate.records_in_patch("recompute_scheduler-02") and gate.records_in_patch("recompute_scheduler-06")
+
+
+def test_the_handed_over_scheduler_scope_returns_the_method_untouched():
+    gate, recompute, calls = _recompute("recompute_scheduler-02,recompute_scheduler-06")
+
+    def body(self, throttle_prefills=False):
+        return "scheduled"
+
+    assert recompute.schedule_scope(body) is body, "no wrapper is put on the method at all"
+    recompute.scheduled(None, None, {}, {}, 0, [])
+    assert calls == [], "both points are recorded on the node side"
+    assert gate.records_in_patch("recompute_scheduler-03"), "the permanently in-place point is untouched"
 
 
 def test_nothing_is_switched_over_by_default():

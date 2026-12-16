@@ -314,7 +314,7 @@ def add(**counts: int) -> None:
 def store_result(succeeded: Any) -> Any:
     """KVCacheStoreSendingThread._handle_request: the value _handle_stored_request returned. Anything but True is
     counted, so a save job that returned False without a failed backend call does not read as succeeded."""
-    if succeeded is not True:
+    if succeeded is not True and gate.records_in_patch("kv_transfer-07"):
         add(store_returned_false=1)
     return succeeded
 
@@ -551,7 +551,12 @@ def native_call(operation: str, key_count: int, sizes: Any, mode: str, call: Any
 
 def put(store: Any, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], **options: Any):
     """store.put, timed as this task's "put" stage. The per-key outcome is counted by the mooncake_put native call
-    inside MooncakeBackend.put. `options` carries the call's own keyword arguments, such as memory_location."""
+    inside MooncakeBackend.put. `options` carries the call's own keyword arguments, such as memory_location.
+
+    The call itself is the transfer's, and runs whichever side records it; only the timing is this side's.
+    """
+    if not gate.records_in_patch(*gate.NATIVE_PUT_ANCHORS):
+        return store.put(keys, addrs, sizes, **options)
     with backend("put", len(keys), sizes, mode="nested"):
         return store.put(keys, addrs, sizes, **options)
 
@@ -559,6 +564,8 @@ def put(store: Any, keys: list[str], addrs: list[list[int]], sizes: list[list[in
 def get(store: Any, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
     """store.get, with the call's returned per-key result counted for this task, which decides a load task's
     status."""
+    if not gate.records_in_patch(*gate.NATIVE_GET_ANCHORS):
+        return store.get(keys, addrs, sizes)
     with backend("get", len(keys), sizes) as call:
         result = store.get(keys, addrs, sizes)
         call.result(result)
@@ -664,17 +671,22 @@ def set_fatal_error(thread: Any, error: BaseException) -> None:
     """KVTransferThread.run, in place of `self._fatal_error = e`: sets it under the thread's diagnostic lock and, in
     the same critical section, writes every queued snapshot as not processed (before_queue takes no snapshot once
     it is set)."""
+    dropped = None
     with _thread_state(thread)._diagnostic_lock:
         thread._fatal_error = error  # the thread's own state, never gated: the producer side reads it under this lock
         if gate.records_in_patch(_ANCHOR_FATAL):
-            discard_pending(thread)
+            dropped = discard_pending(thread)
+    if dropped is not None:  # the group was bypassed: the entry is written with no diagnostic lock held (P2-1)
+        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="discard_pending", dropped=dropped)
 
 
-def _drop_pending(thread: Any, reader: str) -> None:
-    """Drop what the tripped group left waiting: the queued snapshots and the open layerwise task.
+def _drop_pending(thread: Any) -> int:
+    """Drop what the tripped group left waiting -- the queued snapshots and the open layerwise task -- and say how
+    many entries that was.
 
-    The caller holds the thread's diagnostic lock. Writes one self-check entry naming the reader that found the group
-    tripped, and never raises -- a bypassed path changes nothing about the transfer it observes.
+    The caller holds the thread's diagnostic lock, so nothing here writes a self-check entry: that entry may reach a
+    logger, and no record path of this module takes the logging lock while holding a diagnostic lock (audit P2-1).
+    The caller writes it once this lock is released. Never raises.
     """
     try:
         table = getattr(thread, "_diagnostic_pending", None)
@@ -684,22 +696,21 @@ def _drop_pending(thread: Any, reader: str) -> None:
         if getattr(thread, "_diagnostic_layer_task", None) is not None:
             thread._diagnostic_layer_task = None
             thread._diagnostic_layer_key = None
-        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader=reader, dropped=waiting)
+        return waiting
     except Exception:
-        pass
+        return 0
 
 
-def discard_pending(thread: Any) -> None:
+def discard_pending(thread: Any) -> int | None:
     """KVTransferThread.run, after a fatal error, under the thread's diagnostic lock: every queued snapshot is written
     as a task that was not processed.
 
-    With the group's breaker tripped the table is left untouched and one self-check entry says so (C35).
+    With the group's breaker tripped nothing is written and what is waiting is dropped instead, and the number of
+    dropped entries is returned so that the caller can write the self-check entry once it releases the lock (audit
+    1-8, P2-1). None means the snapshots were written as usual.
     """
     if gate.bypassed_group(gate.GROUP_POOL_PENDING):
-        # Already under the thread's diagnostic lock: drop what is waiting instead of leaving it to accumulate by
-        # object id, which is this group's reverse consequence in C34 (audit 1-8).
-        _drop_pending(thread, "discard_pending")
-        return
+        return _drop_pending(thread)
     table = getattr(thread, "_diagnostic_pending", None)
     if table is None:  # nothing was ever registered on this thread: no snapshot can be waiting
         return
@@ -735,7 +746,8 @@ def dispatch(thread: Any, request: Any):
     """
     if gate.bypassed_group(gate.GROUP_POOL_PENDING):
         with _thread_state(thread)._diagnostic_lock:
-            _drop_pending(thread, "dispatch")
+            dropped = _drop_pending(thread)
+        gate.note("reader_bypassed", group=gate.GROUP_POOL_PENDING, reader="dispatch", dropped=dropped)
         yield
         return
     with _thread_state(thread)._diagnostic_lock:
