@@ -332,8 +332,22 @@ def _recompute(value):
     gate = _modules(value)
     hooks = types.ModuleType("vllm.v1.metrics.pd_hooks")
     calls = []
+    def timed_lookup(sched, call):
+        """vLLM's own lookup, as the image has it: the measured call adds to the scheduler's two counters, which
+        the step record would otherwise have created (external_lookup.__exit__)."""
+
+        def measured(*args, **kwargs):
+            calls.append("lookup")
+            try:
+                return call(*args, **kwargs)
+            finally:
+                sched._pd_external_lookup_ns += 1000
+                sched._pd_external_lookup_calls += 1
+
+        return measured
+
     hooks.scheduler = types.SimpleNamespace(
-        lookup=lambda sched, call: (lambda *a, **k: calls.append("lookup") or call(*a, **k)),
+        lookup=timed_lookup,
         schedule_scope=lambda schedule: (lambda *a, **k: calls.append("scope") or schedule(*a, **k)),
         after_schedule=lambda *a, **k: calls.append("after_schedule"),
     )
@@ -358,6 +372,27 @@ def test_the_scheduler_record_asks_for_each_of_its_three_anchors():
     assert calls == ["scope", "after_schedule"], "only the lookup was handed over"
     assert not gate.records_in_patch("recompute_scheduler-04")
     assert gate.records_in_patch("recompute_scheduler-02") and gate.records_in_patch("recompute_scheduler-06")
+
+
+def test_the_lookup_counters_exist_when_only_the_step_record_is_handed_over():
+    """Audit P1-NEW-1: with recompute_scheduler-02 on the node side the method is not decorated here, so vLLM's step
+    record never opens and never creates the two counters -- and the lookup that is still in place here adds to
+    them on the next schedule(). Without the seeding this call raises AttributeError."""
+    gate, recompute, calls = _recompute("recompute_scheduler-02")
+
+    class RecomputeScheduler:  # as the image builds it: neither counter is set in __init__
+        pass
+
+    scheduler = RecomputeScheduler()
+    assert not hasattr(scheduler, "_pd_external_lookup_ns")
+    measured = recompute.lookup(scheduler, lambda tokens: (tokens, False))
+    assert measured(7) == (7, False), "the lookup returns what the connector returned"
+    assert calls == ["lookup"]
+    assert scheduler._pd_external_lookup_ns == 1000 and scheduler._pd_external_lookup_calls == 1
+    # A scheduler that already carries them keeps what it has: nothing is reset in the middle of a step.
+    scheduler._pd_external_lookup_ns = 7000
+    recompute.lookup(scheduler, lambda tokens: (tokens, False))(1)
+    assert scheduler._pd_external_lookup_ns == 8000 and scheduler._pd_external_lookup_calls == 2
 
 
 def test_the_handed_over_scheduler_scope_returns_the_method_untouched():

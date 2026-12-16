@@ -27,6 +27,22 @@ _ANCHOR_SCHEDULED = "recompute_scheduler-06"
 queue_transition = pd_hooks.request.queue_transition
 
 
+def _lookup_counters(sched: Any) -> None:
+    """Give the scheduler the two counters the timed lookup adds to, if nothing has yet.
+
+    `_pd_external_lookup_ns` and `_pd_external_lookup_calls` are state this scheduler carries, not a record: vLLM's
+    step record creates them when it opens, and RecomputeScheduler reaches that record only through
+    `schedule_scope`. With recompute_scheduler-02 recorded on the node side the method is not decorated here at all,
+    so the lookup that is still in place here would be the first to touch them (audit P1-NEW-1). Seeding them is
+    this side's half of the same fix the vLLM side made in init_decode; a scheduler that already has them keeps its
+    values, so nothing is ever reset mid-step.
+    """
+    if not hasattr(sched, "_pd_external_lookup_ns"):
+        sched._pd_external_lookup_ns = 0
+    if not hasattr(sched, "_pd_external_lookup_calls"):
+        sched._pd_external_lookup_calls = 0
+
+
 def lookup(sched: Any, get_num_new_matched_tokens: Any) -> Any:
     """`lookup(self, connector.get_num_new_matched_tokens)(...)`: one external KV lookup, timed.
 
@@ -34,6 +50,7 @@ def lookup(sched: Any, get_num_new_matched_tokens: Any) -> Any:
     """
     if not gate.records_in_patch(_ANCHOR_LOOKUP):
         return get_num_new_matched_tokens
+    _lookup_counters(sched)
     return pd_hooks.scheduler.lookup(sched, get_num_new_matched_tokens)
 
 
