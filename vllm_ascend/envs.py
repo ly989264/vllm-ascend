@@ -125,12 +125,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Compare LoPT output with standard tokenization before returning it.
     # This is intended for validation and has the cost of tokenizing twice.
     "VLLM_ASCEND_LOPT_VERIFY": lambda: bool(int(os.getenv("VLLM_ASCEND_LOPT_VERIFY", "0"))),
-    # Whether the NPUModelRunner records the per-step device timing of its five
-    # execution stages (prepare_inputs, forward, lm_head, sampling, draft) and
-    # returns them to the engine on each step. "1" records, "0" records
-    # nothing: no event is created or read and the step carries no timing.
-    # This configuration is not sensitive.
-    "VLLM_ASCEND_STEP_STAGE_TIMING": lambda: _bool_env("VLLM_ASCEND_STEP_STAGE_TIMING", True),
 }
 
 # end-env-vars-definition
