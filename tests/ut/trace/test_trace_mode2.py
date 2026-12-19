@@ -24,6 +24,7 @@ import regex as re
 
 import vllm_ascend.trace as trace
 import vllm_ascend.trace.patcher as patcher
+import vllm_ascend.trace.prof_wrapper as prof_wrapper
 import vllm_ascend.trace.utils as trace_utils
 from vllm_ascend.trace import hooks
 from vllm_ascend.trace.patcher import _WRAPPED_ATTR, apply_trace_patches
@@ -56,6 +57,13 @@ def _warnings_of(logger_name):
     finally:
         logger.removeHandler(handler)
         logger.setLevel(level)
+
+
+@pytest.fixture
+def fixed_ip(monkeypatch):
+    """A known role prefix, whether or not the host has a route to read its IP from."""
+    monkeypatch.setattr(trace_utils, "ip_str", "10.0.0.1")
+    monkeypatch.setattr(hooks, "ip_str", "10.0.0.1")
 
 
 @pytest.fixture
@@ -126,7 +134,7 @@ def test_record_timestamps_come_from_the_monotonic_clock(trace_dir, monkeypatch)
     assert trace_utils.now() == 1234.5
 
 
-def test_step_stage_line_is_written_only_while_tracing(trace_dir, monkeypatch):
+def test_step_stage_line_is_written_only_while_tracing(trace_dir, monkeypatch, fixed_ip):
     values = [120, 5000, None, 300, 800]
 
     trace.record_step_stages(values, "42-1234.5")
@@ -137,10 +145,10 @@ def test_step_stage_line_is_written_only_while_tracing(trace_dir, monkeypatch):
     trace.record_step_stages(None, "42-1234.5")
 
     line = _lines(trace_dir)[0]
-    assert line.endswith("profile_stages: unknown_role_" + trace_utils.ip_str + "|42-1234.5|120|5000|-|300|800")
+    assert line.endswith("profile_stages: unknown_role_10.0.0.1|42-1234.5|120|5000|-|300|800")
 
 
-def test_trace_output_parses_with_tools_trace_and_ignores_stage_lines(trace_dir, monkeypatch):
+def test_trace_output_parses_with_tools_trace_and_ignores_stage_lines(trace_dir, monkeypatch, fixed_ip):
     monkeypatch.setenv("ROLE", "prefill")
     monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
     trace.log_action("PD api server get request", "chatcmpl-abc-0123abcd")
@@ -176,25 +184,26 @@ def test_trace_output_parses_with_tools_trace_and_ignores_stage_lines(trace_dir,
     assert set(data_by_request) == {"chatcmpl-abc"}
     assert set(data_by_request["chatcmpl-abc"]) == {"PD api server get request", "Prefill add waiting queue"}
     assert all(isinstance(value, float) for value in data_by_request["chatcmpl-abc"].values())
-    assert request_role["chatcmpl-abc"] == {"prefill": trace_utils.ip_str}
+    assert request_role["chatcmpl-abc"] == {"prefill": "10.0.0.1"}
     assert len(engine_steps) == 1 and engine_steps[0].count("|") == 17
     assert decode_steps == []
 
 
-def test_writer_stops_after_a_write_error_and_drops_no_caller(trace_dir, monkeypatch, caplog):
+def test_writer_stops_after_a_write_error_and_drops_no_caller(trace_dir, monkeypatch):
     def failing_write(self, item):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(TraceWriter, "_write", failing_write)
-    with caplog.at_level(logging.WARNING, logger="vllm_ascend.trace.utils"):
+    with _warnings_of("vllm_ascend.trace.utils") as warnings:
         trace.log_action("Start pull kv", "req-1")
         trace.log_action("Start pull kv", "req-2")
         trace.flush_trace()
 
     writer = trace_utils._writer
     assert writer.stopped is not None and "No space left" in writer.stopped
-    warnings = [record for record in caplog.records if "Trace output stopped" in record.getMessage()]
-    assert len(warnings) == 1
+    assert [record.getMessage() for record in warnings] == [
+        f"Trace output stopped: the log files cannot be written ({writer.stopped})"
+    ]
 
 
 def test_close_returns_at_once_on_the_stop_marker(trace_dir, monkeypatch):
@@ -243,7 +252,7 @@ class _Model:
         return f"{tokens}:{hidden}"
 
 
-def test_typed_wrapper_binds_arguments_by_name_and_isolates_hook_errors(caplog):
+def test_typed_wrapper_binds_arguments_by_name_and_isolates_hook_errors(monkeypatch):
     seen = []
 
     def on_enter(self, arguments):
@@ -253,16 +262,19 @@ def test_typed_wrapper_binds_arguments_by_name_and_isolates_hook_errors(caplog):
         seen.append(("exit", result))
         raise ValueError("hook failed")
 
+    # A failing hook is reported once per process; this test starts clean.
+    monkeypatch.setattr(prof_wrapper, "_reported", set())
     wrapped = typed_prof_wrapper(_Model.forward, on_enter, on_exit)
     model = _Model()
-    with caplog.at_level(logging.WARNING):
+    with _warnings_of("vllm_ascend.trace.prof_wrapper") as warnings:
         assert wrapped(model, 3, hidden=7) == "3:7"
         assert wrapped(model, 3, hidden=8) == "3:8"
         assert wrapped(model, 2) == "2:None"
 
     assert seen[:3] == [("enter", 3, 7), ("exit", "3:7"), ("enter", 3, 8)]
-    warnings = [record for record in caplog.records if "Trace hook on_exit failed" in record.getMessage()]
-    assert len(warnings) == 1
+    assert [record.getMessage() for record in warnings] == [
+        "Trace hook on_exit failed and is skipped when it fails (hook failed)"
+    ]
 
 
 def test_typed_wrapper_awaits_coroutine_functions():
@@ -299,7 +311,7 @@ def _collect(stream_generator):
     return asyncio.run(consume())
 
 
-def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(caplog):
+def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(monkeypatch):
     seen = []
 
     def on_item(self, arguments, position, item):
@@ -308,6 +320,8 @@ def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(
     def failing_on_item(self, arguments, position, item):
         raise ValueError("hook failed")
 
+    # A failing hook is reported once per process; this test starts clean.
+    monkeypatch.setattr(prof_wrapper, "_reported", set())
     stream = _Stream(["role", "data: token", "data: [DONE]\n\n"])
     wrapped = typed_agenerator_wrapper(_Stream.stream, on_item)
 
@@ -323,10 +337,11 @@ def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(
         ("chatcmpl-req-2", 3),
     ]
 
-    with caplog.at_level(logging.WARNING):
+    with _warnings_of("vllm_ascend.trace.prof_wrapper") as warnings:
         assert _collect(typed_agenerator_wrapper(_Stream.stream, failing_on_item)(stream, None, None, "r"))
-    warnings = [record for record in caplog.records if "Trace hook failing_on_item failed" in record.getMessage()]
-    assert len(warnings) == 1
+    assert [record.getMessage() for record in warnings] == [
+        "Trace hook failing_on_item failed and is skipped when it fails (hook failed)"
+    ]
 
 
 def test_closing_the_wrapped_stream_closes_the_stream_of_the_serving_layer():
