@@ -19,10 +19,12 @@ per-step record.
   when it is full, lines are dropped and a warning is logged once. When the
   files cannot be written, the writer stops after one warning.
 - The timeline points are typed Python hooks in
-  `vllm_ascend/trace/hooks.py`. Nothing is compiled from a string and no
-  attribute of a vLLM object is replaced by a logging stand-in; requests
-  that join the running queue are logged from the scheduler output of the
-  step.
+  `vllm_ascend/trace/hooks.py`. Nothing is compiled from a string, and no
+  attribute of a vLLM object is replaced by a logging stand-in:
+  `Request.status` and `Scheduler.running` keep what vLLM defines. Requests
+  that join the running queue, or that start waiting for a remote KV
+  transfer, are logged from the scheduler's own state around
+  `Scheduler.schedule()`.
 
 ## Enable Trace
 
@@ -75,8 +77,9 @@ vllm serve ...
 
 ## Patch Scope
 
-`platform` trace targets cover API server, OpenAI serving, engine core,
-scheduler, KV cache manager, and request status.
+`platform` trace targets cover the chat completion request and its streamed
+chunks in the API server, the engine core input and output queues, the
+scheduler and the KV cache manager.
 
 `worker` trace targets cover NPU model runner, the MTP speculator and the
 MooncakeHybrid KV transfer worker.

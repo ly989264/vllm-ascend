@@ -90,7 +90,9 @@ def test_every_trace_target_resolves_and_its_hooks_read_named_parameters(target)
         return
 
     parameters = _params(function)
-    for hook in (target.on_enter, target.on_exit):
+    if target.on_item is not None:
+        assert inspect.isasyncgenfunction(function), f"{target.function} is no longer an async generator"
+    for hook in (target.on_enter, target.on_exit, target.on_item):
         if hook is None:
             continue
         reads = set(re.findall(r'arguments(?:\[|\.get\()"(\w+)"', inspect.getsource(hook)))
@@ -111,6 +113,11 @@ def test_connector_stats_reach_the_loggers_through_the_upstream_channel():
     scheduler_source = inspect.getsource(upstream)
     assert "self.connector.get_kv_connector_stats()" in scheduler_source
     assert "kv_connector_stats.to_dict()" in scheduler_source
+    # The trace reads the waiting queue and the request status around schedule():
+    # a request starts waiting for a remote KV inside that call, by status.
+    assert "RequestStatus.WAITING_FOR_REMOTE_KVS" in inspect.getsource(upstream.schedule)
+    assert "self.waiting" in inspect.getsource(upstream.__init__)
+    assert "status" not in vars(__import__("vllm.v1.request", fromlist=["Request"]).Request)
 
     from vllm.v1.metrics import loggers
 
@@ -119,10 +126,11 @@ def test_connector_stats_reach_the_loggers_through_the_upstream_channel():
     assert "self.kv_connector_logging.observe(kv_connector_stats)" in logging_source
 
 
-def test_platform_trace_patch_keeps_the_names_the_trace_package_export():
-    # The platform patch file imports these two names when the trace is on.
+def test_platform_trace_patch_mounts_the_platform_scope_and_nothing_else():
+    # The platform package imports this module when the trace is on.
+    import vllm_ascend.patch.platform.patch_trace as platform_patch
     import vllm_ascend.trace as trace
 
     assert callable(trace.apply_trace_patches)
-    assert callable(trace.log_action)
-    assert "def apply_trace_patches(scope: str) -> None" in inspect.getsource(trace.apply_trace_patches)
+    assert 'apply_trace_patches("platform")' in inspect.getsource(platform_patch)
+    assert [name for name in vars(platform_patch) if not name.startswith("__")] == ["apply_trace_patches"]

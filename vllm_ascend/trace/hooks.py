@@ -19,16 +19,19 @@ API server and the engine core processes, ``worker`` the model runner and
 the KV transfer workers. The records keep the names and line formats that
 ``tools/trace/parse_logs.py`` reads.
 
-Nothing here replaces an attribute of a vLLM object with a logging stand-in:
-requests that join the running queue are logged from the scheduler output
-of the step, not by intercepting ``Scheduler.running.append``.
+Nothing here replaces an attribute of a vLLM object with a logging stand-in.
+``Request.status`` and ``Scheduler.running`` stay what vLLM defines: requests
+that join the running queue, or that start waiting for a remote KV transfer,
+are logged from the scheduler's own state around ``Scheduler.schedule``.
 """
 
 import os
 from dataclasses import dataclass
 from typing import Any
 
-from vllm_ascend.trace.prof_wrapper import EnterHook, ExitHook
+from vllm.v1.request import RequestStatus
+
+from vllm_ascend.trace.prof_wrapper import EnterHook, ExitHook, ItemHook
 from vllm_ascend.trace.utils import (
     PREFILL,
     get_role,
@@ -42,16 +45,29 @@ from vllm_ascend.trace.utils import (
 PLATFORM = "platform"
 WORKER = "worker"
 
+# Streamed chunks the timeline counts after the leading role chunk.
+_STREAM_TOKEN_ACTIONS = {
+    2: "First decode output token",
+    3: "Second decode output token",
+    4: "Third decode output token",
+}
+_STREAM_DONE_CHUNK = "data: [DONE]\n\n"
+
 
 @dataclass(frozen=True)
 class TraceTarget:
-    """One wrapped function and the hooks called around it."""
+    """One wrapped function and the hooks called around it.
+
+    ``on_item`` is for an async generator function: it runs before every
+    yielded item instead of ``on_enter`` and ``on_exit``.
+    """
 
     module: str
     function: str
     class_name: str
     on_enter: EnterHook | None = None
     on_exit: ExitHook | None = None
+    on_item: ItemHook | None = None
     # A target of a component a deployment does not have is skipped quietly.
     optional: bool = False
 
@@ -68,6 +84,15 @@ def _step_key(obj: Any, fallback: str = "") -> str:
     return getattr(obj, "engine_core_str", fallback)
 
 
+def _waiting_for_remote_kv(scheduler: Any) -> set[str]:
+    """Ids of the waiting requests that wait for a remote KV transfer."""
+    return {
+        request.request_id
+        for request in getattr(scheduler, "waiting", ())
+        if getattr(request, "status", None) == RequestStatus.WAITING_FOR_REMOTE_KVS
+    }
+
+
 # ---- API server and engine core -------------------------------------------------------------------------
 
 
@@ -76,6 +101,16 @@ def on_chat_request(self: Any, arguments: dict[str, Any]) -> None:
 
     request_id = get_or_set_chat_request_id(arguments["request"], arguments.get("raw_request"))
     log_action("PD api server get request" if _is_prefill() else "Enter decode to generate", request_id)
+
+
+def on_stream_item(self: Any, arguments: dict[str, Any], position: int, item: Any) -> None:
+    """One streamed chunk of a chat completion, before it is sent to the client."""
+    request_id = arguments.get("request_id") or "unknown"
+    action = _STREAM_TOKEN_ACTIONS.get(position)
+    if action is not None:
+        log_action(action, request_id)
+    if item == _STREAM_DONE_CHUNK:
+        log_action("Finish decode pickle and start response", request_id)
 
 
 def on_scheduler_add_request(self: Any, arguments: dict[str, Any]) -> None:
@@ -109,6 +144,7 @@ def on_schedule_enter(self: Any, arguments: dict[str, Any]) -> None:
         self._trace_start_free_block_num = 0
     for request in getattr(self, "waiting", ()):
         log_action("try to schedule in waiting queue", request.request_id)
+    self._trace_remote_kv_waiting = _waiting_for_remote_kv(self)
 
 
 def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
@@ -118,6 +154,11 @@ def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
     scheduler_output.engine_step_start_time = getattr(self, "_trace_step_start", execute_model_start)
     scheduler_output.start_free_block_num = getattr(self, "_trace_start_free_block_num", 0)
     self.execute_model_start_time = execute_model_start
+    # Requests that started to wait for a remote KV transfer in this call.
+    # Only the requests' status is read; nothing is written to a request.
+    already_waiting = getattr(self, "_trace_remote_kv_waiting", set())
+    for request_id in sorted(_waiting_for_remote_kv(self) - already_waiting):
+        log_action("Add need pulling sequence", request_id)
     new_requests = _request_ids(getattr(scheduler_output, "scheduled_new_reqs", None))
     cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
     resumed = _request_ids(getattr(cached, "resumed_from_preemption", None))
@@ -311,6 +352,12 @@ PLATFORM_TARGETS: tuple[TraceTarget, ...] = (
         "create_chat_completion",
         "OpenAIServingChat",
         on_enter=on_chat_request,
+    ),
+    TraceTarget(
+        "vllm.entrypoints.openai.chat_completion.serving",
+        "chat_completion_stream_generator",
+        "OpenAIServingChat",
+        on_item=on_stream_item,
     ),
     TraceTarget("vllm.v1.core.sched.scheduler", "add_request", "Scheduler", on_enter=on_scheduler_add_request),
     TraceTarget(

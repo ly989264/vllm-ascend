@@ -25,7 +25,7 @@ import vllm_ascend.trace.patcher as patcher
 import vllm_ascend.trace.utils as trace_utils
 from vllm_ascend.trace import hooks
 from vllm_ascend.trace.patcher import _WRAPPED_ATTR, apply_trace_patches
-from vllm_ascend.trace.prof_wrapper import typed_prof_wrapper
+from vllm_ascend.trace.prof_wrapper import typed_agenerator_wrapper, typed_prof_wrapper
 from vllm_ascend.trace.utils import TraceWriter, normalize_request_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -233,6 +233,71 @@ def test_typed_wrapper_awaits_coroutine_functions():
     assert seen == ["5:None"]
 
 
+class _Stream:
+    """A chat completion stream: the chunks it yields and whether it was closed."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def stream(self, request, result_generator, request_id, model_name="model"):
+        try:
+            for chunk in self.chunks:
+                yield chunk
+        finally:
+            self.closed = True
+
+
+def _collect(stream_generator):
+    async def consume():
+        return [chunk async for chunk in stream_generator]
+
+    return asyncio.run(consume())
+
+
+def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(caplog):
+    seen = []
+
+    def on_item(self, arguments, position, item):
+        seen.append((arguments.get("request_id"), position, item))
+
+    def failing_on_item(self, arguments, position, item):
+        raise ValueError("hook failed")
+
+    stream = _Stream(["role", "data: token", "data: [DONE]\n\n"])
+    wrapped = typed_agenerator_wrapper(_Stream.stream, on_item)
+
+    # The request id is read by name, whether it was passed by position or by keyword.
+    assert _collect(wrapped(stream, None, None, "chatcmpl-req-1")) == stream.chunks
+    assert _collect(wrapped(stream, request=None, result_generator=None, request_id="chatcmpl-req-2")) == stream.chunks
+    assert [entry[:2] for entry in seen] == [
+        ("chatcmpl-req-1", 1),
+        ("chatcmpl-req-1", 2),
+        ("chatcmpl-req-1", 3),
+        ("chatcmpl-req-2", 1),
+        ("chatcmpl-req-2", 2),
+        ("chatcmpl-req-2", 3),
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        assert _collect(typed_agenerator_wrapper(_Stream.stream, failing_on_item)(stream, None, None, "r"))
+    warnings = [record for record in caplog.records if "Trace hook failing_on_item failed" in record.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_closing_the_wrapped_stream_closes_the_stream_of_the_serving_layer():
+    stream = _Stream(["a", "b", "c"])
+    generator = typed_agenerator_wrapper(_Stream.stream, None)(stream, None, None, "r")
+
+    async def read_one_chunk_and_stop():
+        assert await generator.__anext__() == "a"
+        await generator.aclose()
+
+    asyncio.run(read_one_chunk_and_stop())
+
+    assert stream.closed is True
+
+
 def _owner(target):
     module = importlib.import_module(target.module)
     return getattr(module, target.class_name) if target.class_name else module
@@ -305,10 +370,158 @@ def test_schedule_hooks_log_the_running_queue_from_the_step_output(monkeypatch):
     assert output.engine_step_start_time == scheduler._trace_step_start
 
 
+def _engine_request(request_id):
+    from vllm import SamplingParams
+    from vllm.v1.request import Request
+
+    return Request(request_id, [1, 2, 3], sampling_params=SamplingParams(), pooling_params=None)
+
+
+def _scheduler_stub(waiting):
+    return SimpleNamespace(
+        waiting=waiting,
+        running=[],
+        kv_cache_manager=SimpleNamespace(block_pool=SimpleNamespace(get_num_free_blocks=lambda: 9)),
+    )
+
+
+def _step_output():
+    return SimpleNamespace(scheduled_new_reqs=[], scheduled_cached_reqs=None)
+
+
+def test_stream_hook_logs_the_token_and_finish_points_of_the_timeline(monkeypatch):
+    actions = []
+    monkeypatch.setattr(hooks, "log_action", lambda action, request_id, role=None: actions.append((action, request_id)))
+    chunks = ["role", "token 1", "token 2", "token 3", "token 4", "data: [DONE]\n\n"]
+
+    for position, chunk in enumerate(chunks, start=1):
+        hooks.on_stream_item(None, {"request_id": "chatcmpl-req-1"}, position, chunk)
+    hooks.on_stream_item(None, {}, 2, "token 1")
+
+    assert actions == [
+        ("First decode output token", "chatcmpl-req-1"),
+        ("Second decode output token", "chatcmpl-req-1"),
+        ("Third decode output token", "chatcmpl-req-1"),
+        ("Finish decode pickle and start response", "chatcmpl-req-1"),
+        ("First decode output token", "unknown"),
+    ]
+
+
+def test_schedule_hooks_log_requests_that_start_waiting_for_a_remote_kv(monkeypatch):
+    from vllm.v1.request import RequestStatus
+
+    actions = []
+    monkeypatch.setattr(hooks, "log_action", lambda action, request_id, role=None: actions.append((action, request_id)))
+    already_waiting = _engine_request("already-0123abcd")
+    already_waiting.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    newcomer = _engine_request("new-0123abcd")
+    scheduler = _scheduler_stub([already_waiting, newcomer])
+
+    hooks.on_schedule_enter(scheduler, {})
+    # What Scheduler.schedule does to a request whose KV is loaded asynchronously.
+    newcomer.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    hooks.on_schedule_exit(scheduler, {}, _step_output())
+
+    assert ("Add need pulling sequence", "new-0123abcd") in actions
+    assert ("Add need pulling sequence", "already-0123abcd") not in actions
+    # The hooks only read the requests and the queues.
+    assert newcomer.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert "_vllm_ascend_trace_status" not in vars(newcomer)
+    assert scheduler.waiting == [already_waiting, newcomer] and type(scheduler.running) is list
+
+
+def test_platform_trace_leaves_request_status_and_scheduler_running_as_vllm_defines(monkeypatch, trace_dir):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import Request, RequestStatus
+
+    monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
+    monkeypatch.setenv("ROLE", "decode")
+    # What each target owner had before the platform patch mounted its scope.
+    originals = {}
+    for target in hooks.PLATFORM_TARGETS:
+        try:
+            owner = _owner(target)
+        except (ImportError, AttributeError):
+            continue
+        originals[target] = (getattr(owner, target.function), target.function in vars(owner))
+
+    try:
+        # The platform package imports this module at service start when the trace is on.
+        platform_patch = importlib.import_module("vllm_ascend.patch.platform.patch_trace")
+        importlib.reload(platform_patch)
+
+        # Request.status is the instance attribute vLLM defines, not a logging property.
+        assert "status" not in vars(Request)
+        assert not hasattr(Request, "_vllm_ascend_trace_status_patched")
+        request = _engine_request("req-0123abcd")
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert "_vllm_ascend_trace_status" not in vars(request)
+        assert trace_utils._writer is None  # the assignment alone wrote no record
+
+        # The stream points of the timeline are a typed hook on the serving class.
+        serving = importlib.import_module("vllm.entrypoints.openai.chat_completion.serving").OpenAIServingChat
+        assert getattr(serving.chat_completion_stream_generator, _WRAPPED_ATTR, False) is True
+
+        # No hook or patch hands Scheduler a `running` stand-in.
+        assert "running" not in vars(Scheduler)
+        request.status = RequestStatus.WAITING
+        scheduler = _scheduler_stub([request])
+        hooks.on_schedule_enter(scheduler, {})
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        hooks.on_schedule_exit(scheduler, {}, _step_output())
+        assert type(scheduler.running) is list and scheduler.running == []
+    finally:
+        for target, (original, owned) in originals.items():
+            if owned:
+                setattr(_owner(target), target.function, original)
+            else:
+                delattr(_owner(target), target.function)
+
+    # The timeline point the Request.status property used to produce comes from the scheduler state.
+    lines = _lines(trace_dir)
+    assert any("<<<Action: Add need pulling sequence; " in line and "RequestID:req;" in line for line in lines)
+    assert any("<<<Action: try to schedule in waiting queue; " in line for line in lines)
+
+
+def test_every_action_the_hooks_emit_is_a_column_of_the_timeline_report():
+    import ast
+
+    parser = _load_parser()
+    hook_tree = ast.parse((REPO_ROOT / "vllm_ascend" / "trace" / "hooks.py").read_text())
+    logged = set()
+    for call in ast.walk(hook_tree):
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "log_action":
+            logged.update(
+                node.value
+                for node in ast.walk(call.args[0])
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            )
+    columns = set(parser._get_action_map())
+    # Names the parser derives from a role: the prefill variant of an action.
+    role_variants = {name for mapping in parser._ACTION_ROLE_MAP.values() for name in mapping.values()}
+    produced = logged | set(hooks._STREAM_TOKEN_ACTIONS.values())
+
+    assert logged <= columns
+    assert set(parser._ACTION_ROLE_MAP) <= produced
+    # The two columns without a source belong to a serving class this vLLM build does not have.
+    assert columns - produced - role_variants == {
+        "Get prefill engine request and start pickle",
+        "Finish process request in prefill engine",
+    }
+
+
 def test_trace_package_has_no_exec_and_no_synchronous_file_logging():
-    sources = " ".join(file.read_text() for file in (REPO_ROOT / "vllm_ascend" / "trace").glob("*.py"))
+    trace_dir_path = REPO_ROOT / "vllm_ascend" / "trace"
+    sources = " ".join(file.read_text() for file in trace_dir_path.glob("*.py"))
+    patch_dir = REPO_ROOT / "vllm_ascend" / "patch"
+    sources += (patch_dir / "platform" / "patch_trace.py").read_text()
+    sources += (patch_dir / "worker" / "patch_trace.py").read_text()
 
     assert "exec(" not in sources
     assert "FileHandler" not in sources
     assert "tracelogger_namelist" not in sources
-    assert not (REPO_ROOT / "vllm_ascend" / "trace" / "tracelogger_namelist.yml").exists()
+    # Neither Request.status nor Scheduler.running is replaced by a logging stand-in.
+    assert "Request.status =" not in sources and "TraceRunningList" not in sources
+    assert ".running = " not in sources
+    assert not (trace_dir_path / "tracelogger_namelist.yml").exists()

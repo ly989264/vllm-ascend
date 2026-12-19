@@ -20,11 +20,12 @@ points instead of failing to start.
 """
 
 import importlib
+import inspect
 import logging
 from typing import Any
 
 from vllm_ascend.trace.hooks import TARGETS_BY_SCOPE
-from vllm_ascend.trace.prof_wrapper import typed_prof_wrapper
+from vllm_ascend.trace.prof_wrapper import typed_agenerator_wrapper, typed_prof_wrapper
 from vllm_ascend.trace.utils import trace_enabled
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,13 @@ def _wrap_target(target: Any) -> bool:
         return False
     if getattr(original, _WRAPPED_ATTR, False):
         return False
-    wrapped = typed_prof_wrapper(original, target.on_enter, target.on_exit)
+    if target.on_item is not None:
+        if not inspect.isasyncgenfunction(original):
+            logger.warning("Trace target %s.%s is not an async generator in this build", target.module, target.function)
+            return False
+        wrapped = typed_agenerator_wrapper(original, target.on_item)
+    else:
+        wrapped = typed_prof_wrapper(original, target.on_enter, target.on_exit)
     setattr(wrapped, _WRAPPED_ATTR, True)
     setattr(owner, target.function, wrapped)
     logger.info("Trace wrapped %s.%s", target.module, target.function)
