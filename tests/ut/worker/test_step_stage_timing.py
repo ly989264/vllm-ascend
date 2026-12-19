@@ -1,0 +1,609 @@
+"""Step stage timing of NPUModelRunner: event ring, output class and runner hooks.
+
+The code under test is real. Two things cannot run on a CPU runner and are
+replaced:
+
+- the ``torch.npu`` device layer: events whose timestamps come from a
+  scripted fake device (``_FakeDevice``);
+- the upstream ``GPUModelRunner`` bodies that execute the model on the device
+  (``execute_model``, ``sample``, ``sample_tokens``), patched at the class
+  boundary like ``test_model_runner_v2.py`` does. The ``sample_tokens``
+  stand-in keeps the part of the upstream contract the timing relies on: it
+  calls the runner's ``sample`` and returns an ``AsyncOutput`` wrapping a
+  ``ModelRunnerOutput``.
+"""
+
+import contextlib
+import logging
+from dataclasses import fields
+from multiprocessing.reduction import ForkingPickler
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from vllm.config import CUDAGraphMode
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncOutput, StepTimingCollector
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+from vllm_ascend.worker.v2 import step_timing as st
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+class _FakeEvent:
+    """torch.npu.Event stand-in: the fake device's stream position when recorded."""
+
+    def __init__(self, enable_timing: bool = True, blocking: bool = False):
+        self.enable_timing = enable_timing
+        self.stamp_us = None
+
+    def record(self, stream=None):
+        self.stamp_us = _DEVICE.enqueue_us
+
+    def query(self):
+        return self.stamp_us is not None and self.stamp_us <= _DEVICE.completed_us
+
+    def elapsed_time(self, end_event):
+        assert self.enable_timing
+        return (end_event.stamp_us - self.stamp_us) / 1000.0
+
+    def synchronize(self):
+        return None
+
+
+class _FakeDevice:
+    """A device that executes enqueued work only when the test lets it."""
+
+    def __init__(self):
+        self.enqueue_us = 0.0
+        self.completed_us = 0.0
+        self.capturing = False
+
+    def enqueue(self, microseconds):
+        self.enqueue_us += microseconds
+
+    def complete_to(self, microseconds):
+        self.completed_us = max(self.completed_us, min(microseconds, self.enqueue_us))
+
+    def reset(self):
+        self.__init__()
+
+
+_DEVICE = _FakeDevice()
+
+
+def _ring(new_event=_FakeEvent, **kwargs):
+    return st.StepStageEventRing(
+        new_event=new_event, current_stream=lambda: None, capturing=lambda: _DEVICE.capturing, **kwargs
+    )
+
+
+def _record_step(ring, durations, with_draft=True):
+    """Run one step on ``ring`` whose stages take ``durations`` of device time."""
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    boundaries = [st.FORWARD_START, st.FORWARD_END, st.SAMPLING_START, st.SAMPLING_END]
+    for boundary, microseconds in zip(boundaries, durations):
+        _DEVICE.enqueue(microseconds)
+        ring.mark(boundary)
+    if with_draft:
+        _DEVICE.enqueue(durations[4])
+        ring.mark(st.DRAFT_END)
+    return ring.take_step()
+
+
+def _enqueue_before_mark(ring, work):
+    """Make the device busy for ``work[boundary]`` microseconds before each mark."""
+    original_mark = ring.mark
+
+    def mark(boundary):
+        if boundary in work:
+            _DEVICE.enqueue(work[boundary])
+        original_mark(boundary)
+
+    ring.mark = mark
+
+
+def _event_us(step, boundary):
+    return step.events[boundary].stamp_us
+
+
+@pytest.fixture(autouse=True)
+def _device():
+    _DEVICE.reset()
+    yield
+    _DEVICE.reset()
+
+
+def test_chain_values_match_device_work_and_add_up():
+    ring = _ring()
+    durations = [120.4, 90050.0, 1830.6, 410.2, 7700.9]
+    step = _record_step(ring, durations)
+    _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
+
+    values = ring.read(step)
+
+    assert values == pytest.approx(durations, abs=1)
+    span = ring.span_us(step, st.PREPARE_START, st.DRAFT_END)
+    assert span == pytest.approx(sum(durations), abs=1)
+    assert sum(values) == pytest.approx(span, abs=3)
+    assert ring.read(step) == values  # a second read of the same step is stable
+
+
+def test_read_does_not_wait_and_reports_incomplete_stages_as_none():
+    ring = _ring()
+    step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
+
+    # The device finished the forward but not the logits.
+    _DEVICE.complete_to(_event_us(step, st.FORWARD_END))
+    assert ring.read(step)[:3] == pytest.approx([100, 5000, None], abs=1)
+    assert ring.read(step)[3:] == [None, None]
+
+    # The output is ready once the sampled tokens were copied: the device
+    # reached the end of sampling, the draft of this step is still running.
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+    values = ring.read(step)
+    assert values[:4] == pytest.approx([100, 5000, 200, 300], abs=1)
+    assert values[4] is None
+
+
+def test_draft_is_none_without_a_draft_model():
+    ring = _ring()
+    step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0], with_draft=False)
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+
+    values = ring.read(step)
+
+    assert values[:4] == pytest.approx([100, 5000, 200, 300], abs=1)
+    assert values[4] is None
+
+
+def test_unrecorded_boundary_leaves_its_two_stages_none():
+    # A step whose logits boundary was not recorded: forward keeps a value,
+    # lm_head and sampling cannot be separated from it.
+    ring = _ring()
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    _DEVICE.enqueue(100.0)
+    ring.mark(st.FORWARD_START)
+    _DEVICE.enqueue(5000.0)
+    ring.mark(st.FORWARD_END)
+    _DEVICE.enqueue(500.0)
+    ring.mark(st.SAMPLING_END)
+    step = ring.take_step()
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+
+    assert ring.read(step) == [pytest.approx(100, abs=1), pytest.approx(5000, abs=1), None, None, None]
+
+
+def test_a_boundary_recorded_twice_keeps_the_first_event():
+    ring = _ring()
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    _DEVICE.enqueue(100.0)
+    ring.mark(st.FORWARD_START)
+    _DEVICE.enqueue(900.0)
+    ring.mark(st.FORWARD_START)  # ignored: the chain stays contiguous
+    _DEVICE.enqueue(5000.0)
+    ring.mark(st.FORWARD_END)
+    step = ring.take_step()
+    _DEVICE.complete_to(_event_us(step, st.FORWARD_END))
+
+    # The 900 us before the repeated mark belong to the forward, as recorded first.
+    assert ring.read(step)[:2] == pytest.approx([100, 5900], abs=1)
+
+
+@pytest.mark.parametrize("case", ["disabled", "skipped", "capturing"])
+def test_untimed_step_is_none_as_a_whole(case):
+    ring = st.StepStageEventRing() if case == "disabled" else _ring()
+    _DEVICE.capturing = case == "capturing"
+    ring.begin_step(skip=case == "skipped")
+    ring.mark(st.PREPARE_START)
+    step = ring.take_step()
+
+    assert step is None
+    assert ring.active is False
+    assert ring.read(step) is None
+
+
+def test_event_set_of_an_unread_step_is_not_reused():
+    ring = _ring(num_slots=2)
+    first = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
+    _record_step(ring, [1.0] * 5)
+    # A third step although the first one was never read.
+    third = _record_step(ring, [7.0, 9.0, 11.0, 13.0, 15.0])
+    _DEVICE.complete_to(_event_us(third, st.DRAFT_END))
+
+    assert third.events is not first.events
+    assert ring.read(third) == pytest.approx([7, 9, 11, 13, 15], abs=1)
+    # The first step keeps its own events and can still be read.
+    _DEVICE.complete_to(_event_us(first, st.DRAFT_END))
+    assert ring.read(first)[:2] == pytest.approx([100, 5000], abs=1)
+
+
+def test_event_set_is_reused_after_its_step_was_read_and_completed():
+    ring = _ring(num_slots=2)
+    first = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
+    _DEVICE.complete_to(_event_us(first, st.DRAFT_END))
+    ring.read(first)
+    second = _record_step(ring, [1.0] * 5)
+    third = _record_step(ring, [2.0] * 5)
+
+    assert second.events is first.events  # completed and read: reused
+    assert third.events is not first.events  # the second step is not read yet
+
+
+def test_event_set_with_pending_events_is_not_reused():
+    ring = _ring()
+    first = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
+    ring.read(first)  # nothing completed yet
+    second = _record_step(ring, [1.0] * 5)
+
+    assert second.events is not first.events
+
+
+@pytest.mark.parametrize("where", ["record", "query", "elapsed"])
+def test_timing_error_trips_the_ring_and_warns_once(where, caplog):
+    class _BrokenEvent(_FakeEvent):
+        def record(self, stream=None):
+            if where == "record":
+                raise RuntimeError("device error")
+            super().record(stream)
+
+        def query(self):
+            if where == "query":
+                raise RuntimeError("device error")
+            return super().query()
+
+        def elapsed_time(self, end_event):
+            if where == "elapsed":
+                raise RuntimeError("device error")
+            return super().elapsed_time(end_event)
+
+    ring = _ring(new_event=_BrokenEvent)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        step = _record_step(ring, [1.0] * 5)
+        _DEVICE.complete_to(_DEVICE.enqueue_us)
+        first = ring.read(step)
+        second = ring.read(step)
+
+    assert first is None and second is None
+    assert ring.enabled is False
+    assert ring.tripped is not None and ring.tripped.startswith("mark" if where == "record" else "read")
+    warnings = [record for record in caplog.records if "step stage timing is switched off" in record.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_on_read_receives_each_read_and_its_error_is_contained(caplog):
+    seen = []
+    ring = _ring(on_read=seen.append)
+    step = _record_step(ring, [1.0, 2.0, 3.0, 4.0, 5.0])
+    _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
+
+    assert ring.read(step) == pytest.approx([1, 2, 3, 4, 5], abs=1)
+    assert len(seen) == 1 and seen[0] == pytest.approx([1, 2, 3, 4, 5], abs=1)
+
+    def _fail(values):
+        raise ValueError("publisher down")
+
+    ring._on_read = _fail
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        assert ring.read(step) is not None
+    assert ring.enabled is True  # publishing is not timing
+    assert any("could not publish" in record.getMessage() for record in caplog.records)
+
+
+def test_output_class_is_a_model_runner_output_with_the_step_field():
+    output = st.AscendModelRunnerOutput(req_ids=["req-0"])
+
+    assert isinstance(output, ModelRunnerOutput)
+    assert output.ascend_step_us is None
+    assert "ascend_step_us" in st.AscendModelRunnerOutput.__slots__
+
+    output.ascend_step_us = [1, None, 3, None, 5]
+    # The engine's process channel encodes the output with pickle.
+    restored = ForkingPickler.loads(ForkingPickler.dumps(output))
+    assert restored == output and restored.req_ids == ["req-0"]
+    assert restored.ascend_step_us == [1, None, 3, None, 5]
+
+
+def test_output_class_copies_every_upstream_field():
+    original = ModelRunnerOutput(
+        req_ids=["req-1"],
+        sampled_token_ids=[[7]],
+        num_drafted_tokens_per_req=[2],
+        num_verified_tokens_per_req=[1],
+    )
+
+    output = st.AscendModelRunnerOutput.from_output(original, [None] * 5)
+
+    upstream_fields = [field.name for field in fields(ModelRunnerOutput)]
+    assert {name: getattr(output, name) for name in upstream_fields} == {
+        name: getattr(original, name) for name in upstream_fields
+    }
+    assert output.ascend_step_us == [None] * 5
+    assert not hasattr(original, "ascend_step_us")
+
+
+class _AsyncOutput(AsyncModelRunnerOutput):
+    """Minimal async output: get_output() waits, then returns the step's output."""
+
+    def __init__(self, model_runner_output):
+        self.model_runner_output = model_runner_output
+        self.calls = 0
+
+    def get_output(self):
+        self.calls += 1
+        return self.model_runner_output
+
+    def get_kv_connector_output(self):
+        return self.model_runner_output.kv_connector_output
+
+
+def test_attached_output_reads_after_get_output_as_a_subclass_instance():
+    ring = _ring()
+    step = _record_step(ring, [10.0, 20.0, 30.0, 40.0, 50.0], with_draft=False)
+    output = _AsyncOutput(st.AscendModelRunnerOutput.from_output(ModelRunnerOutput(req_ids=[]), None))
+
+    assert st.attach_step_timing(output, ring, step) is True
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_START))
+    assert output.get_output().ascend_step_us == pytest.approx([10, 20, 30, None, None], abs=1)
+
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+    # Also when the caller does not keep the output in a variable of its own.
+    assert output.get_output().ascend_step_us == pytest.approx([10, 20, 30, 40, None], abs=1)
+    assert output.calls == 2
+    assert isinstance(output, _AsyncOutput) and type(output) is not _AsyncOutput
+    assert type(output).__name__ == "_StepTimed_AsyncOutput"
+
+
+def test_attach_declines_an_output_without_usable_get_output():
+    ring = _ring()
+    step = _record_step(ring, [1.0] * 5)
+    own_get_output = _AsyncOutput(None)
+    own_get_output.get_output = lambda: None
+
+    assert st.attach_step_timing(SimpleNamespace(), ring, step) is False
+    assert st.attach_step_timing(_AsyncOutput(None), ring, None) is False
+    assert st.attach_step_timing(own_get_output, ring, step) is False
+    assert type(own_get_output) is _AsyncOutput
+
+
+def _make_runner(ring):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._step_ring = ring
+    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+    )
+    runner.model_state = SimpleNamespace(finish_execution=Mock(), compute_sample_logits=lambda hidden: "logits")
+    runner.prompt_logprobs_worker = None
+    runner.execute_model_state = None
+    runner.pcp_manager = None
+    runner.is_last_pp_rank = True
+    runner.is_pooling_model = False
+    runner.debugger = None
+    runner._debugger_started = False
+    runner.speculator = None
+    runner.input_buffers = SimpleNamespace(dummy_batch_shape=None)
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    runner.sync_spec_pp_cpu_counts = False
+    runner.kvpp = SimpleNamespace(complete_forward=lambda: None)
+    runner.step_timing = StepTimingCollector()
+    return runner
+
+
+def _upstream_sample(self, hidden_states, input_batch, grammar_output):
+    self.model_state.compute_sample_logits(hidden_states)
+    return SimpleNamespace(num_sampled=1, num_rejected=0), 1, 0
+
+
+def _upstream_sample_tokens(self, grammar_output):
+    # What GPUModelRunner.sample_tokens does around the runner's sample():
+    # sample, then wrap the step's ModelRunnerOutput in an AsyncOutput.
+    self.sample(None, None, grammar_output)
+    return AsyncOutput(
+        model_runner_output=ModelRunnerOutput(req_ids=["req-0"]),
+        sampler_output=SimpleNamespace(
+            sampled_token_ids=torch.tensor([[7]]), logprobs_tensors=None, num_nans=None, sampling_mask_tensors=None
+        ),
+        num_sampled_tokens=torch.tensor([1]),
+        main_stream=SimpleNamespace(),
+        copy_stream=SimpleNamespace(wait_stream=lambda stream: None),
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+
+
+@pytest.fixture
+def upstream_model_execution(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
+        lambda _config, *, includes_draft_vote: False,
+    )
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.d2h_record_source_ready", lambda runner: None)
+    # The upstream forward: the runner's forward_start hook, then the model.
+    monkeypatch.setattr(GPUModelRunner, "execute_model", lambda self, *args, **kwargs: self.step_timing.forward_start())
+    monkeypatch.setattr(GPUModelRunner, "sample", _upstream_sample)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", _upstream_sample_tokens)
+    # Device layer used by AsyncOutput: a CUDA-style event and stream switches.
+    monkeypatch.setattr(torch, "Event", _FakeEvent)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.async_utils.stream", lambda to_stream, from_stream: contextlib.nullcontext()
+    )
+    yield
+
+
+def _scheduler_output(tokens=4):
+    return SimpleNamespace(
+        disable_profiling_timing=False,
+        total_num_scheduled_tokens=tokens,
+        num_scheduled_tokens={"req-0": tokens},
+    )
+
+
+def _run_step(runner, **kwargs):
+    runner.execute_model(_scheduler_output(), **kwargs)
+    return runner.sample_tokens(None)
+
+
+def _timed_runner(work):
+    runner = _make_runner(ring=_ring())
+    st.bind_forward_start(runner, runner._step_timing())
+    _enqueue_before_mark(runner._step_timing(), work)
+    return runner
+
+
+def test_runner_step_reports_its_stages_on_the_async_output(upstream_model_execution):
+    runner = _timed_runner({st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLING_END: 650.0})
+    output = _run_step(runner)
+
+    # The upstream output object is kept; its step output already is an
+    # AscendModelRunnerOutput without a value until get_output() read it.
+    assert isinstance(output, AsyncOutput)
+    assert isinstance(output.model_runner_output, st.AscendModelRunnerOutput)
+    assert output.model_runner_output.ascend_step_us is None
+    # The device passed the sampling start; sampling itself still runs.
+    _DEVICE.complete_to(_DEVICE.enqueue_us - 650.0)
+
+    result = output.get_output()
+
+    assert isinstance(result, st.AscendModelRunnerOutput) and result.req_ids == ["req-0"]
+    assert result.ascend_step_us == pytest.approx([100, 5000, 0, None, None], abs=1)
+    # Sampling was still running when the output became ready; no draft model.
+    assert runner._step_timing().active is False
+
+
+def test_runner_step_with_mtp_times_the_draft(upstream_model_execution):
+    runner = _timed_runner({st.DRAFT_END: 700.0})
+    runner.speculator = SimpleNamespace()
+    output = _run_step(runner)
+    _DEVICE.complete_to(_DEVICE.enqueue_us)
+
+    result = output.get_output()
+
+    assert result.ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)
+
+
+def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
+    runner = _timed_runner({st.SAMPLING_START: 300.0, st.SAMPLING_END: 120.0})
+    calls = []
+
+    def compute_sample_logits(hidden_states):
+        calls.append(hidden_states)
+        return "logits"
+
+    runner.model_state.compute_sample_logits = compute_sample_logits
+
+    first = _run_step(runner)
+    _DEVICE.complete_to(_DEVICE.enqueue_us)
+    bound = runner.model_state.compute_sample_logits
+    second = _run_step(runner)
+    _DEVICE.complete_to(_DEVICE.enqueue_us)
+
+    assert first.get_output().ascend_step_us[2:4] == pytest.approx([300, 120], abs=1)
+    assert second.get_output().ascend_step_us[2:4] == pytest.approx([300, 120], abs=1)
+    # One wrapper per model-state object, and it still returns the logits.
+    assert runner.model_state.compute_sample_logits is bound
+    assert calls == [None, None]
+    assert bound("x") == "logits"
+
+
+def test_dummy_profile_and_empty_steps_are_not_timed(upstream_model_execution):
+    runner = _timed_runner({})
+
+    for kwargs in ({"dummy_run": True}, {"is_profile": True}):
+        runner.execute_model(_scheduler_output(), **kwargs)
+        assert runner._step_timing().active is False
+    assert _run_step(runner, dummy_run=True).get_output().ascend_step_us is None
+
+    runner.execute_model(_scheduler_output(tokens=0))
+    assert runner._step_timing().active is False
+
+
+def test_capture_period_is_not_timed(upstream_model_execution):
+    runner = _timed_runner({})
+    _DEVICE.capturing = True
+
+    output = _run_step(runner)
+
+    assert runner._step_timing().active is False
+    assert output.get_output().ascend_step_us is None
+
+
+def test_disabled_ring_creates_no_event_and_reports_none(upstream_model_execution):
+    runner = _make_runner(ring=st.StepStageEventRing())
+
+    with patch("torch.npu.Event") as npu_event:
+        result = _run_step(runner).get_output()
+
+    npu_event.assert_not_called()
+    assert isinstance(result, st.AscendModelRunnerOutput) and result.ascend_step_us is None
+
+
+def test_plain_runner_output_is_reported_as_a_step(upstream_model_execution):
+    runner = _timed_runner({})
+    plain = ModelRunnerOutput(req_ids=["req-1"])
+
+    with patch.object(GPUModelRunner, "sample_tokens", return_value=plain):
+        # No step is being timed: the whole step is reported as untimed.
+        output = runner.sample_tokens(None)
+        assert isinstance(output, st.AscendModelRunnerOutput)
+        assert output.ascend_step_us is None
+
+        # A timed step whose output is not an async output is read at once,
+        # without waiting: only the stages before sampling exist here.
+        runner.execute_model(_scheduler_output())
+        output = runner.sample_tokens(None)
+    assert output.ascend_step_us == [0, 0, None, None, None]
+    assert output.req_ids == ["req-1"]
+
+
+def test_create_step_timing_follows_switch_and_rank(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.make_step_timing",
+        lambda **kwargs: _ring(on_read=kwargs.get("on_read")),
+    )
+    runner = _make_runner(ring=None)
+
+    def create():
+        return NPUModelRunner._create_step_timing(runner)
+
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.is_step_timing_rank", lambda: False)
+    assert create().enabled is False
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.is_step_timing_rank", lambda: True)
+    assert create().enabled is True
+    monkeypatch.setenv("VLLM_ASCEND_STEP_STAGE_TIMING", "0")
+    assert create().enabled is False
+    monkeypatch.delenv("VLLM_ASCEND_STEP_STAGE_TIMING")
+    runner.is_last_pp_rank = False
+    assert create().enabled is False
+
+
+@pytest.mark.parametrize("where", ["record", "query"])
+def test_timing_error_in_the_runner_never_changes_the_output(upstream_model_execution, caplog, where):
+    class _BrokenEvent(_FakeEvent):
+        def record(self, stream=None):
+            if where == "record":
+                raise RuntimeError("device error")
+            super().record(stream)
+
+        def query(self):
+            if where == "query":
+                raise RuntimeError("device error")
+            return super().query()
+
+    ring = _ring(new_event=_BrokenEvent)
+    runner = _make_runner(ring=ring)
+    st.bind_forward_start(runner, ring)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        result = _run_step(runner).get_output()
+
+    assert isinstance(result, ModelRunnerOutput) and result.req_ids == ["req-0"]
+    assert result.ascend_step_us is None
+    assert ring.enabled is False and ring.tripped is not None
+    warnings = [record for record in caplog.records if "step stage timing is switched off" in record.getMessage()]
+    assert len(warnings) == 1
