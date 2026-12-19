@@ -4,12 +4,14 @@
 
 The connector stat classes keep these under keys that start with
 ``_ascend_`` so that they are told apart from the connector's own keys
-(contract I2, section 3). A stat class stores raw observations only, as
-``{"samples": [[duration_ms, *counters], ...]}``, which is what travels
-between the worker, the scheduler and the logger; every number a consumer
-reads is derived from the samples when the stats are turned into a dict or
-reduced. Appending to a list is atomic, so worker threads record without a
-lock and the stats stay serializable.
+(contract I2, section 3). A stat class stores the raw observations of a
+key, ``{"samples": [[duration_ms, *counters], ...], "totals": {...}}``,
+which is what travels between the worker, the scheduler and the logger.
+The sample list keeps the newest ``MAX_SAMPLES`` observations only; the
+totals keep the exact count, sum and maximum of every observation, so no
+count or cumulative amount is cut with the samples. Only a percentile is
+computed from the kept samples. Appending to a list is atomic, so worker
+threads record without a lock and the stats stay serializable.
 
 Keys and the meaning of one sample:
 
@@ -29,7 +31,8 @@ Keys and the meaning of one sample:
 The derived dict of each key holds ``count``, ``total_ms``, ``max_ms`` and
 ``p90_ms`` of its durations (for the slow batches of the first key), its
 further counters, and the raw ``samples`` (at most ``MAX_SAMPLES``, the
-oldest dropped).
+oldest dropped). ``count``, ``total_ms``, ``max_ms`` and the counters are
+exact for every observation; ``p90_ms`` is that of the kept samples.
 """
 
 from collections.abc import Sequence
@@ -48,70 +51,131 @@ SLOW_BATCH_THRESHOLD_MS = 100.0
 MAX_SAMPLES = 256
 
 _SAMPLES = "samples"
+_TOTALS = "totals"
+# Totals whose name ends like this are a maximum; the others are summed.
+_MAX_SUFFIX = "_max_ms"
 
 
-def new_batch_stats() -> dict[str, Any]:
-    return {_SAMPLES: []}
+def new_batch_stats(key: str) -> dict[str, Any]:
+    """Raw observations of ``key``: its newest samples and the totals of all of them."""
+    return {_SAMPLES: [], _TOTALS: empty_batch_totals(key)}
 
 
-def record_batch(stats: dict[str, Any], sample: Sequence[float]) -> None:
-    """Append one observation; the oldest are dropped beyond ``MAX_SAMPLES``."""
-    samples = stats[_SAMPLES]
+def empty_batch_totals(key: str) -> dict[str, Any]:
+    """The totals of ``key`` before the first observation."""
+    if key == P2P_SLOW_BATCH_KEY:
+        return {
+            "buckets": 0,
+            "bucket_max_ms": 0.0,
+            "count": 0,
+            "total_ms": 0.0,
+            "max_ms": 0.0,
+            "slow_bytes": 0,
+            "slow_failed": 0,
+        }
+    if key == POOL_LOOKUP_KEY:
+        return {"count": 0, "total_ms": 0.0, "max_ms": 0.0, "lookups": 0, "lookup_max_ms": 0.0}
+    return {"count": 0, "total_ms": 0.0, "max_ms": 0.0, "requests": 0}
+
+
+def record_batch(key: str, stats: dict[str, Any], sample: Sequence[float]) -> None:
+    """Append one observation to ``stats`` of ``key`` and add it to the totals.
+
+    The oldest samples are dropped beyond ``MAX_SAMPLES``; the totals keep
+    counting every observation.
+    """
+    samples = stats.setdefault(_SAMPLES, [])
     samples.append(list(sample))
     if len(samples) > MAX_SAMPLES:
         del samples[: len(samples) - MAX_SAMPLES]
+    add_to_batch_totals(batch_totals(key, stats), key, sample)
 
 
-def merge_batch_stats(target: dict[str, Any] | None, source: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Raw observations of both sides in a new dict, newest kept; ``None`` when both are empty."""
+def add_to_batch_totals(totals: dict[str, Any], key: str, sample: Sequence[float]) -> None:
+    """Count one observation of ``key`` into its running totals."""
+    duration = sample[0]
+    if key == P2P_SLOW_BATCH_KEY:
+        totals["buckets"] += 1
+        totals["bucket_max_ms"] = max(totals["bucket_max_ms"], duration)
+        if duration > SLOW_BATCH_THRESHOLD_MS or sample[2]:
+            totals["count"] += 1
+            totals["total_ms"] += duration
+            totals["max_ms"] = max(totals["max_ms"], duration)
+            totals["slow_bytes"] += sample[1]
+            totals["slow_failed"] += sample[2]
+        return
+    totals["count"] += 1
+    totals["total_ms"] += duration
+    totals["max_ms"] = max(totals["max_ms"], duration)
+    if key == POOL_LOOKUP_KEY:
+        totals["lookups"] += sample[1]
+        totals["lookup_max_ms"] = max(totals["lookup_max_ms"], sample[2])
+    else:
+        totals["requests"] += sample[1]
+
+
+def batch_totals(key: str, stats: dict[str, Any] | None) -> dict[str, Any]:
+    """The exact totals of the observations ``stats`` holds for ``key``.
+
+    They are kept with the samples. Stats without them are a dict a
+    consumer already summarized (its numbers are the totals) or raw
+    samples alone (the totals are folded from them).
+    """
+    stats = stats or {}
+    if _TOTALS in stats:
+        return stats[_TOTALS]
+    totals = empty_batch_totals(key)
+    if "count" in stats:
+        for name in totals:
+            totals[name] = stats[name] if name in stats else totals[name]
+        return totals
+    for sample in stats.get(_SAMPLES) or ():
+        add_to_batch_totals(totals, key, sample)
+    return totals
+
+
+def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Observations of both sides in a new dict, newest samples kept and totals added.
+
+    ``None`` when both are empty.
+    """
     if not source or not source.get(_SAMPLES):
         return target
     if not target or not target.get(_SAMPLES):
-        return {_SAMPLES: list(source[_SAMPLES])}
-    samples = target[_SAMPLES] + source[_SAMPLES]
-    return {_SAMPLES: samples[-MAX_SAMPLES:]}
+        return {_SAMPLES: list(source[_SAMPLES]), _TOTALS: dict(batch_totals(key, source))}
+    target_totals, source_totals = batch_totals(key, target), batch_totals(key, source)
+    return {
+        _SAMPLES: (target[_SAMPLES] + source[_SAMPLES])[-MAX_SAMPLES:],
+        _TOTALS: {
+            name: max(value, source_totals[name]) if name.endswith(_MAX_SUFFIX) else value + source_totals[name]
+            for name, value in target_totals.items()
+        },
+    }
 
 
 def summarize_batch_stats(key: str, stats: dict[str, Any] | None) -> dict[str, Any]:
-    """The numbers a consumer reads for ``key``, computed from its raw observations.
+    """The numbers a consumer reads for ``key``.
 
-    For ``_ascend_p2p_slow_batch`` the common values describe the slow batches
-    only; ``samples`` always holds every raw observation of the key.
+    ``count``, ``total_ms``, ``max_ms`` and the counters are the totals of
+    every observation; ``p90_ms`` is that of the kept ``samples``. For
+    ``_ascend_p2p_slow_batch`` the common values describe the slow batches
+    only; ``samples`` always holds every kept raw observation of the key.
     """
     samples = list((stats or {}).get(_SAMPLES) or [])
     durations = [sample[0] for sample in samples]
-    summary: dict[str, Any] = {
-        "count": len(samples),
-        "total_ms": _round(sum(durations)),
-        "max_ms": _round(max(durations, default=0.0)),
-        "p90_ms": _round(percentile(durations, 0.9)),
-        _SAMPLES: samples,
+    totals = {
+        name: value if isinstance(value, int) else _round(value) for name, value in batch_totals(key, stats).items()
     }
+    summary: dict[str, Any] = {**totals, "p90_ms": _round(percentile(durations, 0.9)), _SAMPLES: samples}
     if key == P2P_SLOW_BATCH_KEY:
         slow = [sample for sample in samples if sample[0] > SLOW_BATCH_THRESHOLD_MS or sample[2]]
-        slow_durations = [sample[0] for sample in slow]
         summary.update(
             threshold_ms=SLOW_BATCH_THRESHOLD_MS,
-            buckets=len(samples),
-            bucket_max_ms=_round(max(durations, default=0.0)),
-            count=len(slow),
-            total_ms=_round(sum(slow_durations)),
-            max_ms=_round(max(slow_durations, default=0.0)),
-            p90_ms=_round(percentile(slow_durations, 0.9)),
-            slow_count=len(slow),
-            slow_total_ms=_round(sum(slow_durations)),
-            slow_max_ms=_round(max(slow_durations, default=0.0)),
-            slow_p90_ms=_round(percentile(slow_durations, 0.9)),
-            slow_bytes=int(sum(sample[1] for sample in slow)),
-            slow_failed=int(sum(sample[2] for sample in slow)),
+            slow_count=summary["count"],
+            slow_total_ms=summary["total_ms"],
+            slow_max_ms=summary["max_ms"],
+            slow_p90_ms=_round(percentile([sample[0] for sample in slow], 0.9)),
         )
-    elif key == POOL_LOOKUP_KEY:
-        summary.update(
-            lookups=int(sum(sample[1] for sample in samples)),
-            lookup_max_ms=_round(max((sample[2] for sample in samples), default=0.0)),
-        )
-    elif key == POOL_LOAD_KEY:
-        summary.update(requests=int(sum(sample[1] for sample in samples)))
     return summary
 
 

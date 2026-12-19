@@ -76,6 +76,58 @@ def _connector_names():
         KVConnectorFactory.register_connector(name, module, class_name)
 
 
+def test_sample_cap_cuts_the_sample_list_but_no_count_or_sum():
+    count = 3 * batch.MAX_SAMPLES
+    stats = MooncakeKVConnectorStats()
+    for index in range(count):
+        stats.record_bucket_transfer(150.0 + index / 1000, MIB + index, failed=index % 3 == 0)
+    summary = stats.to_dict()[SLOW]
+
+    assert len(summary["samples"]) == batch.MAX_SAMPLES  # the newest ones
+    assert summary["samples"][0] == [150.0 + (count - batch.MAX_SAMPLES) / 1000, MIB + count - batch.MAX_SAMPLES, 0]
+    assert summary["buckets"] == count and summary["count"] == summary["slow_count"] == count
+    assert summary["total_ms"] == pytest.approx(sum(150.0 + index / 1000 for index in range(count)), abs=0.01)
+    assert summary["slow_bytes"] == count * MIB + sum(range(count))
+    assert summary["slow_failed"] == len(range(0, count, 3))
+    assert summary["bucket_max_ms"] == pytest.approx(150.0 + (count - 1) / 1000)
+    assert stats.reduce()["Num slow transfer batches"] == count
+
+    pool = AscendStoreKVConnectorStats()
+    for index in range(count):
+        pool.record_pool_lookup_interval(2.0 + index / 1000, 1 + index % 4, 1.0 + index / 2000)
+        pool.record_pool_load_step(4.0 + index / 1000, 1 + index % 2)
+    lookup, load = pool.to_dict()[LOOKUP], pool.to_dict()[LOAD]
+
+    assert len(lookup["samples"]) == batch.MAX_SAMPLES == len(load["samples"])
+    assert lookup["count"] == count
+    assert lookup["lookups"] == sum(1 + index % 4 for index in range(count))
+    assert lookup["total_ms"] == pytest.approx(sum(2.0 + index / 1000 for index in range(count)), abs=0.01)
+    assert lookup["lookup_max_ms"] == round(1.0 + (count - 1) / 2000, 3)  # rounded like every duration
+    assert load["count"] == count
+    assert load["requests"] == sum(1 + index % 2 for index in range(count))
+    assert load["max_ms"] == pytest.approx(4.0 + (count - 1) / 1000)
+
+
+def test_totals_add_up_across_merges_and_logger_intervals():
+    def worker(samples):
+        stats = MooncakeKVConnectorStats()
+        for index in range(samples):
+            stats.record_bucket_transfer(150.0, MIB, failed=False)
+        return stats
+
+    merged = worker(300).aggregate(worker(300)).to_dict()[SLOW]
+    assert merged["count"] == 600 and len(merged["samples"]) == batch.MAX_SAMPLES
+    assert merged["total_ms"] == pytest.approx(600 * 150.0)
+
+    # The default logger rebuilds stats from summarized payloads, whose numbers are the totals.
+    payload = worker(300).to_dict()
+    kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
+    logging_stats = KVConnectorLogging(kv_transfer_config)
+    logging_stats.observe(payload)
+    logging_stats.observe(payload)
+    assert logging_stats.transfer_stats_accumulator.reduce()["Num slow transfer batches"] == 600
+
+
 def test_slow_batch_summary_counts_max_and_percentile():
     payload = _mooncake_with_buckets().to_dict()
 

@@ -54,7 +54,7 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         # Values must remain serializable because worker stats are aggregated
         # outside of the worker process.
         self.data: dict[str, Any] = {key: [] for key in _TRANSFER_KEYS}
-        self.data[P2P_SLOW_BATCH_KEY] = new_batch_stats()
+        self.data[P2P_SLOW_BATCH_KEY] = new_batch_stats(P2P_SLOW_BATCH_KEY)
 
     def _slow_batches(self) -> dict[str, Any] | None:
         return self.data.get(P2P_SLOW_BATCH_KEY)
@@ -74,7 +74,9 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         """Record one transfer bucket of the pull worker for the slow batch summary."""
         # setdefault is atomic: worker threads may record at the same time.
         record_batch(
-            self.data.setdefault(P2P_SLOW_BATCH_KEY, new_batch_stats()), [elapsed_ms, bytes_transferred, int(failed)]
+            P2P_SLOW_BATCH_KEY,
+            self.data.setdefault(P2P_SLOW_BATCH_KEY, new_batch_stats(P2P_SLOW_BATCH_KEY)),
+            [elapsed_ms, bytes_transferred, int(failed)],
         )
 
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
@@ -102,7 +104,7 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         if not other.is_empty():
             for key, values in other.data.items():
                 if key == P2P_SLOW_BATCH_KEY:
-                    self.data[key] = merge_batch_stats(self.data.get(key), values)
+                    self.data[key] = merge_batch_stats(P2P_SLOW_BATCH_KEY, self.data.get(key), values)
                 else:
                     accumulator = self.data.setdefault(key, [])
                     assert isinstance(accumulator, list)

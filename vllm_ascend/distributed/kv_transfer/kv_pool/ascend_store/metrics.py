@@ -83,20 +83,26 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
             self.data["delayed_release_blocks"] = other.data["delayed_release_blocks"]
         for key in ASCEND_BATCH_STATS_KEYS:
             if key in other.data:
-                self.data[key] = merge_batch_stats(self.data.get(key), other.data[key])
+                self.data[key] = merge_batch_stats(key, self.data.get(key), other.data[key])
         return self
 
     def record_pool_lookup_interval(self, lookup_ms: float, lookups: int, longest_lookup_ms: float) -> None:
         """Record the synchronous pool lookups of one scheduler interval."""
         if lookups <= 0:
             return
-        record_batch(self.data.setdefault(POOL_LOOKUP_KEY, new_batch_stats()), [lookup_ms, lookups, longest_lookup_ms])
+        record_batch(
+            POOL_LOOKUP_KEY,
+            self.data.setdefault(POOL_LOOKUP_KEY, new_batch_stats(POOL_LOOKUP_KEY)),
+            [lookup_ms, lookups, longest_lookup_ms],
+        )
 
     def record_pool_load_step(self, load_ms: float, requests: int) -> None:
         """Record one step of synchronous pool loading on the worker."""
         if requests <= 0:
             return
-        record_batch(self.data.setdefault(POOL_LOAD_KEY, new_batch_stats()), [load_ms, requests])
+        record_batch(
+            POOL_LOAD_KEY, self.data.setdefault(POOL_LOAD_KEY, new_batch_stats(POOL_LOAD_KEY)), [load_ms, requests]
+        )
 
     def reduce(self) -> dict[str, int | float]:
         reduced: dict[str, int | float] = {
