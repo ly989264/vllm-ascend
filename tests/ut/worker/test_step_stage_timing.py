@@ -609,3 +609,43 @@ def test_timing_error_in_the_runner_never_changes_the_output(upstream_model_exec
     assert ring.enabled is False and ring.tripped is not None
     warnings = [record for record in caplog.records if "step stage timing is switched off" in record.getMessage()]
     assert len(warnings) == 1
+
+
+def test_stage_histogram_records_each_timed_stage_at_detail_level(monkeypatch):
+    from vllm_ascend.observability.ms_metrics import handlers
+    from vllm_ascend.observability.ms_metrics.handlers import common
+    from vllm_ascend.observability.ms_metrics.handlers.step_stage import record_step_stage_handler
+    from vllm_ascend.observability.ms_metrics.level import set_metric_level
+
+    class _Recorder:
+        def __init__(self):
+            self.created = []
+            self.observed = []
+
+        def get_or_create_metric(self, **kwargs):
+            self.created.append((kwargs["metric_name"], kwargs["metric_type"], kwargs["label_names"]))
+
+        def record_metric(self, name, value, labels):
+            self.observed.append((name, value, labels))
+
+    recorder = _Recorder()
+    monkeypatch.setattr(common, "PROVIDER_AVAILABLE", True)
+    monkeypatch.setattr(common, "get_metric_recorder", lambda: recorder)
+    monkeypatch.setattr(handlers.step_stage, "_recorders", {})
+    set_metric_level("detail")
+
+    record_step_stage_handler([120, 5000, None, 300, 800])
+
+    assert recorder.created == [("executor:step_stage:duration_ms", "histogram", ["stage"])]
+    assert recorder.observed == [
+        ("executor:step_stage:duration_ms", 0.12, {"stage": "prepare_inputs"}),
+        ("executor:step_stage:duration_ms", 5.0, {"stage": "forward"}),
+        ("executor:step_stage:duration_ms", 0.3, {"stage": "sampling"}),
+        ("executor:step_stage:duration_ms", 0.8, {"stage": "draft"}),
+    ]
+
+    # At the basic level, the default, the per-step series stays dark.
+    set_metric_level("basic")
+    recorder.observed.clear()
+    record_step_stage_handler([1, 1, 1, 1, 1])
+    assert recorder.observed == []
