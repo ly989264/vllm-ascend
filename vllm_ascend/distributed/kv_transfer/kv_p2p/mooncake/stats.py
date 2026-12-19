@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Transfer statistics and Prometheus metrics for Mooncake."""
+"""Transfer statistics and Prometheus metrics for Mooncake.
+
+Besides the connector's own per-transfer series, ``MooncakeKVConnectorStats``
+carries a batch-level summary under ``_ascend_p2p_slow_batch`` (see
+``ascend_batch_stats``): every transfer bucket of the pull worker with its
+duration, size and outcome. A bucket that took longer than
+``SLOW_BATCH_THRESHOLD_MS`` or failed is a slow batch. The dict a consumer
+reads for the key describes the slow batches: ``count``, ``total_ms``,
+``max_ms`` and ``p90_ms`` (also repeated as ``slow_*``), ``slow_bytes`` and
+``slow_failed``; ``buckets`` and ``bucket_max_ms`` cover every bucket and
+``threshold_ms`` is the slow threshold.
+"""
 
 import copy
 from dataclasses import dataclass
@@ -16,23 +27,37 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
 
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
+    P2P_SLOW_BATCH_KEY,
+    merge_batch_stats,
+    new_batch_stats,
+    record_batch,
+    summarize_batch_stats,
+)
+
+_TRANSFER_KEYS = ("transfer_duration", "bytes_transferred", "num_failed_transfers")
+
 
 @dataclass
 class MooncakeKVConnectorStats(KVConnectorStats):
     """D2D transfer statistics collected by a Mooncake worker."""
 
     def __post_init__(self) -> None:
-        if not self.data:
-            self.reset()
+        # A payload may carry only the Ascend batch summary; the transfer
+        # series then start empty instead of failing a later read. The
+        # summary itself is created on first use, so the payload dict that
+        # a logger hands in is not written to.
+        for key in _TRANSFER_KEYS:
+            self.data.setdefault(key, [])
 
     def reset(self) -> None:
         # Values must remain serializable because worker stats are aggregated
         # outside of the worker process.
-        self.data: dict[str, list[float | int]] = {
-            "transfer_duration": [],
-            "bytes_transferred": [],
-            "num_failed_transfers": [],
-        }
+        self.data: dict[str, Any] = {key: [] for key in _TRANSFER_KEYS}
+        self.data[P2P_SLOW_BATCH_KEY] = new_batch_stats()
+
+    def _slow_batches(self) -> dict[str, Any] | None:
+        return self.data.get(P2P_SLOW_BATCH_KEY)
 
     def record_transfer(self, transfer_duration: float, bytes_transferred: int) -> None:
         """Record one completed D2D transfer.
@@ -45,46 +70,83 @@ class MooncakeKVConnectorStats(KVConnectorStats):
     def record_failed_transfer(self) -> None:
         self.data["num_failed_transfers"].append(1)
 
+    def record_bucket_transfer(self, elapsed_ms: float, bytes_transferred: int, failed: bool) -> None:
+        """Record one transfer bucket of the pull worker for the slow batch summary."""
+        # setdefault is atomic: worker threads may record at the same time.
+        record_batch(
+            self.data.setdefault(P2P_SLOW_BATCH_KEY, new_batch_stats()), [elapsed_ms, bytes_transferred, int(failed)]
+        )
+
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
         previous = copy.copy(self)
         self.reset()
         return previous
 
+    def to_dict(self) -> dict[str, Any]:
+        data = dict(self.data)
+        slow = self._slow_batches()
+        if slow and slow.get("samples"):
+            data[P2P_SLOW_BATCH_KEY] = summarize_batch_stats(P2P_SLOW_BATCH_KEY, slow)
+        else:
+            data.pop(P2P_SLOW_BATCH_KEY, None)
+        return data
+
     def is_empty(self) -> bool:
-        return self.num_successful_transfers == 0 and not self.data["num_failed_transfers"]
+        return (
+            self.num_successful_transfers == 0
+            and not self.data["num_failed_transfers"]
+            and not (self._slow_batches() or {}).get("samples")
+        )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for key, values in other.data.items():
-                accumulator = self.data[key]
-                assert isinstance(accumulator, list)
-                accumulator.extend(values)
+                if key == P2P_SLOW_BATCH_KEY:
+                    self.data[key] = merge_batch_stats(self.data.get(key), values)
+                else:
+                    accumulator = self.data.setdefault(key, [])
+                    assert isinstance(accumulator, list)
+                    accumulator.extend(values)
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        if self.num_successful_transfers == 0:
-            return {
-                "Num successful transfers": 0,
-                "Num failed transfers": len(self.data["num_failed_transfers"]),
-                "Avg xfer time (ms)": 0,
-                "P90 xfer time (ms)": 0,
-                "Avg MB per transfer": 0,
-                "Throughput (MB/s)": 0,
+        reduced: dict[str, int | float] = {}
+        summary = summarize_batch_stats(P2P_SLOW_BATCH_KEY, self._slow_batches())
+        if summary["slow_count"]:
+            reduced = {
+                "Num slow transfer batches": summary["slow_count"],
+                "Slow batch max (ms)": summary["slow_max_ms"],
+                "Slow batch P90 (ms)": summary["slow_p90_ms"],
             }
+        if self.num_successful_transfers == 0:
+            reduced.update(
+                {
+                    "Num successful transfers": 0,
+                    "Num failed transfers": len(self.data["num_failed_transfers"]),
+                    "Avg xfer time (ms)": 0,
+                    "P90 xfer time (ms)": 0,
+                    "Avg MB per transfer": 0,
+                    "Throughput (MB/s)": 0,
+                }
+            )
+            return reduced
 
         durations = np.asarray(self.data["transfer_duration"])
         megabytes = np.asarray(self.data["bytes_transferred"]) / 2**20
         total_duration = durations.sum()
         throughput = megabytes.sum() / total_duration if total_duration > 0 else 0
 
-        return {
-            "Num successful transfers": self.num_successful_transfers,
-            "Num failed transfers": len(self.data["num_failed_transfers"]),
-            "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
-            "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
-            "Avg MB per transfer": round(megabytes.mean(), 3),
-            "Throughput (MB/s)": round(float(throughput), 3),
-        }
+        reduced.update(
+            {
+                "Num successful transfers": self.num_successful_transfers,
+                "Num failed transfers": len(self.data["num_failed_transfers"]),
+                "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
+                "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
+                "Avg MB per transfer": round(megabytes.mean(), 3),
+                "Throughput (MB/s)": round(float(throughput), 3),
+            }
+        )
+        return reduced
 
     @property
     def num_successful_transfers(self) -> int:

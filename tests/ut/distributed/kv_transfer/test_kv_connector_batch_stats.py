@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Batch statistics that the Ascend KV connectors carry under ``_ascend_`` keys (contract I2, section 3).
+
+The stat classes, the connector hooks and the upstream logger path are the
+real code. The Prometheus metric classes are the light fakes the sibling
+``ascend_store/test_metrics.py`` uses, so no series is registered.
+"""
+
+import threading
+from multiprocessing.reduction import ForkingPickler
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+from prometheus_client import Counter, Gauge, Histogram
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorStats
+
+from tests.ut.distributed.ascend_store.test_metrics import _Metric
+from vllm_ascend.distributed.kv_transfer import ascend_batch_stats as batch
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
+    MooncakeKVConnectorStats,
+    MooncakePromMetrics,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
+    AscendStoreKVConnectorStats,
+    AscendStorePromMetrics,
+)
+
+SLOW = batch.P2P_SLOW_BATCH_KEY
+LOOKUP = batch.POOL_LOOKUP_KEY
+LOAD = batch.POOL_LOAD_KEY
+MIB = 1 << 20
+
+
+def _mooncake_with_buckets():
+    stats = MooncakeKVConnectorStats()
+    stats.record_bucket_transfer(20.0, 1 * MIB, failed=False)
+    stats.record_bucket_transfer(150.0, 4 * MIB, failed=False)
+    stats.record_bucket_transfer(90.0, 2 * MIB, failed=False)
+    stats.record_bucket_transfer(300.0, 8 * MIB, failed=True)
+    return stats
+
+
+def _lookup_stats():
+    stats = AscendStoreKVConnectorStats()
+    stats.record_pool_lookup_interval(30.0, 2, 20.0)
+    stats.record_pool_lookup_interval(5.0, 1, 5.0)
+    stats.record_pool_load_step(400.0, 3)
+    stats.record_pool_load_step(100.0, 1)
+    return stats
+
+
+def _metric_types():
+    return {Gauge: _Metric, Counter: _Metric, Histogram: _Metric}
+
+
+@pytest.fixture(autouse=True)
+def _connector_names():
+    # The default loggers resolve the stat class through the connector factory.
+    for name, module, class_name in (
+        ("MooncakeConnectorV2", "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector", "MooncakeConnectorV2"),
+        (
+            "AscendStoreConnector",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
+            "AscendStoreConnector",
+        ),
+    ):
+        KVConnectorFactory._registry.pop(name, None)
+        KVConnectorFactory.register_connector(name, module, class_name)
+
+
+def test_slow_batch_summary_counts_max_and_percentile():
+    payload = _mooncake_with_buckets().to_dict()
+
+    assert set(payload) == {"transfer_duration", "bytes_transferred", "num_failed_transfers", SLOW}
+    summary = payload[SLOW]
+    assert summary["buckets"] == 4 and summary["bucket_max_ms"] == 300.0
+    assert summary["threshold_ms"] == 100.0
+    assert summary["count"] == 2 and summary["slow_count"] == 2
+    assert summary["slow_max_ms"] == 300.0 and summary["slow_p90_ms"] == 300.0
+    assert summary["slow_total_ms"] == 450.0 and summary["slow_bytes"] == 12 * MIB
+    assert summary["slow_failed"] == 1
+    # The raw observations travel along, so a later merge stays exact.
+    assert summary["samples"] == [[20.0, MIB, 0], [150.0, 4 * MIB, 0], [90.0, 2 * MIB, 0], [300.0, 8 * MIB, 1]]
+
+
+def test_mooncake_stats_with_only_slow_batches_are_not_empty_and_serialize():
+    stats = _mooncake_with_buckets()
+    for key in ("transfer_duration", "bytes_transferred", "num_failed_transfers"):
+        stats.data[key].clear()
+
+    assert stats.is_empty() is False
+    restored = ForkingPickler.loads(ForkingPickler.dumps(stats))
+    assert restored.to_dict()[SLOW]["slow_count"] == 2
+    assert MooncakeKVConnectorStats().is_empty() is True
+    assert SLOW not in MooncakeKVConnectorStats().to_dict()
+
+
+def test_mooncake_payload_with_only_the_ascend_key_passes_the_default_loggers():
+    payload = _mooncake_with_buckets().to_dict()
+    for key in ("transfer_duration", "bytes_transferred", "num_failed_transfers"):
+        payload.pop(key)
+    kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
+
+    # A plugin runs before the default loggers and reads the key from the payload.
+    assert payload[SLOW]["slow_count"] == 2
+
+    # The default logging stat logger rebuilds the stats from the payload.
+    logging_stats = KVConnectorLogging(kv_transfer_config)
+    logging_stats.observe(payload)
+    logging_stats.observe(payload)
+    logging_stats.log()
+    assert logging_stats.transfer_stats_accumulator is None  # reset after the log line
+
+    # The default Prometheus logger reads its own series only.
+    MooncakePromMetrics(MagicMock(), _metric_types(), ["model_name"], {0: ["m"]}).observe(payload, 0)
+
+
+def test_mooncake_aggregate_merges_a_counterpart_without_ascend_keys():
+    worker = _mooncake_with_buckets()
+    scheduler_side = MooncakeKVConnectorStats()
+    scheduler_side.record_transfer(0.5, 1024)
+
+    merged = worker.aggregate(scheduler_side)
+
+    assert merged.to_dict()[SLOW]["slow_count"] == 2
+    assert merged.num_successful_transfers == 1
+    # The other way round: plain stats absorb a payload that carries the key.
+    plain = MooncakeKVConnectorStats()
+    plain.record_transfer(0.25, 512)
+    plain.aggregate(MooncakeKVConnectorStats(data={SLOW: worker.to_dict()[SLOW]}))
+    assert plain.to_dict()[SLOW]["buckets"] == 4
+    assert plain.reduce()["Num slow transfer batches"] == 2
+
+
+def test_mooncake_clone_and_reset_keeps_the_summary_with_the_clone():
+    worker = _mooncake_with_buckets()
+
+    snapshot = worker.clone_and_reset()
+
+    assert snapshot.to_dict()[SLOW]["slow_count"] == 2
+    assert worker.is_empty() is True
+    assert SLOW not in worker.to_dict()
+
+
+def test_mooncake_reduce_reports_slow_batches_only_when_there_are():
+    quiet = MooncakeKVConnectorStats()
+    quiet.record_transfer(0.5, 1024)
+    assert "Num slow transfer batches" not in quiet.reduce()
+
+    busy = _mooncake_with_buckets()
+    reduced = busy.reduce()
+    assert reduced["Num slow transfer batches"] == 2
+    assert reduced["Slow batch max (ms)"] == 300.0 and reduced["Slow batch P90 (ms)"] == 300.0
+
+
+def test_pull_worker_records_each_transfer_bucket():
+    def append_addresses(src_list, dst_list, length_list, **kwargs):
+        src_list.append(np.array([1], dtype=np.uint64))
+        dst_list.append(np.array([1], dtype=np.uint64))
+        length_list.append(np.array([3 * 4096], dtype=np.uint64))
+
+    thread = SimpleNamespace(
+        engine=None,
+        local_ip="10.0.0.1",
+        local_metadata=SimpleNamespace(local_ip="10.0.0.1"),
+        tp_rank=0,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_fault_tolerance=False)),
+        bucket_stats=MooncakeKVConnectorStats(),
+        _append_spec_transfer_addresses=append_addresses,
+    )
+    worker = pull_worker.MooncakePullConnectorWorker.__new__(pull_worker.MooncakePullConnectorWorker)
+    worker._recving_thread = thread
+    worker.xfer_stats = MooncakeKVConnectorStats()
+    remote_metadata = SimpleNamespace(
+        layer_dcp_sizes={0: 1},
+        metadata_by_pcp_rank={
+            0: SimpleNamespace(metadata_by_tp_rank={0: SimpleNamespace(local_ip="10.0.0.2", te_rpc_port=1)})
+        },
+    )
+    entries = {0: {(0, 0): [("req-0", [1], [1])]}}
+
+    with (
+        patch.object(pull_worker, "batch_transfer_sync_read", return_value=0),
+        patch("time.perf_counter", side_effect=[10.0, 10.25, 10.3]),
+    ):
+        pull_worker.MooncakePullRecvingThread._execute_tp_transfer_bucket(
+            thread, 0, 0, 0, 1, 1, 1, remote_metadata, entries
+        )
+    with (
+        patch.object(pull_worker, "batch_transfer_sync_read", return_value=-1),
+        patch("time.perf_counter", side_effect=[20.0, 20.1]),
+        pytest.raises(RuntimeError, match="KV transfer failed"),
+    ):
+        pull_worker.MooncakePullRecvingThread._execute_tp_transfer_bucket(
+            thread, 0, 0, 0, 1, 1, 1, remote_metadata, entries
+        )
+
+    # The worker hands the buckets of its receiving thread out with its own statistics.
+    stats = pull_worker.MooncakePullConnectorWorker.get_kv_connector_stats(worker)
+    summary = stats.to_dict()[SLOW]
+    assert summary["buckets"] == 2
+    # The 250 ms bucket is slow by duration, the failed one by outcome.
+    assert summary["count"] == 2 and summary["slow_failed"] == 1
+    assert summary["max_ms"] == 250.0 and summary["slow_bytes"] == 2 * 3 * 4096
+    assert pull_worker.MooncakePullConnectorWorker.get_kv_connector_stats(worker) is None
+
+
+def test_pool_lookup_and_load_summaries():
+    payload = _lookup_stats().to_dict()
+    lookup = payload[LOOKUP]
+    load = payload[LOAD]
+
+    assert lookup["count"] == 2 and lookup["lookups"] == 3
+    assert lookup["total_ms"] == 35.0 and lookup["max_ms"] == 30.0 and lookup["p90_ms"] == 30.0
+    assert lookup["lookup_max_ms"] == 20.0
+    assert load["count"] == 2 and load["requests"] == 4
+    assert load["total_ms"] == 500.0 and load["max_ms"] == 400.0 and load["p90_ms"] == 400.0
+    # Intervals and steps without lookups or loads record nothing.
+    empty = AscendStoreKVConnectorStats()
+    empty.record_pool_lookup_interval(0.0, 0, 0.0)
+    empty.record_pool_load_step(0.0, 0)
+    assert empty.is_empty() and empty.to_dict() == {}
+
+
+def test_store_payload_with_ascend_keys_passes_the_default_loggers():
+    payload = _lookup_stats().to_dict()
+    kv_transfer_config = KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_both")
+
+    logging_stats = KVConnectorLogging(kv_transfer_config)
+    logging_stats.observe(payload)
+    logging_stats.log()
+    assert logging_stats.transfer_stats_accumulator is None
+
+    AscendStorePromMetrics(MagicMock(), _metric_types(), ["model_name"], {0: ["m"]}).observe(payload, 0)
+    assert payload[LOAD]["count"] == 2
+
+
+def test_store_stats_inside_a_multi_connector_keep_their_ascend_keys():
+    multi = MultiKVConnectorStats()
+    multi["AscendStoreConnector"] = _lookup_stats()
+    other = MultiKVConnectorStats()
+    other["AscendStoreConnector"] = AscendStoreKVConnectorStats()
+    other["AscendStoreConnector"].record_pool_load_step(50.0, 1)
+
+    multi.aggregate(other)
+
+    merged = multi.to_dict()["AscendStoreConnector"]
+    assert merged[LOAD]["count"] == 3 and merged[LOAD]["requests"] == 5
+    assert merged[LOOKUP]["lookups"] == 3
+    assert multi.reduce()["AscendStoreConnector"]["ascend_store_pool_load_steps"] == 3
+    assert multi.is_empty() is False
+
+
+def test_store_aggregate_keeps_ascend_keys_when_the_counterpart_has_none():
+    stats = _lookup_stats()
+    plain = AscendStoreKVConnectorStats()
+    plain.record_operation("load_get", 0.01, 3)
+
+    merged = stats.aggregate(plain)
+
+    assert merged.to_dict()[LOOKUP]["count"] == 2
+    assert merged.reduce()["ascend_store_load_get_count"] == 1
+    assert plain.aggregate(stats).to_dict()[LOAD]["count"] == 2
+
+
+def _bare_store_connector(worker_role: bool):
+    connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    connector.connector_worker = None
+    connector._batch_stats_lock = threading.Lock()
+    connector._lookup_interval = [0.0, 0, 0.0]
+    connector._scheduler_batch_stats = None if worker_role else AscendStoreKVConnectorStats()
+    connector._load_batch_stats = AscendStoreKVConnectorStats() if worker_role else None
+    return connector
+
+
+def test_store_connector_times_sync_pool_lookups_per_scheduler_interval():
+    connector = _bare_store_connector(worker_role=False)
+    connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lambda request, computed: (0, False))
+
+    with patch("time.perf_counter", side_effect=[1.0, 1.01, 2.0, 2.03]):
+        assert connector.get_num_new_matched_tokens("req", 0) == (0, False)
+        connector.get_num_new_matched_tokens("req", 0)
+    stats = connector.get_kv_connector_stats()
+
+    lookup = stats.to_dict()[LOOKUP]
+    assert lookup["count"] == 1 and lookup["lookups"] == 2
+    assert lookup["total_ms"] == pytest.approx(40.0) and lookup["max_ms"] == pytest.approx(40.0)
+    assert lookup["lookup_max_ms"] == pytest.approx(30.0)
+    # Nothing was looked up since: the next interval is empty.
+    assert connector.get_kv_connector_stats() is None
+
+
+def test_store_connector_times_sync_pool_loads_per_step():
+    connector = _bare_store_connector(worker_role=True)
+    loaded = []
+    connector.connector_worker = SimpleNamespace(start_load_kv=loaded.append, get_stats=lambda: None)
+    connector._get_connector_metadata = lambda: SimpleNamespace(
+        requests=[
+            SimpleNamespace(
+                req_id="a", load_spec=SimpleNamespace(can_load=True, vllm_cached_tokens=0, kvpool_cached_tokens=0)
+            ),
+            SimpleNamespace(
+                req_id="b", load_spec=SimpleNamespace(can_load=False, vllm_cached_tokens=0, kvpool_cached_tokens=0)
+            ),
+            SimpleNamespace(req_id="c", load_spec=None),
+        ]
+    )
+
+    with patch("time.perf_counter", side_effect=[1.0, 1.4, 2.0, 2.1]):
+        connector.start_load_kv(None)
+        connector.start_load_kv(None)
+    load = connector.get_kv_connector_stats().to_dict()[LOAD]
+
+    assert len(loaded) == 2
+    assert load["count"] == 2 and load["requests"] == 2
+    assert load["max_ms"] == pytest.approx(400.0) and load["p90_ms"] == pytest.approx(400.0)
+    assert connector.get_kv_connector_stats() is None
+
+
+def test_store_connector_without_sync_pool_records_no_batch_stats():
+    connector = _bare_store_connector(worker_role=False)
+    connector._scheduler_batch_stats = None  # asynchronous pool: not timed
+    connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lambda request, computed: (7, True))
+
+    assert connector.get_num_new_matched_tokens("req", 0) == (7, True)
+    assert connector.get_kv_connector_stats() is None

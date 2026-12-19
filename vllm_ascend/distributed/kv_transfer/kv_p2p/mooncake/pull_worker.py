@@ -18,6 +18,7 @@ import zmq
 from cachetools import LRUCache
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
@@ -48,6 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -102,6 +104,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
         self.vllm_config = vllm_config
+        # One sample per transfer bucket this thread executes (slow batch summary).
+        self.bucket_stats = MooncakeKVConnectorStats()
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
@@ -1450,6 +1454,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         )
         transfer_start_time = time.perf_counter()
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+        bucket_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
+        bucket_stats = getattr(self, "bucket_stats", None)
+        if bucket_stats is not None:
+            bucket_stats.record_bucket_transfer(bucket_elapsed_ms, int(lengths.sum()), failed=ret < 0)
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(
@@ -1638,6 +1646,16 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         thread_cls = self.receiving_thread_cls or MooncakePullRecvingThread
         return self._build_recving_thread(thread_cls, ready_event)
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        """The worker's transfer statistics plus the transfer buckets of its receiving thread."""
+        stats = super().get_kv_connector_stats()
+        thread = self._recving_thread
+        bucket_stats = getattr(thread, "bucket_stats", None)
+        if bucket_stats is None or bucket_stats.is_empty():
+            return stats
+        thread.bucket_stats = MooncakeKVConnectorStats()
+        return bucket_stats if stats is None else stats.aggregate(bucket_stats)
 
     def register_kv_caches(
         self,
