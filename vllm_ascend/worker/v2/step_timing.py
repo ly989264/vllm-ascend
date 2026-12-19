@@ -25,11 +25,19 @@ is queried first and ``elapsed_time`` is only called on completed events. A
 stage whose end event has not completed by then, or whose boundary was not
 recorded in this step, is reported as ``None`` and the step is not delayed.
 
-Event objects are reused: a step takes a set of events from a pool of at
-most ``_RING_SLOTS`` sets and returns it once it was read and every event of
-the set has completed. A set whose events are still pending stays with its
-step and is never handed to a newer step, so a step is never timed with
-events that still belong to an older step.
+The draft runs after the copy of the sampled tokens started, so it is
+usually still running when the output is ready. A step reports at most one
+draft duration: its own when that was complete, otherwise the one the step
+before left behind unfinished (contract I1.1, draft rule N-2). Each draft
+event is reported at most once. A draft that is still running when the next
+step's output is ready, or that is left over when that step reports a draft
+of its own, is not reported at all.
+
+Event objects are reused: a step takes its events from a pool of at most
+``_RING_SLOTS`` idle events per boundary and gives each one back once it
+completed and the step was read. The two events of a draft that was still
+running stay with their step until that draft was reported, so a step is
+never timed with events that still belong to an older step.
 
 Nothing in this module raises into inference: on any unexpected error the ring
 switches itself off for the rest of the process, logs one warning and reports
@@ -65,7 +73,8 @@ SAMPLING_END = 4
 DRAFT_END = 5
 NUM_BOUNDARIES = DRAFT_END + 1
 
-# Event sets kept for reuse; a step that is read late never shares events.
+# Idle events kept per boundary for reuse; a step that is read late never
+# shares events with a newer one.
 _RING_SLOTS = 4
 
 StepUs = list[int | None] | None
@@ -94,13 +103,17 @@ class AscendModelRunnerOutput(ModelRunnerOutput):
 class _StepEvents:
     """The event set of one step and the boundaries recorded on it."""
 
-    __slots__ = ("events", "marks", "tag")
+    __slots__ = ("events", "marks", "tag", "draft_reported", "draft_us")
 
     def __init__(self, events: list[Any], tag: Any = None) -> None:
         self.events = events
         self.marks = 0
         # Identifies the step for consumers of the durations (the trace).
         self.tag = tag
+        # The step's own draft duration, once a read returned it: the same
+        # draft event is never reported twice.
+        self.draft_reported = False
+        self.draft_us: int | None = None
 
 
 class StepStageEventRing:
@@ -123,8 +136,11 @@ class StepStageEventRing:
         self._capturing = capturing
         self._on_read = on_read
         self._num_event_sets = num_slots
-        self._free_event_sets: list[list[Any]] = []
+        self._free_events: list[list[Any]] = [[] for _ in range(NUM_BOUNDARIES)]
         self._current: _StepEvents | None = None
+        # The step whose draft was still running when its output was read;
+        # the next step without a complete draft of its own reports it.
+        self._pending_draft: _StepEvents | None = None
 
     @property
     def active(self) -> bool:
@@ -146,7 +162,7 @@ class StepStageEventRing:
                 # ACLGraph capture: events recorded inside a capture are not
                 # stream markers of a replayed step, so the step is not timed.
                 return
-            events = self._free_event_sets.pop() if self._free_event_sets else self._new_events()
+            events = [free.pop() if free else self._new_event() for free in self._free_events]
             self._current = _StepEvents(events, tag)
         except Exception as exc:
             self.trip("begin_step", exc)
@@ -178,13 +194,15 @@ class StepStageEventRing:
     def read(self, step: _StepEvents | None) -> StepUs:
         """Read the five stages of ``step`` without waiting for any event.
 
-        The step keeps its events until they are read here, so a later
-        ``read`` of the same step sees events that completed in the meantime.
+        A stage whose events were incomplete stays ``None`` for this read; a
+        later ``read`` of the same step sees events that completed in the
+        meantime, as long as no newer step recorded them.
         """
         if step is None or not self.enabled:
             return None
         try:
-            values: list[int | None] = [self._interval_us(step, stage) for stage in range(NUM_STAGES)]
+            values: list[int | None] = [self._interval_us(step, stage) for stage in range(NUM_STAGES - 1)]
+            values.append(self._draft_us(step))
             self._recycle(step)
         except Exception as exc:
             self.trip("read", exc)
@@ -204,18 +222,45 @@ class StepStageEventRing:
             self.trip("span", exc)
             return None
 
-    def _new_events(self) -> list[Any]:
-        return [self._new_event() for _ in range(NUM_BOUNDARIES)]
+    def _draft_us(self, step: _StepEvents) -> int | None:
+        """The one draft duration ``step`` reports; see the module doc."""
+        if step.draft_reported:
+            return step.draft_us  # a later read of the same step repeats its value
+        own = self._elapsed_us(step, SAMPLING_END, DRAFT_END) if step.marks >> DRAFT_END & 1 else None
+        leftover, self._pending_draft = self._pending_draft, None
+        value = None
+        if own is not None:
+            step.draft_reported, step.draft_us = True, own
+            value = own  # one value per step: a leftover is not reported then
+        elif leftover is not None and leftover is not step:
+            value = self._elapsed_us(leftover, SAMPLING_END, DRAFT_END)
+            leftover.draft_reported, leftover.draft_us = value is not None, value
+        if leftover is not None and leftover is not step:
+            self._release(leftover, SAMPLING_END)
+            self._release(leftover, DRAFT_END)
+        if step.marks >> DRAFT_END & 1 and not step.draft_reported:
+            # Still running: the next step reports it, or nothing does.
+            self._pending_draft = step
+        return value
 
     def _recycle(self, step: _StepEvents) -> None:
-        # Only a set whose events all completed goes back to the pool; a
-        # pending event may not be recorded again for a newer step.
-        if len(self._free_event_sets) < self._num_event_sets and all(event.query() for event in step.events):
-            self._free_event_sets.append(step.events)
+        # Every completed event goes back to the pool; the two events of a
+        # draft that was not reported yet stay with the step.
+        for boundary in range(SAMPLING_END):
+            self._release(step, boundary)
+        if step.draft_reported or not step.marks >> DRAFT_END & 1:
+            self._release(step, SAMPLING_END)
+            self._release(step, DRAFT_END)
+
+    def _release(self, step: _StepEvents, boundary: int) -> None:
+        # An event the step did not record carries nothing for it; a recorded
+        # one is free once it completed. A pending event may not be recorded
+        # again for a newer step.
+        free = self._free_events[boundary]
+        if len(free) < self._num_event_sets and (not step.marks >> boundary & 1 or step.events[boundary].query()):
+            free.append(step.events[boundary])
 
     def _interval_us(self, step: _StepEvents, stage: int) -> int | None:
-        if stage == NUM_STAGES - 1 and not step.marks >> DRAFT_END & 1:
-            return None  # no draft model ran in this step
         return self._elapsed_us(step, stage, stage + 1)
 
     def _elapsed_us(self, step: _StepEvents, start: int, end: int) -> int | None:

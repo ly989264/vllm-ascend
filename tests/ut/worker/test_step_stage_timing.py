@@ -207,6 +207,10 @@ def test_untimed_step_is_none_as_a_whole(case):
     assert ring.read(step) is None
 
 
+def _same_events(first, second):
+    return len(first.events) == len(second.events) and all(a is b for a, b in zip(first.events, second.events))
+
+
 def test_event_set_of_an_unread_step_is_not_reused():
     ring = _ring(num_slots=2)
     first = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
@@ -215,7 +219,7 @@ def test_event_set_of_an_unread_step_is_not_reused():
     third = _record_step(ring, [7.0, 9.0, 11.0, 13.0, 15.0])
     _DEVICE.complete_to(_event_us(third, st.DRAFT_END))
 
-    assert third.events is not first.events
+    assert not _same_events(third, first)
     assert ring.read(third) == pytest.approx([7, 9, 11, 13, 15], abs=1)
     # The first step keeps its own events and can still be read.
     _DEVICE.complete_to(_event_us(first, st.DRAFT_END))
@@ -230,8 +234,8 @@ def test_event_set_is_reused_after_its_step_was_read_and_completed():
     second = _record_step(ring, [1.0] * 5)
     third = _record_step(ring, [2.0] * 5)
 
-    assert second.events is first.events  # completed and read: reused
-    assert third.events is not first.events  # the second step is not read yet
+    assert _same_events(second, first)  # completed and read: reused
+    assert not _same_events(third, first)  # the second step is not read yet
 
 
 def test_event_set_with_pending_events_is_not_reused():
@@ -240,7 +244,77 @@ def test_event_set_with_pending_events_is_not_reused():
     ring.read(first)  # nothing completed yet
     second = _record_step(ring, [1.0] * 5)
 
-    assert second.events is not first.events
+    assert not _same_events(second, first)
+
+
+def _read_at_output_time(ring, durations):
+    """Read a step when its output is ready: the device passed sampling, the draft still runs."""
+    step = _record_step(ring, durations)
+    _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+    return ring.read(step)
+
+
+def test_events_are_reused_while_the_draft_of_each_step_is_still_running():
+    created = []
+
+    def new_event():
+        created.append(_FakeEvent())
+        return created[-1]
+
+    ring = _ring(new_event=new_event)
+
+    def run(steps):
+        for _ in range(steps):
+            # Every output is read while the step's own draft still runs.
+            assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 5.0])[:4] == pytest.approx([1, 2, 3, 4], abs=1)
+
+    run(10)
+    after_ten_steps = len(created)
+    run(40)
+
+    assert len(created) == after_ten_steps  # nothing is created per step
+    assert after_ten_steps == st.NUM_BOUNDARIES + 2  # one set, and a second draft pair
+
+
+def test_draft_still_running_at_output_time_is_reported_with_the_next_step():
+    ring = _ring()
+    assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
+
+    # The device finished the first draft on its way to the second step's sampling.
+    assert _read_at_output_time(ring, [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, 500], abs=1)
+    # The second step's draft follows; the first one is not reported twice.
+    assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
+        [100, 200, 300, 400, 700], abs=1
+    )
+    assert _read_at_output_time(ring, [1000.0, 2000.0, 3000.0, 4000.0, 1100.0]) == pytest.approx(
+        [1000, 2000, 3000, 4000, 900], abs=1
+    )
+
+
+def test_step_whose_draft_runs_reports_none_when_the_previous_draft_was_already_reported():
+    ring = _ring()
+    first = _record_step(ring, [1.0, 2.0, 3.0, 4.0, 500.0])
+    _DEVICE.complete_to(_event_us(first, st.DRAFT_END))
+    # Its own draft was complete when the output was read: reported with it.
+    assert ring.read(first) == pytest.approx([1, 2, 3, 4, 500], abs=1)
+
+    assert _read_at_output_time(ring, [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, None], abs=1)
+    assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
+        [100, 200, 300, 400, 700], abs=1
+    )
+
+
+def test_a_draft_complete_at_output_time_is_reported_once_and_replaces_the_leftover():
+    ring = _ring()
+    assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
+    second = _record_step(ring, [10.0, 20.0, 30.0, 40.0, 700.0])
+    _DEVICE.complete_to(_event_us(second, st.DRAFT_END))
+
+    # Both drafts are complete: the step reports its own, at most one value per step.
+    assert ring.read(second) == pytest.approx([10, 20, 30, 40, 700], abs=1)
+    assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
+        [100, 200, 300, 400, None], abs=1
+    )
 
 
 @pytest.mark.parametrize("where", ["record", "query", "elapsed"])
@@ -488,6 +562,21 @@ def test_runner_step_with_mtp_times_the_draft(upstream_model_execution):
     result = output.get_output()
 
     assert result.ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)
+
+
+def test_runner_outputs_carry_the_draft_left_by_the_step_before(upstream_model_execution):
+    runner = _timed_runner({st.DRAFT_END: 700.0})
+    runner.speculator = SimpleNamespace()
+
+    # get_output() is called once the copy of the sampled tokens is done;
+    # the draft of the step takes 700 us more on the device.
+    first = _run_step(runner)
+    _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
+    assert first.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, None], abs=1)
+
+    second = _run_step(runner)
+    _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
+    assert second.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)  # the first step's draft
 
 
 def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
