@@ -88,7 +88,8 @@ class AscendModelRunnerOutput(ModelRunnerOutput):
     0 of the last pipeline stage, a dummy run or a profiling step, an ACLGraph
     capture, or the timing switched off or tripped. One entry is ``None`` when
     that stage's events had not completed when the step was read or the stage
-    does not apply to the step (``draft`` without MTP).
+    does not apply to the step (``draft`` without MTP). The ``draft`` entry
+    follows the rule of the module doc: it can be the draft of the step before.
     """
 
     ascend_step_us: StepUs = None
