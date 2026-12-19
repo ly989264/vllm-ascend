@@ -42,6 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -63,6 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -158,6 +160,21 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
+from vllm_ascend.worker.v2.step_timing import (
+    DRAFT_END,
+    FORWARD_END,
+    PREPARE_START,
+    SAMPLING_END,
+    SAMPLING_START,
+    AscendModelRunnerOutput,
+    StepStageEventRing,
+    StepUs,
+    attach_step_timing,
+    bind_forward_start,
+    bind_logits_boundary,
+    is_step_timing_rank,
+    make_step_timing,
+)
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
@@ -388,10 +405,62 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        self._step_ring = self._create_step_timing()
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
+
+    def _create_step_timing(self) -> StepStageEventRing:
+        # Only the TP rank 0 worker of the last pipeline stage produces the
+        # output the engine consumes, so only that worker times its steps.
+        if not envs.VLLM_ASCEND_STEP_STAGE_TIMING or not self.is_last_pp_rank or not is_step_timing_rank():
+            return StepStageEventRing()
+        ring = make_step_timing(on_read=_publish_step_timing)
+        if ring.enabled and not bind_forward_start(self, ring):
+            logger.warning("Ascend step stage timing is off: the vLLM model runner has no forward_start hook")
+            return StepStageEventRing()
+        return ring
+
+    def _step_timing(self) -> StepStageEventRing:
+        # Runners built without __init__ (unit-test shells) carry no ring.
+        return getattr(self, "_step_ring", None) or StepStageEventRing()
+
+    def _finish_step_timing(self, output: Any) -> Any:
+        """End the timed step on ``output``, the value sample_tokens returned.
+
+        The timing never changes the value the caller gets beyond the
+        ``ascend_step_us`` field, and an error inside it only switches the
+        timing off.
+        """
+        timing = self._step_timing()
+        if not timing.active:
+            if isinstance(output, ModelRunnerOutput):
+                return AscendModelRunnerOutput.from_output(output, None)
+            if isinstance(output, AsyncModelRunnerOutput) and isinstance(
+                getattr(output, "model_runner_output", None), ModelRunnerOutput
+            ):
+                output.model_runner_output = AscendModelRunnerOutput.from_output(output.model_runner_output, None)
+            return output
+        try:
+            if getattr(self, "speculator", None) is not None:
+                timing.mark(DRAFT_END)
+            step = timing.take_step()
+            if isinstance(output, ModelRunnerOutput):
+                return AscendModelRunnerOutput.from_output(output, timing.read(step))
+            inner = getattr(output, "model_runner_output", None) if isinstance(output, AsyncModelRunnerOutput) else None
+            if isinstance(inner, ModelRunnerOutput):
+                step_output = AscendModelRunnerOutput.from_output(inner, None)
+                output.model_runner_output = step_output
+                if attach_step_timing(output, timing, step):
+                    return output
+                # The output cannot report after its get_output(); read now.
+                step_output.ascend_step_us = timing.read(step)
+                return output
+            timing.discard(step)
+        except Exception as exc:
+            timing.trip("finish_step", exc)
+        return output
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
@@ -484,6 +553,7 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         output = super().sample_tokens(grammar_output)
+        output = self._finish_step_timing(output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -932,6 +1002,12 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        timing = self._step_timing()
+        timing.begin_step(
+            skip=dummy_run or is_profile or getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0,
+            tag=getattr(scheduler_output, "engine_core_str", None),
+        )
+        timing.mark(PREPARE_START)
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
@@ -987,6 +1063,10 @@ class NPUModelRunner(GPUModelRunner):
                     **profile_kwargs,
                 )
                 forward_failed = False
+                timing.mark(FORWARD_END)
+                if not dummy_run and not is_profile and isinstance(output, ModelRunnerOutput):
+                    # A step without sampling still reports an untimed step.
+                    output = AscendModelRunnerOutput.from_output(output, None)
             finally:
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
@@ -1494,8 +1574,13 @@ class NPUModelRunner(GPUModelRunner):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        timing = self._step_timing()
+        if timing.active:
+            bind_logits_boundary(self.model_state, timing)
         if not lmhead_tp_enable():
-            return super().sample(hidden_states, input_batch, grammar_output)
+            sampler_output = super().sample(hidden_states, input_batch, grammar_output)
+            timing.mark(SAMPLING_END)
+            return sampler_output
 
         num_logits = input_batch.logits_indices.shape[0]
         capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
@@ -1523,6 +1608,8 @@ class NPUModelRunner(GPUModelRunner):
                 grammar_output.grammar_bitmask,
             )
 
+        # lmhead TP computes the logits here, so the sampling boundary is here too.
+        timing.mark(SAMPLING_START)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
@@ -1536,6 +1623,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
+        timing.mark(SAMPLING_END)
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
@@ -1988,6 +2076,23 @@ class NPUModelRunner(GPUModelRunner):
         )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
+
+
+def _publish_step_timing(step_us: StepUs, step_key: Any = None) -> None:
+    # Called by the event ring with each step it read. Publishing is
+    # observability only: a failure is logged once and never reaches inference.
+    try:
+        from vllm_ascend.observability.ms_metrics.handlers.step_stage import record_step_stage_handler
+
+        record_step_stage_handler(step_us)
+    except Exception:
+        logger.warning_once("Step stage timing could not record the stage histograms", exc_info=True)
+    try:
+        from vllm_ascend.trace import record_step_stages
+
+        record_step_stages(step_us, step_key)
+    except Exception:
+        logger.warning_once("Step stage timing could not record the trace step stages", exc_info=True)
 
 
 @contextmanager

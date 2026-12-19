@@ -1,7 +1,30 @@
 # vLLM Ascend Trace
 
-This directory provides the lightweight timeline tracing used to analyze
-vLLM-Ascend disaggregated prefill/decode requests.
+This directory provides the on-demand timeline tracing used to analyze
+vLLM-Ascend disaggregated prefill/decode requests. It is the **Mode 2**
+diagnostic of the execution plane: it runs only when it is switched on and
+is not meant to stay on in production. The resident mode never writes a
+per-step record.
+
+## What Mode 2 records
+
+- Every timestamp and duration is read from the monotonic clock
+  (`time.monotonic()`). Differences between two records of one process are
+  exact; records of different processes or nodes are not comparable.
+- The device time of the model execution stages comes from the step stage
+  event ring of the model runner (`vllm_ascend/worker/v2/step_timing.py`).
+  It needs `VLLM_ASCEND_STEP_STAGE_TIMING=1`, the default.
+- Records reach the log files through a writer thread. The calling thread
+  only queues a line and never waits for the disk. The queue is bounded:
+  when it is full, lines are dropped and a warning is logged once. When the
+  files cannot be written, the writer stops after one warning.
+- The timeline points are typed Python hooks in
+  `vllm_ascend/trace/hooks.py`. Nothing is compiled from a string, and no
+  attribute of a vLLM object is replaced by a logging stand-in:
+  `Request.status` and `Scheduler.running` keep what vLLM defines. Requests
+  that join the running queue, or that start waiting for a remote KV
+  transfer, are logged from the scheduler's own state around
+  `Scheduler.schedule()`.
 
 ## Enable Trace
 
@@ -27,18 +50,10 @@ Optional but recommended:
 
 ```bash
 export TRACE_OUTPUT_DIRECTORY=/tmp/vllm_ascend_trace
-export PROFILING_NAMELIST=/path/to/tracelogger_namelist.yml
 ```
 
-If `PROFILING_NAMELIST` is not set, vLLM-Ascend uses the packaged default:
-
-```text
-vllm_ascend/trace/tracelogger_namelist.yml
-```
-
-If `PROFILING_NAMELIST` is set, the custom YAML is loaded first and the
-packaged default YAML is loaded afterwards. A target that has already been
-wrapped is skipped, so duplicate wrapping is avoided.
+`PROFILING_NAMELIST` and the YAML namelist are no longer read. The timeline
+points are the hooks in `vllm_ascend/trace/hooks.py`.
 
 ## Example: Prefill Node
 
@@ -46,7 +61,6 @@ wrapped is skipped, so duplicate wrapping is avoided.
 export VLLM_ASCEND_TRACE=1
 export ROLE=prefill
 export TRACE_OUTPUT_DIRECTORY=/tmp/vllm_ascend_trace/prefill
-export PROFILING_NAMELIST=/path/to/vllm_ascend/trace/tracelogger_namelist.yml
 
 vllm serve ...
 ```
@@ -57,45 +71,18 @@ vllm serve ...
 export VLLM_ASCEND_TRACE=1
 export ROLE=decode
 export TRACE_OUTPUT_DIRECTORY=/tmp/vllm_ascend_trace/decode
-export PROFILING_NAMELIST=/path/to/vllm_ascend/trace/tracelogger_namelist.yml
 
 vllm serve ...
 ```
 
-## YAML Format
-
-The YAML format follows the original omni trace style:
-
-```yaml
-type: marker
-targets:
-  - module: "vllm.v1.core.sched.scheduler:Scheduler"
-    trace_scope: platform
-    function_name: schedule
-    entry_operation: |
-      ...
-    exit_operation: |
-      ...
-```
-
-Supported fields:
-
-- `type`: currently `marker` and `timer` are supported.
-- `targets[].module`: module path, optionally followed by `:ClassName`.
-- `targets[].function_name`: function or method to wrap.
-- `targets[].entry_operation`: Python snippet executed before the function.
-- `targets[].exit_operation`: Python snippet executed after the function.
-- `targets[].trace_scope`: optional `platform` or `worker`.
-
-If `trace_scope` is missing, vLLM-Ascend falls back to module-prefix filtering
-for compatibility with old YAML files.
-
 ## Patch Scope
 
-`platform` trace targets cover API server, OpenAI serving, engine core,
-scheduler, KV cache manager, and request status.
+`platform` trace targets cover the chat completion request and its streamed
+chunks in the API server, the engine core input and output queues, the
+scheduler and the KV cache manager.
 
-`worker` trace targets cover NPU model runner and MooncakeHybrid KV transfer.
+`worker` trace targets cover NPU model runner, the MTP speculator and the
+MooncakeHybrid KV transfer worker.
 
 If a target module, class, or function is not available in the current runtime,
 the target is skipped with a warning and service startup continues.
@@ -109,7 +96,8 @@ process/thread:
 log_pid_<pid>_tid_<tid>.log
 ```
 
-Action records keep the original report format:
+Action records keep the original report format. The timestamp is a
+monotonic-clock reading in seconds:
 
 ```text
 <<<Action: <action>; Timestamp:<seconds>; RequestID:<request_id>; Role:<role>_<ip>
@@ -121,6 +109,17 @@ Engine-step records use:
 profile: ...
 profile_mainmodel: ...
 profile_mtpmodel: ...
+profile_stages: ...
+```
+
+`profile_stages` is one line per timed step with the five device stages in
+microseconds, in the fixed order prepare_inputs, forward, lm_head, sampling,
+draft. The second field is the step key that the `profile:` and
+`profile_mainmodel:` lines of the same step carry; a stage without a value
+is `-`:
+
+```text
+profile_stages: <role>_<ip>|<step key>|<prepare_inputs>|<forward>|<lm_head>|<sampling>|<draft>
 ```
 
 ## Parse Logs
@@ -146,3 +145,7 @@ Reports are generated in the input log directory:
 time_analysis.xlsx
 engine_step.xlsx
 ```
+
+The parser reads the action records and the `profile`, `profile_mainmodel`
+and `profile_mtpmodel` lines; `profile_stages` lines are left to a separate
+analysis and do not disturb the reports.
