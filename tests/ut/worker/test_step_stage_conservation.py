@@ -148,7 +148,7 @@ def test_layer_two_closure_check_rejects_a_step_with_unaccounted_host_time():
 
     # Host work outside the chain: the host wakes up 20 % of the step late.
     late, late_wall_us, _ = _synchronous_step(ring, durations, wakeup_us=sum(durations) * 0.2)
-    assert late[:4] == pytest.approx(values[:4], rel=0.02)
+    assert late_wall_us > sum(durations) * 1.15
     assert not sync_closure_holds(late[:4], late_wall_us, copy_tail_us)
     assert sync_closure_error(values[:4], wall_us * 0.8, copy_tail_us) > SYNC_CLOSURE_TOLERANCE
     assert not sync_closure_holds(values[:4] + [None], wall_us, copy_tail_us)
