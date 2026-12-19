@@ -413,7 +413,12 @@ class NPUModelRunner(GPUModelRunner):
     def _create_step_timing(self) -> StepStageEventRing:
         # Only the TP rank 0 worker of the last pipeline stage produces the
         # output the engine consumes, so only that worker times its steps.
-        if not self.ascend_config.enable_step_stage_timing or not self.is_last_pp_rank or not is_step_timing_rank():
+        # A config without the key is a test stand-in; the key defaults to on.
+        if (
+            not getattr(self.ascend_config, "enable_step_stage_timing", True)
+            or not self.is_last_pp_rank
+            or not is_step_timing_rank()
+        ):
             return StepStageEventRing()
         ring = make_step_timing(on_read=_publish_step_timing)
         if ring.enabled and not bind_forward_start(self, ring):

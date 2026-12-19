@@ -735,6 +735,10 @@ def test_create_step_timing_follows_switch_and_rank(monkeypatch):
     runner.ascend_config.enable_step_stage_timing = True
     runner.is_last_pp_rank = False
     assert create().enabled is False
+    # A config object without the key (the stand-in of the worker tests): on.
+    runner.is_last_pp_rank = True
+    runner.ascend_config = SimpleNamespace()
+    assert create().enabled is True
 
 
 @pytest.fixture
