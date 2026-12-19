@@ -14,9 +14,13 @@ replaced:
 """
 
 import contextlib
+import json
 import logging
+import subprocess
+import sys
 from dataclasses import fields
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -495,24 +499,31 @@ def _upstream_sample_tokens(self, grammar_output):
     )
 
 
+@contextlib.contextmanager
+def upstream_model_execution_patches():
+    """The upstream bodies and the device layer the runner tests replace."""
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: False),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
+            lambda _config, *, includes_draft_vote: False,
+        ),
+        patch("vllm_ascend.worker.v2.model_runner.d2h_record_source_ready", lambda runner: None),
+        # The upstream forward: the runner's forward_start hook, then the model.
+        patch.object(GPUModelRunner, "execute_model", lambda self, *args, **kwargs: self.step_timing.forward_start()),
+        patch.object(GPUModelRunner, "sample", _upstream_sample),
+        patch.object(GPUModelRunner, "sample_tokens", _upstream_sample_tokens),
+        # Device layer used by AsyncOutput: a CUDA-style event and stream switches.
+        patch.object(torch, "Event", _FakeEvent),
+        patch("vllm.v1.worker.gpu.async_utils.stream", lambda to_stream, from_stream: contextlib.nullcontext()),
+    ):
+        yield
+
+
 @pytest.fixture
-def upstream_model_execution(monkeypatch):
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
-    )
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.d2h_record_source_ready", lambda runner: None)
-    # The upstream forward: the runner's forward_start hook, then the model.
-    monkeypatch.setattr(GPUModelRunner, "execute_model", lambda self, *args, **kwargs: self.step_timing.forward_start())
-    monkeypatch.setattr(GPUModelRunner, "sample", _upstream_sample)
-    monkeypatch.setattr(GPUModelRunner, "sample_tokens", _upstream_sample_tokens)
-    # Device layer used by AsyncOutput: a CUDA-style event and stream switches.
-    monkeypatch.setattr(torch, "Event", _FakeEvent)
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu.async_utils.stream", lambda to_stream, from_stream: contextlib.nullcontext()
-    )
-    yield
+def upstream_model_execution():
+    with upstream_model_execution_patches():
+        yield
 
 
 def _scheduler_output(tokens=4):
@@ -579,6 +590,56 @@ def test_runner_outputs_carry_the_draft_left_by_the_step_before(upstream_model_e
     second = _run_step(runner)
     _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
     assert second.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)  # the first step's draft
+
+
+WORKER_TIMING_WORK = {st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLING_END: 650.0}
+
+
+def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> tuple[bool, bool, st.StepUs]:
+    """``Worker.sample_tokens`` with one timed step.
+
+    Returns whether the output is an ``AscendAsyncOutput``, whether its
+    ``get_output`` is the fault barrier (which calls the barrier class first
+    in the method order), and the five stages the output carries.
+
+    Only ``step_timing_fault_tolerance_probe`` calls this: importing
+    ``vllm_ascend.worker.worker`` needs vLLM's CUDA memory allocator and
+    patches vLLM classes, so it runs in a process of its own.
+    """
+    from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+    from vllm_ascend.worker.worker import NPUWorker
+
+    runner = _timed_runner(WORKER_TIMING_WORK)
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = runner
+    worker.parallel_config = SimpleNamespace(enable_fault_tolerance=enable_fault_tolerance)
+    runner.execute_model(_scheduler_output())
+    output = worker.sample_tokens(None)
+    # The output is read once the device passed sampling, as the engine core does.
+    _DEVICE.complete_to(_DEVICE.enqueue_us - WORKER_TIMING_WORK[st.SAMPLING_END])
+    barrier_first = type(output).get_output.__qualname__.startswith("fault_barrier_wrapper")
+    return isinstance(output, AscendAsyncOutput), barrier_first, output.get_output().ascend_step_us
+
+
+def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
+    repo_root = Path(__file__).resolve().parents[3]
+    probe = subprocess.run(
+        [sys.executable, "-m", "tests.ut.worker.step_timing_fault_tolerance_probe"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=300,
+    )
+    without = json.loads(probe.stdout.splitlines()[-2])
+    with_fault_tolerance = json.loads(probe.stdout.splitlines()[-1])
+
+    # With fault tolerance the output is re-classed so that its get_output is
+    # the fault barrier; the step timing must survive that.
+    assert without[:2] == [False, False]
+    assert with_fault_tolerance[:2] == [True, True]
+    assert without[2] == pytest.approx([100, 5000, 0, None, None], abs=1)
+    assert with_fault_tolerance[2] == without[2]
 
 
 def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
