@@ -288,8 +288,14 @@ def test_scheduler_classes_accumulate_buckets_and_attach_carrier(scheduler_class
     request = create_request(request_id=2, num_tokens=8, max_tokens=3, block_size=BLOCK_SIZE)
     scheduler.add_request(request)
 
-    terminal = _run_request(scheduler, request, THREE_STEPS)
+    outputs = []
+    for step_us in THREE_STEPS:
+        outputs.extend(_step(scheduler, step_us)[0].outputs)
+    terminal = outputs[-1]
 
+    # Only the terminal output carries the carrier.
+    assert [output.finished for output in outputs] == [False, False, True]
+    assert [output.kv_transfer_params for output in outputs[:-1]] == [None, None]
     assert terminal.finish_reason == FinishReason.LENGTH
     assert request.request_id not in scheduler.requests
     assert set(terminal.kv_transfer_params) == {DIAG_KEY}
@@ -461,19 +467,21 @@ def test_non_terminal_output_bytes_are_unchanged():
 
 
 def test_terminal_output_stays_within_the_byte_budget():
-    encoder = msgspec.msgpack.Encoder()
     request_id = "chatcmpl-0123456789abcdef0123456789abcdef"
-    remote_params = {"remote_prefill_cached_tokens": 37}
-    base = encoder.encode(
-        EngineCoreOutput(request_id, [1, 2, 3], finish_reason="length", kv_transfer_params=dict(remote_params))
-    )
-    with_carrier = encoder.encode(
-        EngineCoreOutput(
-            request_id, [1, 2, 3], finish_reason="length", kv_transfer_params={**remote_params, DIAG_KEY: LARGE_DIAG}
-        )
-    )
 
-    assert 0 < len(with_carrier) - len(base) <= 192
+    def size(kv_transfer_params):
+        output = EngineCoreOutput(
+            request_id, [1, 2, 3], finish_reason=FinishReason.LENGTH, kv_transfer_params=kv_transfer_params
+        )
+        return len(msgspec.msgpack.encode(output)), output
+
+    base, _ = size({"remote_prefill_cached_tokens": 37})
+    with_carrier, output = size({"remote_prefill_cached_tokens": 37, DIAG_KEY: LARGE_DIAG})
+
+    assert 0 < with_carrier - base <= 192
+    # The carrier crosses the EngineCore-to-frontend codec unchanged.
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(output), type=EngineCoreOutput)
+    assert decoded.kv_transfer_params[DIAG_KEY] == LARGE_DIAG
 
 
 # ---------------------------------------------------------------------------
