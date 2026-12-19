@@ -8,7 +8,12 @@ Layer 1, chain additivity (every mode). The five durations are consecutive
 intervals of one event chain on one stream, so their sum equals the span from
 the first boundary event to the last one:
 
-    |sum(stages) - span| <= max(0.01 * span, 50 us)
+    |sum(stages) - span| < 0.01 * span
+
+The gate is relative at every span. The values are whole microseconds, so a
+correct chain still differs from its span by up to 3 microseconds of
+rounding; below 300 microseconds of span that can exceed one percent, and
+the gate then reports a violation.
 
 Layer 2, closure against a baseline measured with the monotonic clock.
 
@@ -35,6 +40,11 @@ overlap. The overlap benefit is the part of the two that overlapped:
 
     overlap_benefit_us = host_us + device_us - wall_us
 
+The values are the ones the production path reads, once per step when its
+output is ready. With MTP the draft an output carries is the one the step
+before left behind (see ``step_timing``), so the five stages of a step are
+its four stages from its own output and its draft from the next output.
+
 A step with a missing stage cannot be checked and yields ``None``.
 """
 
@@ -44,7 +54,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 CHAIN_RELATIVE_TOLERANCE = 0.01
-CHAIN_ABSOLUTE_TOLERANCE_US = 50.0
 SYNC_CLOSURE_TOLERANCE = 0.05
 # Each stage value is rounded to one microsecond, so their sum may be up to
 # half a microsecond per stage below the device time.
@@ -67,12 +76,12 @@ def chain_additivity_error_us(stage_us: Sequence[int | None], span_us: int | Non
 
 
 def chain_additivity_holds(stage_us: Sequence[int | None], span_us: int | None) -> bool:
-    """Layer 1 gate: the stage sum equals the chain span within 1 % (or 50 microseconds)."""
+    """Layer 1 gate: the stage sum is within one percent of the chain span, at any span."""
     error = chain_additivity_error_us(stage_us, span_us)
     if error is None:
         return False
     assert span_us is not None
-    return error <= max(CHAIN_RELATIVE_TOLERANCE * span_us, CHAIN_ABSOLUTE_TOLERANCE_US)
+    return error < CHAIN_RELATIVE_TOLERANCE * span_us
 
 
 def sync_closure_error(stage_us: Sequence[int | None], wall_us: float, copy_tail_us: float = 0.0) -> float | None:

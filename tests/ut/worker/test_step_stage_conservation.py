@@ -1,31 +1,33 @@
 """Two-layer conservation of the five device stages on scripted device timelines.
 
 The event ring and the conservation checks are the real code; the device is
-the scripted ``FakeDevice``. Timelines are virtual (microseconds), so the
-tests state the physics of each mode instead of measuring wall-clock time:
+the scripted ``FakeDevice``. Two kinds of timeline are used:
 
-- synchronous scheduling without MTP: the host waits for the output, the
-  device is idle when the step starts, so the stages complete at output time
-  plus the copy tail close onto the step's wall time (below 5 %);
-- asynchronous scheduling or MTP: the draft of a step, or the host work of
-  the next step, overlaps the output copy, so only a two-sided envelope
-  holds, and the check reports the overlap benefit.
+- asynchronous scheduling with MTP: virtual microseconds, each step read
+  once when its output is ready, as the production path does
+  (``get_output()``). The draft of a step is still running then, so its
+  output carries the draft the step before left behind, and the envelope of
+  a step is checked from the four stages of its own output and its draft
+  from the next output;
+- the synchronous baseline: real time. The device is busy for real
+  microseconds, its clock follows the monotonic clock, and the wall time of
+  a step is read with the monotonic clock at both ends of the step,
+  independently of the device timestamps.
+
+The spans are at least several milliseconds, so that one percent of a span
+is far above the rounding of the whole-microsecond stage values.
 """
 
+import math
 import random
 import time
 
 import pytest
 
-from tests.ut.worker.step_timing_fake_device import (
-    FAKE_DEVICE,
-    make_ring,
-    record_step,
-    stamp_us,
-)
+from tests.ut.worker.step_timing_fake_device import FAKE_DEVICE, make_ring, record_step, stamp_us
 from vllm_ascend.worker.v2 import step_timing as st
 from vllm_ascend.worker.v2.step_stage_conservation import (
-    CHAIN_ABSOLUTE_TOLERANCE_US,
+    CHAIN_RELATIVE_TOLERANCE,
     SYNC_CLOSURE_TOLERANCE,
     chain_additivity_error_us,
     chain_additivity_holds,
@@ -35,8 +37,7 @@ from vllm_ascend.worker.v2.step_stage_conservation import (
     sync_closure_holds,
 )
 
-COPY_TAIL_US = 30.0
-WAKEUP_US = 40.0  # host wake-up after the copy of the sampled tokens finished
+COPY_TAIL_US = 3000.0
 
 
 @pytest.fixture(autouse=True)
@@ -46,17 +47,11 @@ def _device():
     FAKE_DEVICE.reset()
 
 
-def _complete_chain(ring, step):
-    """Read the whole chain once the device executed it."""
-    FAKE_DEVICE.complete_all()
-    return ring.read(step)
-
-
 def test_layer_one_chain_is_additive_in_every_mode():
     rng = random.Random(20261219)
     for with_draft in (False, True, False, True):
         ring = make_ring()
-        durations = [rng.uniform(50.0, 50000.0) for _ in range(5)]
+        durations = [rng.uniform(2000.0, 50000.0) for _ in range(5)]
         step = record_step(ring, durations, with_draft=with_draft)
         FAKE_DEVICE.complete_all()
         values = ring.read(step)
@@ -67,108 +62,177 @@ def test_layer_one_chain_is_additive_in_every_mode():
         assert values == pytest.approx(durations[: len(values)], abs=1)
         assert chain_additivity_error_us(values, span) <= 3  # rounding of each stage
         assert chain_additivity_holds(values, span)
-        assert chain_additivity_error_us(values, span) / span < 0.01
+        assert chain_additivity_error_us(values, span) / span < CHAIN_RELATIVE_TOLERANCE
 
 
-def test_layer_one_check_rejects_a_broken_chain():
-    values = [100, 5000, 200, 300, 800]
+def test_layer_one_gate_is_one_percent_at_every_span():
+    def first_failing_span(stages):
+        # The smallest span whose distance from the stage sum is one percent
+        # of the span: span - sum = 0.01 * span.
+        return math.ceil(sum(stages) / (1 - CHAIN_RELATIVE_TOLERANCE))
 
-    assert chain_additivity_holds(values, sum(values))
-    assert not chain_additivity_holds(values, sum(values) * 1.02)  # 2 % of the chain unaccounted
-    assert not chain_additivity_holds([100, 5000, None, 300, 800], sum(values))  # a stage is missing
-    assert chain_additivity_holds([1, 1, 1, 1, 1], 6)  # within the 50 us absolute tolerance
-    assert CHAIN_ABSOLUTE_TOLERANCE_US == 50.0
+    # A span of 65 ms: one percent is about 650 us, far above the rounding.
+    long_chain = [2000, 50000, 2000, 3000, 8000]
+    assert chain_additivity_holds(long_chain, sum(long_chain))
+    assert chain_additivity_holds(long_chain, first_failing_span(long_chain) - 1)
+    assert not chain_additivity_holds(long_chain, first_failing_span(long_chain))  # one percent: not below it
+    assert not chain_additivity_holds(long_chain, sum(long_chain) * 1.02)  # 2 % of the chain unaccounted
+
+    # A span below 5 ms: the gate is not wider than one percent either. The
+    # 50 us an earlier revision allowed here would be 10 % of this chain.
+    short_chain = [100, 100, 100, 100, 100]
+    assert chain_additivity_holds(short_chain, first_failing_span(short_chain) - 1)
+    assert not chain_additivity_holds(short_chain, first_failing_span(short_chain))
+    assert not chain_additivity_holds(short_chain, 550)
+
+    assert not chain_additivity_holds([100, 5000, None, 300, 800], 6400)  # a stage is missing
+
+
+def _synchronous_step(ring, durations, wakeup_us=0.0):
+    """One synchronous step: the host records the stages and waits for the output.
+
+    The device executes each stage in real time. ``wall_us`` is read with
+    the monotonic clock before the first record and after the copy of the
+    sampled tokens and the host's wake-up (``wakeup_us`` of real time);
+    ``copy_tail_us`` is the measured time of that copy.
+    """
+    boundaries = (st.FORWARD_START, st.FORWARD_END, st.SAMPLING_START, st.SAMPLING_END)
+    wall_start = time.monotonic()
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    for boundary, microseconds in zip(boundaries, durations):
+        _device_runs(microseconds)
+        ring.mark(boundary)
+    copy_start = time.perf_counter()
+    _device_runs(COPY_TAIL_US)
+    copy_tail_us = (time.perf_counter() - copy_start) * 1e6
+    if wakeup_us:
+        time.sleep(wakeup_us / 1e6)
+    wall_us = (time.monotonic() - wall_start) * 1e6
+    return ring.read(ring.take_step()), wall_us, copy_tail_us
+
+
+def _device_runs(microseconds: float) -> None:
+    """The device is busy for ``microseconds`` of real time; its clock follows the monotonic clock."""
+    started = time.perf_counter()
+    time.sleep(microseconds / 1e6)
+    FAKE_DEVICE.enqueue_us += (time.perf_counter() - started) * 1e6
+    FAKE_DEVICE.completed_us = FAKE_DEVICE.enqueue_us
 
 
 def test_layer_two_synchronous_baseline_closes_within_5_percent():
     rng = random.Random(7)
-    for _ in range(200):
+    for _ in range(10):
         ring = make_ring()
         FAKE_DEVICE.reset()
-        durations = [rng.uniform(20.0, 4000.0) for _ in range(4)]
         # Synchronous scheduling without a draft model: the device is idle
         # when the step starts; the host waits for the output.
-        step = record_step(ring, durations, with_draft=False)
-        FAKE_DEVICE.complete_to(stamp_us(step, st.SAMPLING_END))
-        wall_us = stamp_us(step, st.SAMPLING_END) + COPY_TAIL_US + WAKEUP_US
-        visible = ring.read(step)  # what the engine receives for this step
+        durations = [rng.uniform(2000.0, 10000.0) for _ in range(4)]
+        visible, wall_us, copy_tail_us = _synchronous_step(ring, durations)
 
         assert visible[4] is None
-        error = sync_closure_error(visible[:4], wall_us, COPY_TAIL_US)
-        assert error == pytest.approx(WAKEUP_US / wall_us, abs=1e-3)  # stage values are rounded to 1 us
-        assert error < SYNC_CLOSURE_TOLERANCE
-        assert sync_closure_holds(visible[:4], wall_us, COPY_TAIL_US)
+        # A sleep overshoots by about a hundred microseconds; the stages
+        # hold the real time, as does the wall clock below.
+        assert visible[:4] == pytest.approx(durations, rel=0.1)
+        assert wall_us > sum(durations)  # measured, not derived from the device stamps
+        error = sync_closure_error(visible[:4], wall_us, copy_tail_us)
+        assert error < 0.01  # the host time outside the chain is a few microseconds
+        assert sync_closure_holds(visible[:4], wall_us, copy_tail_us)
 
 
-def test_layer_two_closure_check_rejects_an_unclosed_step():
-    values = [100.0, 5000.0, 200.0, 300.0]
-    wall = sum(values) + COPY_TAIL_US + WAKEUP_US
+def test_layer_two_closure_check_rejects_a_step_with_unaccounted_host_time():
+    ring = make_ring()
+    durations = [3000.0, 8000.0, 2000.0, 2000.0]
+    values, wall_us, copy_tail_us = _synchronous_step(ring, durations)
+    assert sync_closure_holds(values[:4], wall_us, copy_tail_us)
 
-    assert sync_closure_holds(values, wall, COPY_TAIL_US)
-    assert not sync_closure_holds(values, wall * 1.2, COPY_TAIL_US)  # 20 % of the step elsewhere
-    assert not sync_closure_holds(values + [None], wall, COPY_TAIL_US)
-    assert sync_closure_error(values, 0.0) is None
+    # Host work outside the chain: the host wakes up 20 % of the step late.
+    late, late_wall_us, _ = _synchronous_step(ring, durations, wakeup_us=sum(durations) * 0.2)
+    assert late[:4] == pytest.approx(values[:4], rel=0.02)
+    assert not sync_closure_holds(late[:4], late_wall_us, copy_tail_us)
+    assert sync_closure_error(values[:4], wall_us * 0.8, copy_tail_us) > SYNC_CLOSURE_TOLERANCE
+    assert not sync_closure_holds(values[:4] + [None], wall_us, copy_tail_us)
+    assert sync_closure_error(values[:4], 0.0) is None
 
 
-def _overlapped_step(ring, durations, host_us, overlap):
-    """One step of asynchronous scheduling with MTP, in steady state.
+def _output_time_step(ring, durations, host_us, overlap):
+    """One step of asynchronous scheduling with MTP, read once when its output is ready.
 
     The host work of a step and the device chain overlap by ``overlap`` (0:
     fully, 1: not at all); the period between two steps is what is left.
     """
     step = record_step(ring, durations)
-    # The output becomes ready when the device passed sampling; the draft
-    # of the step is still running and is reported as missing.
+    # The output is ready when the device passed sampling; the draft of the
+    # step is still running at that time.
     FAKE_DEVICE.complete_to(stamp_us(step, st.SAMPLING_END))
-    at_output = ring.read(step)
+    values = ring.read(step)
+    four_stage_span = ring.span_us(step, st.PREPARE_START, st.SAMPLING_END)
     device_us = sum(durations)
     period_us = max(host_us, device_us) + overlap * min(host_us, device_us) + COPY_TAIL_US
-    complete = _complete_chain(ring, step)
-    return step, at_output, complete, period_us
+    # What the step's own output carries, the span of its four complete
+    # stages, the period until the next step, and its host time.
+    return durations, values, four_stage_span, period_us, host_us
 
 
-def test_layer_two_async_and_mtp_steps_satisfy_the_envelope():
+def _check_previous_step(output, draft_us):
+    """Check the step whose four stages came with ``output`` and whose draft with the next output.
+
+    ``draft_us`` is the draft that next output carries. Returns the envelope
+    result and the device time of the five stages.
+    """
+    complete = output[1][:4] + [draft_us]
+    assert chain_additivity_holds(output[1][:4], output[2])
+    device_us = stage_sum_us(complete)
+    result = step_envelope(complete, output[3], output[4], COPY_TAIL_US)
+    assert result is not None and result.holds
+    assert result.overlap_benefit_us == pytest.approx(output[4] + device_us - output[3])
+    return result, device_us
+
+
+@pytest.mark.parametrize("overlap", [0.0, 0.3, 1.0])
+def test_layer_two_async_and_mtp_steps_satisfy_the_envelope_at_output_time(overlap):
     rng = random.Random(11)
-    for overlap in (0.0, 0.3, 1.0):
-        for host_us in (150.0, 3000.0, 20000.0):
-            ring = make_ring()
-            FAKE_DEVICE.reset()
-            durations = [rng.uniform(20.0, 5000.0) for _ in range(5)]
-            step, at_output, complete, period_us = _overlapped_step(ring, durations, host_us, overlap)
+    for host_us in (3000.0, 20000.0, 200000.0):
+        ring = make_ring()
+        FAKE_DEVICE.reset()
+        previous = None
+        for _ in range(5):
+            durations = [rng.uniform(2000.0, 20000.0) for _ in range(5)]
+            output = _output_time_step(ring, durations, host_us, overlap)
 
-            # At output time the step cannot be checked: its draft is missing.
-            assert at_output[4] is None and step_envelope(at_output, period_us, host_us) is None
-            device_us = stage_sum_us(complete)
-            assert chain_additivity_holds(complete, ring.span_us(step, st.PREPARE_START, st.DRAFT_END))
-            result = step_envelope(complete, period_us, host_us, COPY_TAIL_US)
+            assert output[1][:4] == pytest.approx(durations[:4], abs=1)
+            if previous is None:
+                assert output[1][4] is None  # no earlier step left a draft
+            else:
+                # The output carries the draft of the step before, not its own.
+                assert output[1][4] == pytest.approx(previous[0][4], abs=1)
+                result, device_us = _check_previous_step(previous, output[1][4])
+            previous = output
 
-            assert result is not None and result.holds
-            expected_benefit = host_us + device_us - period_us
-            assert result.overlap_benefit_us == pytest.approx(expected_benefit)
-            # No overlap: nothing was gained; full overlap: the smaller side was hidden.
-            if overlap == 0.0:
-                assert result.overlap_benefit_us == pytest.approx(min(host_us, device_us) - COPY_TAIL_US, abs=3)
-            if overlap == 1.0:
-                assert result.overlap_benefit_us == pytest.approx(-COPY_TAIL_US, abs=3)
+        # No overlap: nothing was gained; full overlap: the smaller side was hidden.
+        if overlap == 0.0:
+            assert result.overlap_benefit_us == pytest.approx(min(host_us, device_us) - COPY_TAIL_US, abs=3)
+        if overlap == 1.0:
+            assert result.overlap_benefit_us == pytest.approx(-COPY_TAIL_US, abs=3)
 
 
 def test_layer_two_envelope_check_rejects_a_period_outside_the_envelope():
-    values = [100.0, 5000.0, 200.0, 300.0, 800.0]
-    host_us = 1000.0
+    values = [2000.0, 50000.0, 2000.0, 3000.0, 8000.0]
+    host_us = 10000.0
 
-    inside = step_envelope(values, 7000.0, host_us, COPY_TAIL_US)  # between 6400 and 7430
+    inside = step_envelope(values, 75000.0, host_us, COPY_TAIL_US)  # between 65000 and 78000
     assert inside is not None and inside.holds
-    too_short = step_envelope(values, 3000.0, host_us, COPY_TAIL_US)  # below max(host, device)
+    too_short = step_envelope(values, 60000.0, host_us, COPY_TAIL_US)  # below max(host, device)
     assert too_short is not None and not too_short.lower_ok and too_short.upper_ok
-    too_long = step_envelope(values, 12000.0, host_us, COPY_TAIL_US)  # above host + device + copy tail
+    too_long = step_envelope(values, 90000.0, host_us, COPY_TAIL_US)  # above host + device + copy tail
     assert too_long is not None and too_long.lower_ok and not too_long.upper_ok
-    slack = step_envelope(values, 3000.0, host_us, COPY_TAIL_US, slack_us=4000.0)
+    slack = step_envelope(values, 60000.0, host_us, COPY_TAIL_US, slack_us=5000.0)
     assert slack is not None and slack.holds
-    assert step_envelope([100, None, 200, 300, 800], 7000.0, host_us) is None
+    assert step_envelope([100, None, 200, 300, 800], 75000.0, host_us) is None
 
 
 def test_fifteen_second_synthetic_request_conservation():
-    """One request, prefill plus decode steps with MTP, in asynchronous scheduling."""
+    """One request, prefill plus decode steps with MTP, in asynchronous scheduling, read at output time."""
     rng = random.Random(42)
     ring = make_ring(num_slots=4)
     started = time.monotonic()
@@ -176,31 +240,41 @@ def test_fifteen_second_synthetic_request_conservation():
     request_stages = [0.0] * 5
     reported_stages = [0.0] * 5
     overlaps = []
+    previous = None
     for index in range(num_steps):
         # A prefill step is long in forward, decode steps in the draft.
         scale = 40.0 if index == 0 else 1.0
         durations = [
-            rng.uniform(20.0, 80.0),
-            rng.uniform(3000.0, 9000.0) * scale,
-            rng.uniform(100.0, 300.0) * scale,
-        ] + [rng.uniform(50.0, 150.0) * scale, rng.uniform(200.0, 600.0) * scale]
-        host_us = rng.uniform(100.0, 1500.0)
-        step, at_output, complete, period_us = _overlapped_step(ring, durations, host_us, rng.random())
-        assert complete == pytest.approx(durations, abs=1)
-        assert at_output[4] is None  # the draft is read as missing at output time
+            rng.uniform(2000.0, 8000.0),
+            rng.uniform(10000.0, 30000.0) * scale,
+            rng.uniform(2000.0, 6000.0) * scale,
+        ] + [rng.uniform(2000.0, 6000.0) * scale, rng.uniform(4000.0, 12000.0) * scale]
+        host_us = rng.uniform(1000.0, 15000.0)
+        output = _output_time_step(ring, durations, host_us, rng.random())
+        at_output = output[1]
 
-        assert chain_additivity_holds(complete, ring.span_us(step, st.PREPARE_START, st.DRAFT_END))
-        result = step_envelope(complete, period_us, host_us, COPY_TAIL_US)
-        assert result is not None and result.holds
-        overlaps.append(result.overlap_benefit_us)
+        assert at_output[:4] == pytest.approx(durations[:4], abs=1)
+        if previous is None:
+            assert at_output[4] is None  # the first step has no draft to report
+        else:
+            # The one-step misalignment of the draft: an output carries the
+            # draft of the step before.
+            assert at_output[4] == pytest.approx(previous[0][4], abs=1)
+            result, _ = _check_previous_step(previous, at_output[4])
+            overlaps.append(result.overlap_benefit_us)
 
         for stage, microseconds in enumerate(durations):
             request_stages[stage] += microseconds
-            reported_stages[stage] += complete[stage]
+            reported_stages[stage] += at_output[stage] or 0.0
+        previous = output
 
     elapsed = time.monotonic() - started
     assert elapsed < 15.0
-    # Request-level conservation: what the steps reported adds up to the
-    # device work of the request, one microsecond of rounding per step.
-    assert reported_stages == pytest.approx(request_stages, abs=num_steps)
-    assert len(overlaps) == num_steps and min(overlaps) >= -COPY_TAIL_US - 3  # stage rounding
+    # Request-level conservation: the four target-model stages the steps
+    # reported add up to the device work of the request, one microsecond of
+    # rounding per step.
+    assert reported_stages[:4] == pytest.approx(request_stages[:4], abs=num_steps)
+    # The draft is reported one step late, so the request's reports hold
+    # every draft but the one of its last step.
+    assert reported_stages[4] == pytest.approx(request_stages[4] - previous[0][4], abs=num_steps)
+    assert len(overlaps) == num_steps - 1 and min(overlaps) >= -COPY_TAIL_US - 3  # stage rounding
