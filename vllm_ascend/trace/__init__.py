@@ -3,10 +3,6 @@
 # This file is a part of the vllm-ascend project.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,8 +10,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight request timeline tracing for vLLM Ascend."""
+"""On-demand request timeline tracing for vLLM Ascend.
 
-from vllm_ascend.trace.patcher import apply_trace_patches, trace_enabled
+The trace runs only when ``VLLM_ASCEND_TRACE`` is ``1``. It is the Mode 2
+diagnostic of the execution plane: every timestamp and duration is read
+from the monotonic clock, the device time of the model execution stages
+comes from the step stage event ring of the model runner, and the records
+reach the log files through a writer thread instead of on the calling
+thread. The resident mode never writes a per-step record.
 
-__all__ = ["apply_trace_patches", "trace_enabled"]
+The timeline output and ``tools/trace`` keep working as before; see
+``README.md``.
+"""
+
+from vllm_ascend.trace.patcher import apply_trace_patches
+from vllm_ascend.trace.utils import flush_trace, log_action, log_raw, record_step_stages, trace_enabled
+
+__all__ = [
+    "apply_trace_patches",
+    "flush_trace",
+    "log_action",
+    "log_raw",
+    "record_step_stages",
+    "trace_enabled",
+]

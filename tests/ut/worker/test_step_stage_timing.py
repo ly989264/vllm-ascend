@@ -277,12 +277,14 @@ def test_timing_error_trips_the_ring_and_warns_once(where, caplog):
 
 def test_on_read_receives_each_read_and_its_error_is_contained(caplog):
     seen = []
-    ring = _ring(on_read=seen.append)
+    tags = []
+    ring = _ring(on_read=lambda values, tag: (seen.append(values), tags.append(tag)))
     step = _record_step(ring, [1.0, 2.0, 3.0, 4.0, 5.0])
     _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
 
     assert ring.read(step) == pytest.approx([1, 2, 3, 4, 5], abs=1)
     assert len(seen) == 1 and seen[0] == pytest.approx([1, 2, 3, 4, 5], abs=1)
+    assert tags == [None]  # the step tag travels with its values
 
     def _fail(values):
         raise ValueError("publisher down")

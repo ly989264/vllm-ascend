@@ -94,11 +94,13 @@ class AscendModelRunnerOutput(ModelRunnerOutput):
 class _StepEvents:
     """The event set of one step and the boundaries recorded on it."""
 
-    __slots__ = ("events", "marks")
+    __slots__ = ("events", "marks", "tag")
 
-    def __init__(self, events: list[Any]) -> None:
+    def __init__(self, events: list[Any], tag: Any = None) -> None:
         self.events = events
         self.marks = 0
+        # Identifies the step for consumers of the durations (the trace).
+        self.tag = tag
 
 
 class StepStageEventRing:
@@ -110,7 +112,7 @@ class StepStageEventRing:
         new_event: Callable[[], Any] | None = None,
         current_stream: Callable[[], Any] | None = None,
         capturing: Callable[[], bool] | None = None,
-        on_read: Callable[[StepUs], None] | None = None,
+        on_read: Callable[[StepUs, Any], None] | None = None,
         num_slots: int = _RING_SLOTS,
     ) -> None:
         self.enabled = new_event is not None and current_stream is not None and capturing is not None
@@ -129,8 +131,11 @@ class StepStageEventRing:
         """Whether a step is being timed right now."""
         return self._current is not None
 
-    def begin_step(self, skip: bool = False) -> None:
-        """Start timing a step. ``skip`` marks a step that is never timed."""
+    def begin_step(self, skip: bool = False, tag: Any = None) -> None:
+        """Start timing a step. ``skip`` marks a step that is never timed.
+
+        ``tag`` is kept with the step and handed to ``on_read`` with its values.
+        """
         self._current = None
         if not self.enabled:
             return
@@ -142,7 +147,7 @@ class StepStageEventRing:
                 # stream markers of a replayed step, so the step is not timed.
                 return
             events = self._free_event_sets.pop() if self._free_event_sets else self._new_events()
-            self._current = _StepEvents(events)
+            self._current = _StepEvents(events, tag)
         except Exception as exc:
             self.trip("begin_step", exc)
 
@@ -186,7 +191,7 @@ class StepStageEventRing:
             return None
         if self._on_read is not None:
             try:
-                self._on_read(values)
+                self._on_read(values, step.tag)
             except Exception:
                 logger.warning("Step stage timing could not publish one step", exc_info=True)
         return values
@@ -300,7 +305,7 @@ def attach_step_timing(
     return True
 
 
-def make_step_timing(*, on_read: Callable[[StepUs], None] | None = None) -> StepStageEventRing:
+def make_step_timing(*, on_read: Callable[[StepUs, Any], None] | None = None) -> StepStageEventRing:
     """Ring bound to the NPU event API, or a disabled ring without that API."""
     try:
         import torch

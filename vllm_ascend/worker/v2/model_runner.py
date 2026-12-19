@@ -1004,7 +1004,8 @@ class NPUModelRunner(GPUModelRunner):
     ):
         timing = self._step_timing()
         timing.begin_step(
-            skip=dummy_run or is_profile or getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0
+            skip=dummy_run or is_profile or getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0,
+            tag=getattr(scheduler_output, "engine_core_str", None),
         )
         timing.mark(PREPARE_START)
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
@@ -2077,7 +2078,7 @@ class NPUModelRunner(GPUModelRunner):
         return query_start_loc_np, num_reqs_padded
 
 
-def _publish_step_timing(step_us: StepUs) -> None:
+def _publish_step_timing(step_us: StepUs, step_key: Any = None) -> None:
     # Called by the event ring with each step it read. Publishing is
     # observability only: a failure is logged once and never reaches inference.
     try:
@@ -2089,7 +2090,7 @@ def _publish_step_timing(step_us: StepUs) -> None:
     try:
         from vllm_ascend.trace import record_step_stages
 
-        record_step_stages(step_us)
+        record_step_stages(step_us, step_key)
     except Exception:
         logger.warning_once("Step stage timing could not record the trace step stages", exc_info=True)
 
