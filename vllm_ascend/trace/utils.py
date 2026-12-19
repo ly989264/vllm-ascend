@@ -106,22 +106,21 @@ class TraceWriter:
                 file.close()
 
     def _run(self) -> None:
-        # Queue items: a line, an Event whose setter waits for a flush, or None to stop.
         while True:
+            # Queue items: a line, an Event whose setter waits for a flush, or None to stop.
             item = self._queue.get()
-            if item is None:
-                return
             try:
-                self._handle(item)
-                while True:
+                while item is not None:
+                    self._handle(item)
                     try:
                         item = self._queue.get_nowait()
                     except queue.Empty:
                         break
-                    self._handle(item)
                 self._flush_files()
             except Exception as exc:  # the writer outlives a failed line or flush
                 self._stop(exc)
+            if item is None:
+                return
 
     def _stop(self, exc: Exception) -> None:
         if self.stopped is None:

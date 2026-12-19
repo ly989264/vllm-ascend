@@ -8,10 +8,12 @@ line-classification functions run unchanged.
 """
 
 import asyncio
+import contextlib
 import importlib.util
 import logging
 import sys
 import threading
+import time
 import types
 from collections import defaultdict
 from pathlib import Path
@@ -30,6 +32,30 @@ from vllm_ascend.trace.utils import TraceWriter, normalize_request_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PARSER = REPO_ROOT / "tools" / "trace" / "parse_logs.py"
+_CLOSE_TIMEOUT_S = trace_utils._CLOSE_TIMEOUT_S
+
+
+@contextlib.contextmanager
+def _warnings_of(logger_name):
+    """The warnings ``logger_name`` emits, read on that logger itself.
+
+    The root handler of ``caplog`` sees them only while every logger above
+    propagates, and an earlier test may have switched that off
+    (``configure_ascend_logging`` does); a handler on the logger itself
+    does not depend on it.
+    """
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logger = logging.getLogger(logger_name)
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
 
 
 @pytest.fixture
@@ -169,6 +195,24 @@ def test_writer_stops_after_a_write_error_and_drops_no_caller(trace_dir, monkeyp
     assert writer.stopped is not None and "No space left" in writer.stopped
     warnings = [record for record in caplog.records if "Trace output stopped" in record.getMessage()]
     assert len(warnings) == 1
+
+
+def test_close_returns_at_once_on_the_stop_marker(trace_dir, monkeypatch):
+    with _warnings_of("vllm_ascend.trace.utils") as warnings:
+        writer = trace_utils._get_writer()
+        trace.log_action("Start pull kv", "req-1")
+
+        started = time.monotonic()
+        writer.close()
+        elapsed = time.monotonic() - started
+        # The fixture's teardown would flush a closed writer and wait for it.
+        monkeypatch.setattr(trace_utils, "_writer", None)
+
+    assert elapsed < _CLOSE_TIMEOUT_S / 2
+    assert not writer._thread.is_alive()
+    assert writer.stopped is None
+    assert warnings == []
+    assert any("RequestID:req-1;" in line for line in _lines(trace_dir))
 
 
 def test_writer_drops_lines_when_the_queue_is_full_and_never_blocks(trace_dir, monkeypatch):
