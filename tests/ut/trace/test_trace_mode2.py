@@ -409,7 +409,7 @@ def test_schedule_hooks_log_the_running_queue_from_the_step_output(monkeypatch):
         ("success add to seq groups", "r2"),
         ("Prefill start execute_model", "r1"),
     ]
-    assert output.engine_core_str == f"{hooks.os.getpid()}-{scheduler.execute_model_start_time}"
+    assert output.engine_core_str == f"{hooks.os.getpid()}-{output.execute_model_start_time}"
     assert output.start_free_block_num == 9
     assert output.engine_step_start_time == scheduler._trace_step_start
 
@@ -431,6 +431,37 @@ def _scheduler_stub(waiting):
 
 def _step_output():
     return SimpleNamespace(scheduled_new_reqs=[], scheduled_cached_reqs=None)
+
+
+def test_profile_line_takes_the_execute_model_start_of_its_own_step(monkeypatch):
+    # Asynchronous scheduling: EngineCore.step_with_batch_queue schedules the
+    # next step before it passes the previous step's output to the scheduler.
+    monkeypatch.setenv("ROLE", "prefill")
+    lines = []
+    monkeypatch.setattr(hooks, "log_raw", lines.append)
+    clock = iter([100.0, 100.5, 200.0, 200.5, 260.0, 261.0])
+    monkeypatch.setattr(hooks, "now", lambda: next(clock))
+    scheduler = _scheduler_stub([])
+    first = _step_output()
+    first.total_num_scheduled_tokens = 8
+    second = _step_output()
+    second.total_num_scheduled_tokens = 8
+
+    hooks.on_schedule_enter(scheduler, {})
+    hooks.on_schedule_exit(scheduler, {}, first)  # step 1 starts execute_model at 100.5
+    hooks.on_schedule_enter(scheduler, {})
+    hooks.on_schedule_exit(scheduler, {}, second)  # step 2 is scheduled first
+    hooks.on_update_from_output_enter(scheduler, {"scheduler_output": first})
+    hooks.on_update_from_output_exit(scheduler, {"scheduler_output": first}, {})
+
+    # profile: role|step start|step finish|ms|...|execute_model start|execute_model end|...
+    fields = lines[-1].split("|")
+    assert float(fields[1]) == 100.0 and float(fields[2]) == 261.0
+    assert float(fields[9]) == 100.5
+    assert float(fields[10]) == 260.0
+    assert fields[-1] == first.engine_core_str == f"{hooks.os.getpid()}-100.5"
+    # The scheduler keeps no start of its own that a later step could replace.
+    assert not hasattr(scheduler, "execute_model_start_time")
 
 
 def test_stream_hook_logs_the_token_and_finish_points_of_the_timeline(monkeypatch):

@@ -153,7 +153,9 @@ def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
     scheduler_output.engine_core_str = f"{os.getpid()}-{execute_model_start}"
     scheduler_output.engine_step_start_time = getattr(self, "_trace_step_start", execute_model_start)
     scheduler_output.start_free_block_num = getattr(self, "_trace_start_free_block_num", 0)
-    self.execute_model_start_time = execute_model_start
+    # The step carries its own start: under asynchronous scheduling the next
+    # step is scheduled before this step's output is processed.
+    scheduler_output.execute_model_start_time = execute_model_start
     # Requests that started to wait for a remote KV transfer in this call.
     # Only the requests' status is read; nothing is written to a request.
     already_waiting = getattr(self, "_trace_remote_kv_waiting", set())
@@ -191,7 +193,7 @@ def on_update_from_output_exit(self: Any, arguments: dict[str, Any], result: Any
     engine_step_finish = now()
     engine_step_start = getattr(scheduler_output, "engine_step_start_time", engine_step_finish)
     start_free_block_num = getattr(scheduler_output, "start_free_block_num", 0)
-    execute_model_start = getattr(self, "execute_model_start_time", engine_step_start)
+    execute_model_start = getattr(scheduler_output, "execute_model_start_time", engine_step_start)
     execute_model_end = getattr(self, "execute_model_end_time", engine_step_finish)
     new_requests = getattr(scheduler_output, "scheduled_new_reqs", [])
     cached_requests = getattr(scheduler_output, "scheduled_cached_reqs", None)
