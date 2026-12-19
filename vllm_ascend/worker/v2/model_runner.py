@@ -64,7 +64,6 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -414,7 +413,7 @@ class NPUModelRunner(GPUModelRunner):
     def _create_step_timing(self) -> StepStageEventRing:
         # Only the TP rank 0 worker of the last pipeline stage produces the
         # output the engine consumes, so only that worker times its steps.
-        if not envs.VLLM_ASCEND_STEP_STAGE_TIMING or not self.is_last_pp_rank or not is_step_timing_rank():
+        if not self.ascend_config.enable_step_stage_timing or not self.is_last_pp_rank or not is_step_timing_rank():
             return StepStageEventRing()
         ring = make_step_timing(on_read=_publish_step_timing)
         if ring.enabled and not bind_forward_start(self, ring):

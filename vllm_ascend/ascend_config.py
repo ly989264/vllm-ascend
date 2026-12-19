@@ -730,6 +730,7 @@ class AscendConfig:
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
             "torch_npu_profiler_with_stack": false,
+            "enable_step_stage_timing": true,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
@@ -902,6 +903,11 @@ class AscendConfig:
     # addition to with_modules. Off by default because of its time overhead;
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
+    # Whether NPUModelRunner records the device time of its five execution
+    # stages per step (prepare_inputs, forward, lm_head, sampling, draft) and
+    # returns it to the engine. Off: no event is created or read and a step
+    # carries no stage timing.
+    enable_step_stage_timing: bool = True
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"

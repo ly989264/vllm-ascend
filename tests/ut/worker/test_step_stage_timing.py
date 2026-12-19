@@ -449,7 +449,9 @@ def test_attach_declines_an_output_without_usable_get_output():
 def _make_runner(ring):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner._step_ring = ring
-    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    runner.ascend_config = SimpleNamespace(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_step_stage_timing=True
+    )
     runner.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
@@ -667,11 +669,63 @@ def test_create_step_timing_follows_switch_and_rank(monkeypatch):
     assert create().enabled is False
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.is_step_timing_rank", lambda: True)
     assert create().enabled is True
-    monkeypatch.setenv("VLLM_ASCEND_STEP_STAGE_TIMING", "0")
+    runner.ascend_config.enable_step_stage_timing = False
     assert create().enabled is False
-    monkeypatch.delenv("VLLM_ASCEND_STEP_STAGE_TIMING")
+    runner.ascend_config.enable_step_stage_timing = True
     runner.is_last_pp_rank = False
     assert create().enabled is False
+
+
+@pytest.fixture
+def ascend_config_from(monkeypatch, tmp_path):
+    """Build the AscendConfig that ``--additional-config`` with a given dict produces."""
+    # The runtime config bootstrap writes below the working directory.
+    monkeypatch.chdir(tmp_path)
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
+    from vllm_ascend.utils import clear_enable_sp
+
+    def build(additional_config):
+        # The device is named so that the config needs no NPU to be built.
+        config = VllmConfig(device_config={"device": "cpu"})
+        config.model_config = SimpleNamespace(
+            is_moe=False,
+            is_deepseek_mla=False,
+            use_mla=False,
+            enforce_eager=True,
+            architectures=[],
+            hf_text_config=SimpleNamespace(),
+            get_total_num_kv_heads=lambda: 0,
+            get_num_experts=lambda: 0,
+            get_hidden_size=lambda: 0,
+        )
+        config.additional_config = additional_config
+        return init_ascend_config(config)
+
+    clear_ascend_config()
+    clear_enable_sp()
+    try:
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            yield build
+    finally:
+        clear_ascend_config()
+        clear_enable_sp()
+
+
+def test_step_timing_switch_is_an_additional_config_bool_that_defaults_to_on(ascend_config_from):
+    assert ascend_config_from({}).enable_step_stage_timing is True
+    assert ascend_config_from({"enable_step_stage_timing": False}).enable_step_stage_timing is False
+    # The lax bool rules of every AscendConfig switch apply.
+    assert ascend_config_from({"enable_step_stage_timing": "false"}).enable_step_stage_timing is False
+    assert ascend_config_from({"enable_step_stage_timing": 1}).enable_step_stage_timing is True
+
+
+def test_step_timing_switch_rejects_a_value_that_is_not_a_bool(ascend_config_from):
+    # Like every AscendConfig switch, an invalid value fails the start-up.
+    for value in ("maybe", 2, None):
+        with pytest.raises(ValueError, match="enable_step_stage_timing"):
+            ascend_config_from({"enable_step_stage_timing": value})
 
 
 @pytest.mark.parametrize("where", ["record", "query"])

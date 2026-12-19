@@ -13,7 +13,9 @@ per-step record.
   exact; records of different processes or nodes are not comparable.
 - The device time of the model execution stages comes from the step stage
   event ring of the model runner (`vllm_ascend/worker/v2/step_timing.py`).
-  It needs `VLLM_ASCEND_STEP_STAGE_TIMING=1`, the default.
+  It needs the additional configuration key `enable_step_stage_timing`,
+  whose default is `true` (`--additional-config '{"enable_step_stage_timing": false}'`
+  switches it off).
 - Records reach the log files through a writer thread. The calling thread
   only queues a line and never waits for the disk. The queue is bounded:
   when it is full, lines are dropped and a warning is logged once. When the

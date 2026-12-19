@@ -59,19 +59,13 @@ def test_step_timing_relies_on_these_vllm_symbols():
     assert "return self.model_runner_output" in inspect.getsource(AsyncOutput.get_output)
 
 
-def test_stage_timing_switch_is_a_bool_env_defaulting_to_on(monkeypatch):
-    read = envs.env_variables["VLLM_ASCEND_STEP_STAGE_TIMING"]
+def test_stage_timing_switch_is_an_additional_config_key():
+    from vllm_ascend.ascend_config import AscendConfig
 
-    monkeypatch.delenv("VLLM_ASCEND_STEP_STAGE_TIMING", raising=False)
-    assert read() is True
-    monkeypatch.setenv("VLLM_ASCEND_STEP_STAGE_TIMING", "0")
-    assert read() is False
-    monkeypatch.setenv("VLLM_ASCEND_STEP_STAGE_TIMING", "1")
-    assert read() is True
-    monkeypatch.setenv("VLLM_ASCEND_STEP_STAGE_TIMING", "yes")
-    with pytest.raises(ValueError, match="VLLM_ASCEND_STEP_STAGE_TIMING"):
-        read()
-    assert envs.env_variables["VLLM_ASCEND_STEP_STAGE_TIMING"].__name__ == "<lambda>"
+    # The branch takes new configuration through --additional-config, not
+    # through environment variables (AGENTS.md).
+    assert AscendConfig.__dataclass_fields__["enable_step_stage_timing"].default is True
+    assert not [name for name in envs.env_variables if "STEP_STAGE" in name]
 
 
 @pytest.mark.parametrize(
