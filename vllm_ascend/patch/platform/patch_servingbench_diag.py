@@ -463,8 +463,10 @@ def _record_finished(req_state: Any, iteration_stats: Any) -> None:
     finished = getattr(iteration_stats, "_ascend_finished", None)
     if finished is None:
         finished = iteration_stats._ascend_finished = {}
-    # Keyed like FinishedRequestStats.request_id, for the stat loggers.
-    finished[req_state.external_req_id] = {
+    # The original method appended this request's FinishedRequestStats; its
+    # index in the list is the key, so children of an n > 1 request that
+    # finish in the same step keep one entry each.
+    finished[len(iteration_stats.finished_requests) - 1] = {
         "engine": getattr(req_state, "_ascend_diag", None),
         "num_local_cached_tokens": sidecar.get("num_local_cached_tokens"),
         "num_external_cached_tokens": sidecar.get("num_external_cached_tokens"),
@@ -474,6 +476,8 @@ def _record_finished(req_state: Any, iteration_stats: Any) -> None:
         "queued_ts": stats.queued_ts,
         "tokenizer_time": sidecar.get("tokenizer_time"),
         "submit_end_ts": sidecar.get("submit_end_ts"),
+        # A child of an n > 1 request has a parent and its own index.
+        "child_index": req_state.request_index if req_state.parent_req is not None else None,
     }
 
 
