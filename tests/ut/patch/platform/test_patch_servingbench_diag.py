@@ -50,7 +50,7 @@ from vllm.v1.metrics.stats import (
     IterationStats,
     PrefillStats,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -135,7 +135,7 @@ def _make_scheduler(scheduler_class, *, connector=None):
     return scheduler
 
 
-def _step(scheduler, step_us, *, allocate_slots=None):
+def _step(scheduler, step_us, *, allocate_slots=None, kv_output=None):
     """One engine step: schedule every runnable request, then sample one token each."""
     manager = scheduler.kv_cache_manager
     if allocate_slots is not None:
@@ -150,6 +150,7 @@ def _step(scheduler, step_us, *, allocate_slots=None):
             prompt_logprobs_dict={},
             pooler_output=[],
             ascend_step_us=step_us,
+            kv_connector_output=kv_output,
         )
         return scheduler.update_from_output(scheduler_output, model_runner_output)
     finally:
@@ -386,6 +387,62 @@ def test_kv_waits_follow_the_fetch_stage_transitions():
     assert all(isinstance(value, int) and value >= 1000 for value in waits())
     # The upstream stage bookkeeping saw the same transitions.
     assert scheduler._kv_fetch_counts == dict.fromkeys(KV_FETCH_STAGES, 0)
+
+
+def _run_candidate_step_scenario(monkeypatch):
+    """Run a request that is looked up in one ``schedule()`` call and scheduled
+    in a later one, as a D-side request waiting for remote KV is.
+
+    Returns the request's ``sched`` and the outer duration of every
+    ``schedule()`` call that timed hash, lookup or alloc for it.
+    """
+    connector = MagicMock()
+
+    def matched(request, aligned):
+        if request.request_id != "id-2":
+            return 0, False
+        time.sleep(0.003)  # makes the candidate step's outer duration unmistakable
+        return 16, True  # an async KV load of one block
+
+    connector.get_num_new_matched_tokens.side_effect = matched
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.request_finished_all_groups.return_value = (False, None)
+    scheduler = _make_scheduler(diag._SCHEDULER, connector=connector)
+    _warm_up(scheduler)
+    request = create_request(request_id=2, num_tokens=32, max_tokens=1, block_size=BLOCK_SIZE)
+    scheduler.add_request(request)
+    outer = []
+    fold = diag._fold_schedule
+
+    def spy(*args):
+        if request.__dict__.get("_ascend_sched_pending") is not None:
+            outer.append(args[-1])
+        return fold(*args)
+
+    monkeypatch.setattr(diag, "_fold_schedule", spy)
+    # Candidate step: looked up and allocated, but not scheduled.
+    _step(scheduler, None)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    # The load is reported finished; the next step schedules the request.
+    _step(scheduler, None, kv_output=KVConnectorOutput(finished_recving={request.request_id}))
+    terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],))
+    return terminal.kv_transfer_params[DIAG_KEY]["sched"], outer
+
+
+def test_request_looked_up_before_it_is_scheduled_carries_every_outer_duration(monkeypatch):
+    sched, outer = _run_candidate_step_scenario(monkeypatch)
+
+    # The candidate step and every later schedule() call that timed the
+    # request before it was scheduled each carry their own outer duration:
+    # the four segments add up to the outer duration of every call that
+    # involved the request, so "other" is neither negative nor clamped to 0.
+    assert len(outer) >= 2
+    assert all(isinstance(value, int) and value >= 0 for value in sched), (sched, outer)
+    assert sum(sched) == sum(outer), (sched, outer)
+    assert sum(sched[:4]) == outer[0]
+    assert sum(sched[4:]) == sum(outer[1:])
+    assert sched[3] > 0 and sched[7] > 0
 
 
 # ---------------------------------------------------------------------------
