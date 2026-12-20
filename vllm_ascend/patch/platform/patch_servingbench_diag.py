@@ -88,7 +88,7 @@ def _micros_value(value: Any) -> int | None:
 
 
 def _credit(request: Any, segment: int, start_ns: int) -> None:
-    """Add one hash/lookup/alloc duration to the request's current step."""
+    """Add one hash/lookup/alloc duration to the request's current call."""
     try:
         pending = getattr(request, "_ascend_sched_pending", None)
         if pending is None:
@@ -172,17 +172,22 @@ def _bind_timed_schedule(scheduler: Any) -> None:
 
 
 def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int) -> None:
-    """Move this step's segments of every scheduled request into its buckets.
+    """Move this call's segments of every request it involved into its buckets.
 
+    Every request that was timed for hash, lookup or alloc during this
+    ``schedule()`` call carries the call's outer duration, whether or not the
+    step scheduled it: a request waiting for remote KV is looked up and
+    allocated in a candidate step and scheduled only in a later one.
     ``_ascend_sched`` is ``[first-step group, later-steps group]``; a group is
     ``[outer, hash, lookup, alloc]`` in microseconds and is absent until the
     request has a step in that bucket.
     """
-    for req_id in getattr(scheduler_output, "num_scheduled_tokens", None) or ():
-        request = scheduler.requests.get(req_id)
-        if request is None:
+    scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or ()
+    for req_id, request in scheduler.requests.items():
+        pending = request.__dict__.pop("_ascend_sched_pending", None)
+        if pending is None and req_id not in scheduled:
             continue
-        pending = request.__dict__.pop("_ascend_sched_pending", None) or (0, 0, 0)
+        pending = pending or (0, 0, 0)
         groups = getattr(request, "_ascend_sched", None)
         if groups is None:
             groups = request._ascend_sched = [None, None]
