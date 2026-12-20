@@ -196,7 +196,9 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int) -> None
     allocated in a candidate step and scheduled only in a later one.
     ``_ascend_sched`` is ``[first-step group, later-steps group]``; a group is
     ``[outer, hash, lookup, alloc]`` in microseconds and is absent until the
-    request has a step in that bucket.
+    request has been timed in a ``schedule()`` call of that bucket: the first
+    such call goes to the first-step group, also when it did not schedule the
+    request, and every later one to the later-steps group.
     """
     scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or ()
     for req_id, request in scheduler.requests.items():
