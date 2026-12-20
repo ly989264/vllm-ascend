@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKV
 from tests.ut.distributed.ascend_store.test_metrics import _Metric
 from vllm_ascend.distributed.kv_transfer import ascend_batch_stats as batch
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
@@ -126,6 +127,23 @@ def test_totals_add_up_across_merges_and_logger_intervals():
     logging_stats.observe(payload)
     logging_stats.observe(payload)
     assert logging_stats.transfer_stats_accumulator.reduce()["Num slow transfer batches"] == 600
+
+
+def test_slow_batch_max_stays_the_maximum_when_payloads_merge():
+    def payload(elapsed_ms):
+        stats = MooncakeKVConnectorStats()
+        stats.record_bucket_transfer(elapsed_ms, MIB, failed=False)
+        return stats.to_dict()
+
+    # The default logger rebuilds the stat class from each summarized payload.
+    merged = MooncakeConnectorV2.build_kv_connector_stats(payload(150.0))
+    merged.aggregate(MooncakeConnectorV2.build_kv_connector_stats(payload(250.0)))
+
+    summary = merged.to_dict()[SLOW]
+    assert summary["count"] == 2 and summary["total_ms"] == 400.0
+    assert summary["max_ms"] == 250.0
+    assert summary["slow_max_ms"] == 250.0
+    assert merged.reduce()["Slow batch max (ms)"] == 250.0
 
 
 def test_slow_batch_summary_counts_max_and_percentile():
@@ -280,6 +298,35 @@ def test_pool_lookup_and_load_summaries():
     empty.record_pool_lookup_interval(0.0, 0, 0.0)
     empty.record_pool_load_step(0.0, 0)
     assert empty.is_empty() and empty.to_dict() == {}
+
+
+def test_sync_pool_max_stays_the_maximum_when_payloads_merge():
+    def payload(load_ms, lookup_ms, longest_lookup_ms):
+        stats = AscendStoreKVConnectorStats()
+        stats.record_pool_load_step(load_ms, 1)
+        stats.record_pool_lookup_interval(lookup_ms, 1, longest_lookup_ms)
+        return stats.to_dict()
+
+    # The default logger rebuilds the stat class from each summarized payload.
+    merged = AscendStoreConnector.build_kv_connector_stats(payload(10.0, 30.0, 20.0))
+    merged.aggregate(AscendStoreConnector.build_kv_connector_stats(payload(20.0, 5.0, 5.0)))
+
+    lookup, load = merged.to_dict()[LOOKUP], merged.to_dict()[LOAD]
+    assert load["count"] == 2 and load["total_ms"] == 30.0
+    assert load["max_ms"] == 20.0
+    assert lookup["count"] == 2 and lookup["total_ms"] == 35.0
+    assert lookup["max_ms"] == 30.0 and lookup["lookup_max_ms"] == 20.0
+    reduced = merged.reduce()
+    assert reduced["ascend_store_pool_load_max_ms"] == 20.0
+    assert reduced["ascend_store_pool_lookup_max_ms"] == 30.0
+
+    # Stats that were never summarized merge the same way.
+    raw = AscendStoreKVConnectorStats()
+    raw.record_pool_load_step(10.0, 1)
+    other = AscendStoreKVConnectorStats()
+    other.record_pool_load_step(20.0, 1)
+    raw.aggregate(other)
+    assert raw.to_dict()[LOAD]["max_ms"] == 20.0
 
 
 def test_store_payload_with_ascend_keys_passes_the_default_loggers():

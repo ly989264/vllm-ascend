@@ -95,6 +95,27 @@ def test_stats_carry_the_lookup_and_load_keys_and_merge_with_plain_stats():
     assert AscendStoreKVConnectorStats().is_empty()
 
 
+def test_sync_pool_max_stays_the_maximum_when_payloads_merge():
+    def payload(load_ms, lookup_ms, longest_lookup_ms):
+        stats = AscendStoreKVConnectorStats()
+        stats.record_pool_load_step(load_ms, 1)
+        stats.record_pool_lookup_interval(lookup_ms, 1, longest_lookup_ms)
+        return stats.to_dict()
+
+    # The default logger rebuilds the stat class from each summarized payload.
+    merged = AscendStoreConnector.build_kv_connector_stats(payload(10.0, 30.0, 20.0))
+    merged.aggregate(AscendStoreConnector.build_kv_connector_stats(payload(20.0, 5.0, 5.0)))
+
+    lookup, load = merged.to_dict()[LOOKUP], merged.to_dict()[LOAD]
+    assert load["count"] == 2 and load["total_ms"] == 30.0
+    assert load["max_ms"] == 20.0
+    assert lookup["count"] == 2 and lookup["total_ms"] == 35.0
+    assert lookup["max_ms"] == 30.0 and lookup["lookup_max_ms"] == 20.0
+    reduced = merged.reduce()
+    assert reduced["ascend_store_pool_load_max_ms"] == 20.0
+    assert reduced["ascend_store_pool_lookup_max_ms"] == 30.0
+
+
 def test_payload_passes_the_default_loggers(registered):
     payload = _pool_stats().to_dict()
     kv_transfer_config = KVTransferConfig(kv_connector=CONNECTOR, kv_role="kv_both")

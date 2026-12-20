@@ -53,7 +53,7 @@ MAX_SAMPLES = 256
 _SAMPLES = "samples"
 _TOTALS = "totals"
 # Totals whose name ends like this are a maximum; the others are summed.
-_MAX_SUFFIX = "_max_ms"
+_MAX_SUFFIX = "max_ms"
 
 
 def new_batch_stats(key: str) -> dict[str, Any]:
