@@ -210,12 +210,14 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
     scheduler holds. Every request that was timed carries the call's outer
     duration, whether or not the step scheduled it: a request waiting for
     remote KV is looked up and allocated in a candidate step and scheduled
-    only in a later one. ``_ascend_sched`` is ``[first-step group,
-    later-steps group]``; a group is ``[outer, hash, lookup, alloc]`` in
-    microseconds and is absent until the request has been timed in a
-    ``schedule()`` call of that bucket: the first such call goes to the
-    first-step group, also when it did not schedule the request, and every
-    later one to the later-steps group.
+    only in a later one.
+
+    ``_ascend_sched`` is ``[first-step group, later-steps group]``, the same
+    split as the two step buckets. A group is ``[outer, hash, lookup,
+    alloc]`` in microseconds. The first-step group is the request's first
+    step: the call that first schedules it and every earlier call that timed
+    it go there. Every later call goes to the later-steps group. A request
+    that was never scheduled has no later-steps group.
     """
     scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
     involved = {request.request_id: request for request in timed}
@@ -229,7 +231,11 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
         groups = getattr(request, "_ascend_sched", None)
         if groups is None:
             groups = request._ascend_sched = [None, None]
-        index = 0 if groups[0] is None else 1
+        first = not getattr(request, "_ascend_sched_scheduled", False)
+        if req_id in scheduled:
+            # This call is the request's first step unless an earlier one was.
+            request._ascend_sched_scheduled = True
+        index = 0 if first else 1
         group = groups[index] or [0, 0, 0, 0]
         group[0] += outer_us
         for segment in range(3):
