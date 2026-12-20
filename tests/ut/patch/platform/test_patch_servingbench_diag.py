@@ -441,10 +441,10 @@ def _run_candidate_step_scenario(monkeypatch):
     outer = []
     fold = diag._fold_schedule
 
-    def spy(*args):
-        if request.__dict__.get("_ascend_sched_pending") is not None:
-            outer.append(args[-1])
-        return fold(*args)
+    def spy(scheduler, scheduler_output, outer_us, timed):
+        if request in timed or request.request_id in scheduler_output.num_scheduled_tokens:
+            outer.append(outer_us)
+        return fold(scheduler, scheduler_output, outer_us, timed)
 
     monkeypatch.setattr(diag, "_fold_schedule", spy)
     # Candidate step: looked up and allocated, but not scheduled.

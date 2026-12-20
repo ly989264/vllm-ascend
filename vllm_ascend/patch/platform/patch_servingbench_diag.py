@@ -93,6 +93,12 @@ def _micros_value(value: Any) -> int | None:
 # EngineCore: scheduling segments and the two step buckets
 # --------------------------------------------------------------------------
 
+# The requests the ``schedule()`` call in progress timed for hash, lookup or
+# alloc, or None outside such a call. The timing wraps sit on ``Request`` and
+# ``KVCacheManager``, which do not know the scheduler, so they report here;
+# the list lives for that one call only and is handed to ``_fold_schedule``.
+_TIMED: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar("ascend_diag_timed", default=None)
+
 
 def _credit(request: Any, segment: int, start_ns: int) -> None:
     """Add one hash/lookup/alloc duration to the request's current call."""
@@ -101,6 +107,9 @@ def _credit(request: Any, segment: int, start_ns: int) -> None:
         if pending is None:
             pending = request._ascend_sched_pending = [0, 0, 0]
         pending[segment] += _micros(start_ns)
+        timed = _TIMED.get()
+        if timed is not None:
+            timed.append(request)
     except Exception as exc:
         _report("scheduling segment", exc)
 
@@ -160,10 +169,15 @@ def _bind_timed_schedule(scheduler: Any) -> None:
 
     @functools.wraps(bound)
     def schedule(*args: Any, **kwargs: Any) -> Any:
+        token = _TIMED.set([])
         start_ns = time.monotonic_ns()
-        scheduler_output = bound(*args, **kwargs)
         try:
-            _fold_schedule(scheduler, scheduler_output, _micros(start_ns))
+            scheduler_output = bound(*args, **kwargs)
+        finally:
+            timed = _TIMED.get()
+            _TIMED.reset(token)
+        try:
+            _fold_schedule(scheduler, scheduler_output, _micros(start_ns), timed)
         except Exception as exc:
             _report("Scheduler.schedule", exc)
         return scheduler_output
@@ -187,25 +201,31 @@ def _make_scheduler_init(original: Any) -> Any:
     return __init__
 
 
-def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int) -> None:
+def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: list[Any]) -> None:
     """Move this call's segments of every request it involved into its buckets.
 
-    Every request that was timed for hash, lookup or alloc during this
-    ``schedule()`` call carries the call's outer duration, whether or not the
-    step scheduled it: a request waiting for remote KV is looked up and
-    allocated in a candidate step and scheduled only in a later one.
-    ``_ascend_sched`` is ``[first-step group, later-steps group]``; a group is
-    ``[outer, hash, lookup, alloc]`` in microseconds and is absent until the
-    request has been timed in a ``schedule()`` call of that bucket: the first
-    such call goes to the first-step group, also when it did not schedule the
-    request, and every later one to the later-steps group.
+    Only two kinds of request are looked at: those the call timed for hash,
+    lookup or alloc (``timed``) and those the step scheduled. The cost of
+    the fold therefore does not grow with the number of requests the
+    scheduler holds. Every request that was timed carries the call's outer
+    duration, whether or not the step scheduled it: a request waiting for
+    remote KV is looked up and allocated in a candidate step and scheduled
+    only in a later one. ``_ascend_sched`` is ``[first-step group,
+    later-steps group]``; a group is ``[outer, hash, lookup, alloc]`` in
+    microseconds and is absent until the request has been timed in a
+    ``schedule()`` call of that bucket: the first such call goes to the
+    first-step group, also when it did not schedule the request, and every
+    later one to the later-steps group.
     """
-    scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or ()
-    for req_id, request in scheduler.requests.items():
-        pending = request.__dict__.pop("_ascend_sched_pending", None)
-        if pending is None and req_id not in scheduled:
-            continue
-        pending = pending or (0, 0, 0)
+    scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+    involved = {request.request_id: request for request in timed}
+    for req_id in scheduled:
+        if req_id not in involved:
+            request = scheduler.requests.get(req_id)
+            if request is not None:
+                involved[req_id] = request
+    for req_id, request in involved.items():
+        pending = request.__dict__.pop("_ascend_sched_pending", None) or (0, 0, 0)
         groups = getattr(request, "_ascend_sched", None)
         if groups is None:
             groups = request._ascend_sched = [None, None]
