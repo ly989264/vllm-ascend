@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -283,6 +284,23 @@ def test_no_class_attribute_outside_the_inventory_is_wrapped():
                 }
 
     assert marked == {(cls, method) for _, cls, method, make in diag.MOUNTS if make is not None}
+
+
+def test_patch_description_is_registered_with_the_other_patches():
+    # patch.md step 6: the description (Why / How / Related PR / Future Plan)
+    # lives in vllm_ascend/patch/__init__.py; patch/platform/__init__.py only
+    # imports the patch.
+    patch_dir = Path(diag.__file__).resolve().parent.parent
+    registered = (patch_dir / "__init__.py").read_text(encoding="utf-8")
+    platform = (patch_dir / "platform" / "__init__.py").read_text(encoding="utf-8")
+
+    header = "# ** File: platform/patch_servingbench_diag.py **"
+    assert registered.count(header) == 1
+    block = registered[registered.index(header) :].split("\n# ** ")[0]
+    assert "#    Why:" in block and "#    How:" in block
+    assert "AsyncLLM.add_request`" in block and "Scheduler.__init__`" in block
+    assert platform.count("patch_servingbench_diag") == 1  # the import
+    assert "import vllm_ascend.patch.platform.patch_servingbench_diag" in platform
 
 
 # ---------------------------------------------------------------------------
