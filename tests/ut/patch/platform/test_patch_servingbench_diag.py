@@ -25,21 +25,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import msgspec
 import pytest
 import torch
+import vllm.logger as logger_module
 import vllm.v1.core.sched.async_scheduler as async_scheduler_module
 import vllm.v1.core.sched.scheduler as scheduler_module
+from vllm.entrypoints.serve.utils.api_utils import with_cancellation
+from vllm.inputs import tokens_input
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -160,7 +167,7 @@ def _step(scheduler, step_us, *, allocate_slots=None, kv_output=None):
 
 
 def _warm_up(scheduler):
-    """Finish one request so the schedule timer is bound before the request under test."""
+    """Finish one request first, so the request under test is never the only one the scheduler has seen."""
     warm_up = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
     scheduler.add_request(warm_up)
     _step(scheduler, None)
@@ -256,7 +263,7 @@ def test_mount_inventory_matches_contract():
     targets = {(cls, method) for _, cls, method, _ in diag.MOUNTS}
 
     assert {group for group, _, _, _ in diag.MOUNTS} == {"B", "C", "D", "F", "G", "H"}
-    assert len(targets) == 13 <= 16
+    assert len(targets) == 15 <= 16
     for _, cls, method, make_wrapper in diag.MOUNTS:
         # ``schedule`` is timed through an instance binding, never the class.
         assert getattr(getattr(cls, method), diag._WRAP_MARK, False) is (make_wrapper is not None), (cls, method)
@@ -431,8 +438,19 @@ def _run_candidate_step_scenario(monkeypatch):
     return terminal.kv_transfer_params[DIAG_KEY]["sched"], outer
 
 
-def test_request_looked_up_before_it_is_scheduled_carries_every_outer_duration(monkeypatch):
-    sched, outer = _run_candidate_step_scenario(monkeypatch)
+def _diag_warnings(caplog):
+    return [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and "patch_servingbench_diag" in record.getMessage()
+    ]
+
+
+def test_request_looked_up_before_it_is_scheduled_carries_every_outer_duration(monkeypatch, caplog):
+    # warning_once logs each message once per process: start with an empty cache.
+    logger_module._print_warning_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        sched, outer = _run_candidate_step_scenario(monkeypatch)
 
     # The candidate step and every later schedule() call that timed the
     # request before it was scheduled each carry their own outer duration:
@@ -444,6 +462,49 @@ def test_request_looked_up_before_it_is_scheduled_carries_every_outer_duration(m
     assert sum(sched[:4]) == outer[0]
     assert sum(sched[4:]) == sum(outer[1:])
     assert sched[3] > 0 and sched[7] > 0
+    # No remainder came out negative, so nothing was clamped and no warning was raised.
+    assert _diag_warnings(caplog) == []
+
+
+def test_negative_scheduling_remainder_is_clamped_and_warned_once(caplog):
+    # A group is [outer, hash, lookup, alloc] in microseconds. The segments
+    # of both groups below exceed the outer duration of their schedule() calls.
+    groups = ([100, 60, 30, 20], [7, 5, 3, 2], [100, 10, 20, 30])
+    logger_module._print_warning_once.cache_clear()
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        sched = [value for group in groups for value in diag._sched_group(group)]
+
+    # Clamped to 0 both times, but warned once; an exact split stays as it is.
+    assert sched == [60, 30, 20, 0, 5, 3, 2, 0, 10, 20, 30, 40]
+    warnings = _diag_warnings(caplog)
+    assert len(warnings) == 1
+    assert "scheduling" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("scheduler_class", list(SCHEDULER_CLASSES.values()), ids=list(SCHEDULER_CLASSES))
+def test_schedule_timer_is_bound_when_the_scheduler_is_constructed(scheduler_class):
+    # Every scheduler class reaches the upstream Scheduler.__init__, which
+    # binds the timing version; the class attribute itself stays untouched.
+    scheduler = _make_scheduler(scheduler_class)
+
+    assert getattr(scheduler.schedule, diag._WRAP_MARK, False)
+    assert not getattr(scheduler_class.schedule, diag._WRAP_MARK, False)
+
+
+def test_first_schedule_call_of_an_engine_is_timed():
+    # No warm-up request: the step below is the engine's first schedule() call.
+    scheduler = _make_scheduler(diag._SCHEDULER)
+    request = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
+    scheduler.add_request(request)
+
+    carrier = _run_request(scheduler, request, ([1, 2, 3, 4, 5],)).kv_transfer_params[DIAG_KEY]
+
+    # The first call's outer duration is credited to the first-step group:
+    # "other" is not 0. A single-step request has no later-steps group.
+    assert carrier["sched"][4:] == [None] * 4
+    assert all(isinstance(value, int) and value >= 0 for value in carrier["sched"][:4]), carrier["sched"]
+    assert carrier["sched"][3] > 0
 
 
 # ---------------------------------------------------------------------------
@@ -695,6 +756,222 @@ def test_renderer_entries_write_tokenizer_time_into_engine_inputs():
     assert len(chat[1]) == 1 and 0 < chat[1][0]["tokenizer_time"] < 1
     # Prompt token ids forwarded for reuse are not tokenized again: the value is 0.
     assert reused[0]["tokenizer_time"] == 0.0
+
+
+def _async_llm():
+    """A real ``AsyncLLM.add_request`` over a real ``OutputProcessor``.
+
+    The input processor and the EngineCore client are stand-ins: they need a
+    model and a separate process.
+    """
+    engine = AsyncLLM.__new__(AsyncLLM)
+    engine.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_sharing_fast_prefill=False))
+    engine.model_config = SimpleNamespace(is_encoder_decoder=False)
+    engine.observability_config = SimpleNamespace(otlp_traces_endpoint=None)
+    engine.log_requests = False
+    engine.logger_manager = None
+    engine.output_handler = None
+    # No output handler task: it would poll the absent EngineCore.
+    engine._run_output_handler = lambda: None
+    engine.check_admission = lambda *args, **kwargs: None
+    engine.output_processor = OutputProcessor(None, collect_stats=True)
+    added = []
+
+    async def add_request_async(request):
+        added.append(request.request_id)
+
+    engine.engine_core = SimpleNamespace(
+        resources=SimpleNamespace(engine_dead=False),
+        add_request_async=add_request_async,
+        shutdown=lambda timeout=None: None,
+    )
+
+    def process_inputs(request_id, prompt, params, **kwargs):
+        return EngineCoreRequest(
+            request_id=request_id,
+            prompt_token_ids=[1, 2, 3],
+            mm_features=None,
+            sampling_params=params.clone(),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+
+    async def process_inputs_async(*args, **kwargs):
+        return process_inputs(*args, **kwargs)
+
+    async def supported_tasks():
+        return ()
+
+    engine.get_supported_tasks = supported_tasks
+    engine.input_processor = SimpleNamespace(
+        process_inputs=process_inputs,
+        process_inputs_async=process_inputs_async,
+        assign_request_id=InputProcessor.assign_request_id,
+    )
+    return engine
+
+
+def _tokenizer_times(engine):
+    states = engine.output_processor.request_states.values()
+    return {state.external_req_id: state._ascend_frontend.get("tokenizer_time") for state in states}
+
+
+def test_tokenizer_time_follows_the_engine_input():
+    # What the renderer entries hand over: a rendered EngineInput with the key.
+    rendered = tokens_input([1, 2, 3])
+    rendered["tokenizer_time"] = 0.25
+    # The D-side reuse path (online_renderer.py) builds its input with
+    # tokens_input() alone: rendered, but never tokenized.
+    reused = tokens_input([1, 2, 3])
+    params = SamplingParams(detokenize=False)
+    engine = _async_llm()
+
+    for request_id, prompt in (("rendered", rendered), ("reused", reused), ("raw", {"prompt": "hello"})):
+        asyncio.run(asyncio.wait_for(engine.add_request(request_id, prompt, params), timeout=60))
+    # Both samples of an n > 1 request share the prompt and its tokenizer time.
+    asyncio.run(
+        asyncio.wait_for(engine.add_request("pair", rendered, SamplingParams(detokenize=False, n=2)), timeout=60)
+    )
+
+    states = engine.output_processor.request_states
+    # A rendered EngineInput takes the key's value, or 0.0 without the key;
+    # anything else did not go through a renderer entry: None.
+    assert _tokenizer_times(engine) == {"pair": 0.25, "raw": None, "rendered": 0.25, "reused": 0.0}
+    # Both samples of an n > 1 request share the prompt and its tokenizer time.
+    pair = [state for state in states.values() if state.external_req_id == "pair"]
+    assert len(states) == 5
+    assert [state._ascend_frontend["tokenizer_time"] for state in pair] == [0.25, 0.25]
+
+    # The finished request carries the reused path's 0.0.
+    (reused_state,) = [
+        state for state in engine.output_processor.request_states.values() if state.external_req_id == "reused"
+    ]
+    last = IterationStats()
+    engine.output_processor.process_outputs([_terminal_output(reused_state.request_id, None)], time.time() + 10, last)
+    assert last._ascend_finished[0]["tokenizer_time"] == 0.0
+
+
+class _RawRequest:
+    """The least a request offers to ``with_cancellation``: it never disconnects."""
+
+    async def receive(self):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("layout", ["non-streaming", "streaming"])
+def test_tokenizer_time_reaches_the_request_state_in_both_serving_layouts(layout):
+    rendered = tokens_input([1, 2, 3])
+    rendered["tokenizer_time"] = 0.25
+    params = SamplingParams(detokenize=False)
+
+    async def run():
+        engine = _async_llm()
+        caller = asyncio.current_task()
+
+        @with_cancellation
+        async def handler(*args, **kwargs):
+            # Non-streaming: with_cancellation runs the handler, and with it
+            # the engine's generate(), in a task of its own.
+            assert asyncio.current_task() is not caller
+            return await engine.add_request(layout, rendered, params)
+
+        async def body():
+            # Streaming: the handler returns a generator; the response body
+            # is consumed in another task, which starts generate() there.
+            yield await engine.add_request(layout, rendered, params)
+
+        if layout == "non-streaming":
+            await handler(None, _RawRequest())
+        else:
+
+            async def respond():
+                async for _ in body():
+                    pass
+
+            await asyncio.create_task(respond())
+        return _tokenizer_times(engine)
+
+    # The handoff is made inside AsyncLLM.add_request itself, so it holds
+    # whichever task runs the call.
+    assert asyncio.run(asyncio.wait_for(run(), timeout=60)) == {layout: 0.25}
+
+
+def test_tokenizer_time_handoff_stays_with_its_own_add_request_call():
+    async def run():
+        engine = _async_llm()
+        gate, held = asyncio.Event(), asyncio.Event()
+
+        async def supported_tasks():
+            # Holds only the first call that asks, before its input processing.
+            if not held.is_set():
+                held.set()
+                await gate.wait()
+            return ()
+
+        engine.get_supported_tasks = supported_tasks
+        first, second = tokens_input([1]), tokens_input([2])
+        first["tokenizer_time"], second["tokenizer_time"] = 0.1, 0.2
+        params = SamplingParams(detokenize=False)
+        pending = asyncio.create_task(engine.add_request("first", first, params))
+        await held.wait()
+
+        # A second call runs in the enclosing task, as the enqueue of a
+        # streaming response does, while the first call is still held.
+        await engine.add_request("second", second, params)
+        gate.set()
+        await pending
+        return _tokenizer_times(engine)
+
+    # The pending call's value is not handed to the second call, nor the other way round.
+    assert asyncio.run(asyncio.wait_for(run(), timeout=60)) == {"first": 0.1, "second": 0.2}
+
+
+def test_tokenizer_time_handoff_ends_with_the_add_request_call():
+    rendered = tokens_input([1])
+    rendered["tokenizer_time"] = 0.25
+    params = SamplingParams(detokenize=False)
+
+    async def run():
+        engine = _async_llm()
+        spawned, released = [], asyncio.Event()
+
+        async def later():
+            # A task started inside the call, as the streaming-input path
+            # starts handle_inputs(); it adds its request once the call is over.
+            await released.wait()
+            engine.output_processor.add_request(_engine_request("spawned-inside"), "prompt")
+
+        async def supported_tasks():
+            if not spawned:
+                spawned.append(asyncio.create_task(later()))
+            return ()
+
+        engine.get_supported_tasks = supported_tasks
+        await engine.add_request("added", rendered, params)
+        released.set()
+        await asyncio.gather(*spawned)
+        # Same task, after the call: nothing is handed over any more.
+        engine.output_processor.add_request(_engine_request("after-call"), "prompt")
+
+        def failing(*args, **kwargs):
+            raise RuntimeError("input processing failed")
+
+        engine.input_processor.process_inputs = failing
+        with pytest.raises(RuntimeError, match="input processing failed"):
+            await engine.add_request("failed", rendered, params)
+        # The call raised: its handoff is cleared all the same.
+        engine.output_processor.add_request(_engine_request("after-failure"), "prompt")
+        return engine.output_processor
+
+    states = asyncio.run(asyncio.wait_for(run(), timeout=60)).request_states
+    # AsyncLLM.assign_request_id() gave the request its own id; look it up by the external one.
+    (added,) = [state for state in states.values() if state.external_req_id == "added"]
+    assert added._ascend_frontend.get("tokenizer_time") == 0.25
+    others = ("spawned-inside", "after-call", "after-failure")
+    assert [states[name]._ascend_frontend.get("tokenizer_time") for name in others] == [None] * 3
 
 
 # ---------------------------------------------------------------------------
