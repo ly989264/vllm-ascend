@@ -415,12 +415,18 @@ def test_kv_waits_follow_the_fetch_stage_transitions():
     assert scheduler._kv_fetch_counts == dict.fromkeys(KV_FETCH_STAGES, 0)
 
 
-def _run_candidate_step_scenario(monkeypatch):
-    """Run a request that is looked up in one ``schedule()`` call and scheduled
-    in a later one, as a D-side request waiting for remote KV is.
+def _run_candidate_step_scenario(monkeypatch, *, max_tokens=1, stalled=0):
+    """Run a request that ``schedule()`` times without scheduling it and that
+    a later call schedules, as a D-side request waiting for remote KV is.
 
-    Returns the request's ``sched`` and the outer duration of every
-    ``schedule()`` call that timed hash, lookup or alloc for it.
+    In each of the first ``stalled`` calls no block is found for the
+    request and it is looked up again. The call after them is the candidate
+    step, which looks it up and allocates its blocks without scheduling it.
+    The next call schedules it for its first step.
+
+    Returns the request's ``sched`` and, for every ``schedule()`` call that
+    timed or scheduled the request, that call's outer duration and whether
+    it scheduled the request.
     """
     connector = MagicMock()
 
@@ -436,24 +442,28 @@ def _run_candidate_step_scenario(monkeypatch):
     connector.request_finished_all_groups.return_value = (False, None)
     scheduler = _make_scheduler(diag._SCHEDULER, connector=connector)
     _warm_up(scheduler)
-    request = create_request(request_id=2, num_tokens=32, max_tokens=1, block_size=BLOCK_SIZE)
+    request = create_request(request_id=2, num_tokens=32, max_tokens=max_tokens, block_size=BLOCK_SIZE)
     scheduler.add_request(request)
-    outer = []
+    calls = []
     fold = diag._fold_schedule
 
     def spy(scheduler, scheduler_output, outer_us, timed):
-        if request in timed or request.request_id in scheduler_output.num_scheduled_tokens:
-            outer.append(outer_us)
+        scheduled = request.request_id in scheduler_output.num_scheduled_tokens
+        if request in timed or scheduled:
+            calls.append((outer_us, scheduled))
         return fold(scheduler, scheduler_output, outer_us, timed)
 
     monkeypatch.setattr(diag, "_fold_schedule", spy)
+    for _ in range(stalled):
+        # No block for the request: it is looked up again and not scheduled.
+        _step(scheduler, None, allocate_slots=MagicMock(return_value=None))
     # Candidate step: looked up and allocated, but not scheduled.
     _step(scheduler, None)
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     # The load is reported finished; the next step schedules the request.
     _step(scheduler, None, kv_output=KVConnectorOutput(finished_recving={request.request_id}))
-    terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],))
-    return terminal.kv_transfer_params[DIAG_KEY]["sched"], outer
+    terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],) * max_tokens)
+    return terminal.kv_transfer_params[DIAG_KEY]["sched"], calls
 
 
 def _diag_warnings(caplog):
@@ -464,22 +474,44 @@ def _diag_warnings(caplog):
     ]
 
 
-def test_request_looked_up_before_it_is_scheduled_carries_every_outer_duration(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("max_tokens", "stalled", "scheduled"),
+    [
+        # 1. Scheduled after a candidate step, one step: no later-steps group.
+        (1, 0, [False, True]),
+        # 2. Scheduled after a candidate step, several steps.
+        (3, 0, [False, True, True, True]),
+        # 3. Timed in several calls that did not schedule it, then scheduled.
+        (1, 3, [False, False, False, False, True]),
+    ],
+    ids=["one-step", "several-steps", "several-candidate-calls"],
+)
+def test_scheduling_groups_split_where_the_request_is_first_scheduled(
+    monkeypatch, caplog, max_tokens, stalled, scheduled
+):
     # warning_once logs each message once per process: start with an empty cache.
     logger_module._print_warning_once.cache_clear()
     with caplog.at_level(logging.WARNING, logger="vllm"):
-        sched, outer = _run_candidate_step_scenario(monkeypatch)
+        sched, calls = _run_candidate_step_scenario(monkeypatch, max_tokens=max_tokens, stalled=stalled)
 
-    # The candidate step and every later schedule() call that timed the
-    # request before it was scheduled each carry their own outer duration:
-    # the four segments add up to the outer duration of every call that
-    # involved the request, so "other" is neither negative nor clamped to 0.
-    assert len(outer) >= 2
-    assert all(isinstance(value, int) and value >= 0 for value in sched), (sched, outer)
-    assert sum(sched) == sum(outer), (sched, outer)
-    assert sum(sched[:4]) == outer[0]
-    assert sum(sched[4:]) == sum(outer[1:])
-    assert sched[3] > 0 and sched[7] > 0
+    # One entry per schedule() call that timed or scheduled the request: the
+    # calls that did not schedule it, then one per step of the request.
+    assert [was_scheduled for _, was_scheduled in calls] == scheduled
+    assert all(value is None or (isinstance(value, int) and value >= 0) for value in sched), (sched, calls)
+    # The first-step group is the request's first step, like the first of the
+    # two step buckets: every call up to and including the one that first
+    # schedules the request goes there. Each call carries its outer duration,
+    # so "other" is neither negative nor clamped to 0 in either group.
+    first = scheduled.index(True)
+    assert sum(sched[:4]) == sum(outer for outer, _ in calls[: first + 1]), (sched, calls)
+    assert sched[3] > 0, (sched, calls)
+    if max_tokens == 1:
+        # A request with one step has no later-steps group.
+        assert sched[4:] == [None] * 4, (sched, calls)
+    else:
+        # The later-steps group holds the calls after the first scheduled one, nothing else.
+        assert sum(sched[4:]) == sum(outer for outer, _ in calls[first + 1 :]), (sched, calls)
+        assert sched[7] > 0, (sched, calls)
     # No remainder came out negative, so nothing was clamped and no warning was raised.
     assert _diag_warnings(caplog) == []
 
