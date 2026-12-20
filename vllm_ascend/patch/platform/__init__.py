@@ -125,56 +125,6 @@ if os.getenv("VLLM_ASCEND_TRACE", "0") == "1":
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
-#
-# ** File: platform/patch_servingbench_diag.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.engine.output_processor.OutputProcessor.add_request`
-#   2. `vllm.v1.engine.output_processor.OutputProcessor._update_stats_from_finished`
-#   3. `vllm.v1.engine.output_processor.OutputProcessor.process_outputs`
-#   4. `vllm.renderers.base.BaseRenderer.render_chat_async`
-#   5. `vllm.renderers.base.BaseRenderer.render_cmpl_async`
-#   6. `vllm.v1.request.Request.update_block_hashes`
-#   7. `vllm.v1.core.kv_cache_manager.KVCacheManager.get_computed_blocks`
-#   8. `vllm.v1.core.kv_cache_manager.KVCacheManager.get_computed_blocks_for_connector`
-#   9. `vllm.v1.core.kv_cache_manager.KVCacheManager.allocate_slots`
-#  10. `vllm.v1.core.sched.scheduler.Scheduler.schedule` (a timing version is
-#      bound on the scheduler instance; the class attribute is not replaced)
-#  11. `vllm.v1.core.sched.scheduler.Scheduler.update_from_output`
-#  12. `vllm.v1.core.sched.scheduler.Scheduler._set_kv_fetch_stage`
-#  13. `vllm.v1.core.sched.scheduler.Scheduler._free_request`
-#    Why:
-#       A finished request needs a per-request latency breakdown: tokenizer
-#       time, queueing, the three KV transfer waits, the four scheduling
-#       segments, the five execution stages of its first step and of its later
-#       steps, and the split of cache hits into local and external. vLLM
-#       computes parts of these but drops them per step or never hands them to
-#       a stat logger.
-#    How:
-#       State lives only on Request, RequestState and IterationStats
-#       instances. In EngineCore, wraps 6-12 accumulate per step and wrap 13
-#       writes one "_ascend_diag" dict into kv_transfer_params of the
-#       terminal EngineCoreOutput. In the frontend, wrap 3 pops that key at
-#       its entry, before anything else reads the output, so clients never see
-#       it; wraps 1-3 keep the frontend-side values next to the request and
-#       copy everything into IterationStats for each finished request. A
-#       failure inside any wrap leaves the request untouched.
-#    Related PR (if no, explain why):
-#       A2a five fields (wraps 1 and 2): PR-A2a, a proposal to pass five
-#       read-only fields through FinishedRequestStats; not submitted upstream.
-#       queued_ts (wrap 2): none, it stays in this branch.
-#       tokenizer_time (wraps 1, 4 and 5): none, it stays in this branch like
-#       patch_lopt_tokenization.py.
-#       Scheduling segments and step buckets (wraps 6-11): none, they stay in
-#       this branch.
-#       KV transfer waits (wrap 12):
-#       https://github.com/vllm-project/vllm/pull/62685
-#       Return of the accumulated values to the frontend (wraps 3 and 13):
-#       PR-A3, not submitted upstream.
-#    Future Plan:
-#       Drop the A2a part of wraps 1 and 2 once PR-A2a is merged, wrap 12 once
-#       vllm-project/vllm#62685 is merged, and wraps 3 and 13 once PR-A3 is
-#       merged. The wraps registered as "none" stay until upstream offers an
-#       equivalent.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
