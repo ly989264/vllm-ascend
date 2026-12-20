@@ -500,6 +500,38 @@ def test_negative_scheduling_remainder_is_clamped_and_warned_once(caplog):
     assert "scheduling" in warnings[0].getMessage()
 
 
+def test_fold_schedule_reads_only_the_requests_of_this_call():
+    scheduler = _make_scheduler(diag._SCHEDULER)
+    _warm_up(scheduler)
+    request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
+    scheduler.add_request(request)
+    accessed = []
+
+    class Bystander:
+        """A request the scheduler holds that no call timed or scheduled."""
+
+        def __init__(self, request_id):
+            self.request_id = request_id
+
+        def __getattribute__(self, name):
+            accessed.append(name)
+            return super().__getattribute__(name)
+
+    for index in range(20000):
+        request_id = f"bystander-{index}"
+        scheduler.requests[request_id] = Bystander(request_id)
+
+    carrier = _run_request(scheduler, request, ([1, 2, 3, 4, 5],)).kv_transfer_params[DIAG_KEY]
+
+    # The request of this step is folded as usual; none of the other 20000
+    # requests in the scheduler is read.
+    assert accessed == []
+    assert len(scheduler.requests) == 20000
+    assert carrier["sched"][4:] == [None] * 4
+    assert all(isinstance(value, int) and value >= 0 for value in carrier["sched"][:4]), carrier["sched"]
+    assert carrier["sched"][3] > 0
+
+
 @pytest.mark.parametrize("scheduler_class", list(SCHEDULER_CLASSES.values()), ids=list(SCHEDULER_CLASSES))
 def test_schedule_timer_is_bound_when_the_scheduler_is_constructed(scheduler_class):
     # Every scheduler class reaches the upstream Scheduler.__init__, which
