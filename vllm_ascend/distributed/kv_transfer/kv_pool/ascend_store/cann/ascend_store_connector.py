@@ -1,4 +1,5 @@
 import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -17,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     SupportsHMA,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.forward_context import ForwardContext
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
@@ -33,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data i
     AscendStoreKVConnectorWorkerMetadata,
     get_store_cache_group_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.metrics import AscendStoreKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.pool_scheduler import (
     KVPoolScheduler,
     get_zmq_rpc_path_lookup,
@@ -124,6 +127,22 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self.use_layerwise_range,
                 )
 
+        # A synchronous pool keeps the step waiting for its lookups and loads;
+        # their time per batch is reported through the connector stats, as the
+        # AscendStore connector reports it.
+        pool = self.connector_scheduler if role == KVConnectorRole.SCHEDULER else self.connector_worker
+        self._sync_pool = not pool.load_async
+        self._batch_stats_lock = threading.Lock()
+        self._lookup_interval = [0.0, 0, 0.0]
+        self._scheduler_batch_stats: AscendStoreKVConnectorStats | None = None
+        self._load_batch_stats: AscendStoreKVConnectorStats | None = None
+        if self._sync_pool:
+            if role == KVConnectorRole.SCHEDULER:
+                if self.kv_role != "kv_consumer" or pool.consumer_is_to_load:
+                    self._scheduler_batch_stats = AscendStoreKVConnectorStats()
+            else:
+                self._load_batch_stats = AscendStoreKVConnectorStats()
+
     ############################################################
     # Scheduler Side Methods
     ############################################################
@@ -134,7 +153,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+        if getattr(self, "_scheduler_batch_stats", None) is None:
+            return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+        lookup_started = time.perf_counter()
+        try:
+            return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+        finally:
+            lookup_ms = (time.perf_counter() - lookup_started) * 1000
+            with self._batch_stats_lock:
+                interval = self._lookup_interval
+                interval[0] += lookup_ms
+                interval[1] += 1
+                interval[2] = max(interval[2], lookup_ms)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         assert self.connector_scheduler is not None
@@ -222,7 +252,20 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 for request in metadata.requests
             ],
         )
-        self.connector_worker.start_load_kv(metadata)
+        load_stats = getattr(self, "_load_batch_stats", None)
+        if load_stats is None:
+            self.connector_worker.start_load_kv(metadata)
+            return
+        load_started = time.perf_counter()
+        try:
+            self.connector_worker.start_load_kv(metadata)
+        finally:
+            load_ms = (time.perf_counter() - load_started) * 1000
+            requests = sum(
+                1 for request in metadata.requests if request.load_spec is not None and request.load_spec.can_load
+            )
+            with self._batch_stats_lock:
+                load_stats.record_pool_load_step(load_ms, requests)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self.use_layerwise:
@@ -309,6 +352,30 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
         return self.connector_worker.build_connector_worker_meta()
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        """The synchronous pool batches of this process since the last call."""
+        return self._take_batch_stats()
+
+    def _take_batch_stats(self) -> AscendStoreKVConnectorStats | None:
+        """The synchronous pool batches of this process since the last call."""
+        scheduler_stats = getattr(self, "_scheduler_batch_stats", None)
+        load_stats = getattr(self, "_load_batch_stats", None)
+        if scheduler_stats is None and load_stats is None:
+            return None
+        with self._batch_stats_lock:
+            if scheduler_stats is not None:
+                scheduler_stats.record_pool_lookup_interval(*self._lookup_interval)
+                self._lookup_interval = [0.0, 0, 0.0]
+                self._scheduler_batch_stats = AscendStoreKVConnectorStats()
+            if load_stats is not None:
+                self._load_batch_stats = AscendStoreKVConnectorStats()
+        batch_stats = scheduler_stats or load_stats
+        return None if batch_stats.is_empty() else batch_stats
+
+    @classmethod
+    def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:
+        return AscendStoreKVConnectorStats(data=data or {})
 
 
 class LookupKeyServer:
