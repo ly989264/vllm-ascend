@@ -41,6 +41,7 @@ from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
@@ -566,10 +567,11 @@ def test_finished_request_carries_engine_and_frontend_values():
     processor.process_outputs([_terminal_output("id-7", carrier)], t0 + 0.9, last)
 
     assert state._ascend_diag == carrier
-    # The stat logger looks the entry up by FinishedRequestStats.request_id.
+    # One entry per FinishedRequestStats, keyed by its index in the list; a
+    # request without a parent has no child index.
     assert [finished.request_id for finished in last.finished_requests] == ["ext-7"]
     assert last._ascend_finished == {
-        "ext-7": {
+        0: {
             "engine": carrier,
             "num_local_cached_tokens": 3,
             "num_external_cached_tokens": 5,
@@ -579,6 +581,7 @@ def test_finished_request_carries_engine_and_frontend_values():
             "queued_ts": 50.0,
             "tokenizer_time": None,
             "submit_end_ts": submit_end_ts,
+            "child_index": None,
         }
     }
 
@@ -599,7 +602,7 @@ def test_remote_prefill_count_comes_from_the_request_state():
     processor.process_outputs([_terminal_output("id-8", None)], t0 + 1, last)
 
     assert last._ascend_finished == {
-        "id-8": {
+        0: {
             "engine": None,
             "num_local_cached_tokens": 1,
             "num_external_cached_tokens": 0,
@@ -609,8 +612,37 @@ def test_remote_prefill_count_comes_from_the_request_state():
             "queued_ts": 0.0,
             "tokenizer_time": None,
             "submit_end_ts": submit_end_ts,
+            "child_index": None,
         }
     }
+
+
+def test_parallel_samples_finishing_together_keep_one_entry_each():
+    # The fan-out of AsyncLLM.add_request for n > 1: one ParentRequest, one
+    # child RequestState per sample, each with its own request_index.
+    processor = OutputProcessor(None, collect_stats=True)
+    parent = ParentRequest(_engine_request("int-5", external_req_id="ext-5", n=2))
+    queue = _queue("ext-5")
+    children = []
+    for index in range(2):
+        child_id, _ = parent.get_child_info(index)
+        processor.add_request(_engine_request(child_id, external_req_id="ext-5"), "prompt", parent, index, queue=queue)
+        children.append(child_id)
+    processor.add_request(_engine_request("id-6"), "prompt")
+    last = IterationStats()
+
+    outputs = [_terminal_output("id-6", None)] + [
+        _terminal_output(child_id, {"v": 1, "child": index}) for index, child_id in enumerate(children)
+    ]
+    processor.process_outputs(outputs, time.time() + 10, last)
+
+    assert [finished.request_id for finished in last.finished_requests] == ["id-6", "ext-5", "ext-5"]
+    entries = last._ascend_finished
+    # The key of an entry is the index of its FinishedRequestStats.
+    assert sorted(entries) == [0, 1, 2]
+    assert [entries[index]["child_index"] for index in sorted(entries)] == [None, 0, 1]
+    # Each child keeps its own carrier; the later one does not overwrite the earlier one.
+    assert [entries[index]["engine"]["child"] for index in (1, 2)] == [0, 1]
 
 
 def test_stop_string_completed_request_has_no_engine_data_and_drops_the_late_carrier():
@@ -628,8 +660,8 @@ def test_stop_string_completed_request_has_no_engine_data_and_drops_the_late_car
     assert processed.reqs_to_abort == ["id-9"]
     assert _collect(queue).finished
     assert last.finished_requests[0].finish_reason == FinishReason.STOP
-    assert set(last._ascend_finished) == {"id-9"}
-    assert last._ascend_finished["id-9"]["engine"] is None
+    assert set(last._ascend_finished) == {0}
+    assert last._ascend_finished[0]["engine"] is None
     # The terminal output of the aborted request arrives one step later.
     terminal = _terminal_output("id-9", {"v": 1})
     assert processor.process_outputs([terminal], time.time() + 12, IterationStats()).request_outputs == []
