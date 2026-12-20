@@ -26,7 +26,11 @@ cache-hit split, and hand them to the stat loggers:
 * Frontend: ``OutputProcessor.process_outputs`` pops that key at its entry
   before anything else reads the output, so it never reaches a client. The
   value is kept on ``RequestState`` and copied next to each finished request
-  into ``IterationStats``.
+  into ``IterationStats``. ``tokenizer_time`` is written into the rendered
+  engine input by the two renderer entries and moved onto ``RequestState``
+  by ``OutputProcessor.add_request``; it travels from one
+  ``AsyncLLM.add_request`` call to the ``OutputProcessor.add_request`` calls
+  that call makes, and nowhere else.
 
 Any failure inside a wrap is a no-op: the original method is still called with
 the same arguments and its return value or exception is passed through.
@@ -34,6 +38,8 @@ the same arguments and its return value or exception is passed through.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import functools
 import time
 from typing import Any
@@ -41,6 +47,7 @@ from typing import Any
 import vllm.v1.core.sched.scheduler as _SCHEDULER_MODULE
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
@@ -163,12 +170,21 @@ def _bind_timed_schedule(scheduler: Any) -> None:
 
     setattr(schedule, _WRAP_MARK, True)
     scheduler.schedule = schedule
-    # Credits collected before the outer timer existed have no outer duration.
-    try:
-        for request in scheduler.requests.values():
-            request.__dict__.pop("_ascend_sched_pending", None)
-    except Exception as exc:
-        _report("Scheduler.schedule", exc)
+
+
+def _make_scheduler_init(original: Any) -> Any:
+    @functools.wraps(original)
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        # After the original: the instance exists, so its schedule() is timed
+        # from the engine's first step. Every scheduler class gets here through
+        # Scheduler.__init__.
+        try:
+            _bind_timed_schedule(self)
+        except Exception as exc:
+            _report("Scheduler.__init__", exc)
+
+    return __init__
 
 
 def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int) -> None:
@@ -236,10 +252,6 @@ def _make_update_from_output(original: Any) -> Any:
     @functools.wraps(original)
     def update_from_output(self: Any, scheduler_output: Any, model_runner_output: Any) -> Any:
         try:
-            _bind_timed_schedule(self)
-        except Exception as exc:
-            _report("Scheduler.schedule", exc)
-        try:
             _accumulate_step(self, model_runner_output)
         except Exception as exc:
             _report("Scheduler.update_from_output", exc)
@@ -281,11 +293,25 @@ def _settle_kv_fetch(request: Any, stage: str | None) -> None:
     state[1] = now_ns
 
 
+_CLAMP_WARNING = (
+    "patch_servingbench_diag: the scheduling segments (hash, lookup, alloc) of a request exceed "
+    'the outer duration of the schedule() calls it was timed in; "other" is clamped to 0 for '
+    "this request."
+)
+
+
 def _sched_group(group: list[int] | None) -> list[int | None]:
     if group is None:
         return [None] * 4
     outer, block_hash, lookup, alloc = group
-    return [block_hash, lookup, alloc, max(0, outer - block_hash - lookup - alloc)]
+    other = outer - block_hash - lookup - alloc
+    if other < 0:
+        # Not expected once every schedule() call that timed the request
+        # carries its own outer duration. Clamped and warned once per
+        # process; nothing is counted.
+        logger.warning_once(_CLAMP_WARNING)
+        other = 0
+    return [block_hash, lookup, alloc, other]
 
 
 def _build_diag(request: Any) -> dict[str, Any]:
@@ -343,6 +369,31 @@ def _make_free_request(original: Any) -> Any:
 # Frontend: tokenizer_time and the request-state sidecar
 # --------------------------------------------------------------------------
 
+# ``type`` of the TypedDicts that make up ``vllm.inputs.EngineInput``.
+_ENGINE_INPUT_TYPES = ("token", "embeds", "multimodal", "enc_dec")
+
+# The ``tokenizer_time`` of the ``AsyncLLM.add_request`` call in progress,
+# with the task that runs the call: ``(task, value)``, or ``None`` outside
+# such a call. A context variable is seen by the call's own task only, so
+# concurrent calls do not read each other's value; it is reset when the call
+# returns or raises. Nothing is kept per request at module level.
+_HANDOFF: contextvars.ContextVar[tuple[object, float | None] | None] = contextvars.ContextVar(
+    "ascend_diag_tokenizer_time", default=None
+)
+
+
+def _tokenizer_time(prompt: Any) -> float | None:
+    """``tokenizer_time`` of the engine input given to ``AsyncLLM.add_request``.
+
+    A rendered ``EngineInput`` carries the value a renderer entry wrote into
+    it, or 0.0 when it has no such key: the D-side reuse path forwards token
+    ids without going through a renderer entry. Anything else did not come
+    from a renderer entry and gets ``None``.
+    """
+    if not (isinstance(prompt, dict) and prompt.get("type") in _ENGINE_INPUT_TYPES):
+        return None
+    return prompt.get("tokenizer_time", 0.0)
+
 
 def _frontend(req_state: Any) -> dict[str, Any]:
     sidecar = getattr(req_state, "_ascend_frontend", None)
@@ -376,6 +427,25 @@ def _make_render_async(original: Any, prompt_key: str, engine_inputs: Any) -> An
     return render
 
 
+def _make_async_llm_add_request(original: Any) -> Any:
+    @functools.wraps(original)
+    async def add_request(self: Any, request_id: Any, prompt: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            value = _tokenizer_time(prompt)
+        except Exception as exc:
+            _report("AsyncLLM.add_request", exc)
+            value = None
+        # The ``OutputProcessor.add_request`` calls made below run in this
+        # task; the handoff is cleared when the call returns or raises.
+        token = _HANDOFF.set((asyncio.current_task(), value))
+        try:
+            return await original(self, request_id, prompt, *args, **kwargs)
+        finally:
+            _HANDOFF.reset(token)
+
+    return add_request
+
+
 def _make_add_request(original: Any) -> Any:
     @functools.wraps(original)
     def add_request(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -384,7 +454,12 @@ def _make_add_request(original: Any) -> Any:
         try:
             req_state = self.request_states.get(request.request_id)
             if req_state is not None:
-                _frontend(req_state)["submit_end_ts"] = submit_end_ts
+                sidecar = _frontend(req_state)
+                sidecar["submit_end_ts"] = submit_end_ts
+                # Read only by the AsyncLLM.add_request call that set it.
+                handoff = _HANDOFF.get()
+                if handoff is not None and handoff[0] is asyncio.current_task() and handoff[1] is not None:
+                    sidecar["tokenizer_time"] = handoff[1]
         except Exception as exc:
             _report("OutputProcessor.add_request", exc)
         return result
@@ -503,8 +578,8 @@ except Exception:
     BaseRenderer = None  # type: ignore[assignment, misc]
 
 # (sub-item, class, method, wrapper factory). A factory of None is the
-# ``schedule()`` timing version: it is bound on the scheduler instance by
-# _bind_timed_schedule instead of replacing the class attribute.
+# ``schedule()`` timing version: the ``Scheduler.__init__`` wrap binds it on
+# the scheduler instance instead of replacing the class attribute.
 _CHAT = functools.partial(_make_render_async, prompt_key="conversations", engine_inputs=lambda r: r[1])
 _CMPL = functools.partial(_make_render_async, prompt_key="prompts", engine_inputs=lambda r: r)
 MOUNTS = (
@@ -513,11 +588,13 @@ MOUNTS = (
     ("C", OutputProcessor, "_update_stats_from_finished", _make_update_stats_from_finished),
     ("D", BaseRenderer, "render_chat_async", _CHAT),
     ("D", BaseRenderer, "render_cmpl_async", _CMPL),
+    ("D", AsyncLLM, "add_request", _make_async_llm_add_request),
     ("D", OutputProcessor, "add_request", _make_add_request),
     ("F", Request, "update_block_hashes", _make_update_block_hashes),
     ("F", KVCacheManager, "get_computed_blocks", _make_lookup),
     ("F", KVCacheManager, "get_computed_blocks_for_connector", _make_lookup),
     ("F", KVCacheManager, "allocate_slots", _make_allocate_slots),
+    ("F", _SCHEDULER, "__init__", _make_scheduler_init),
     ("F", _SCHEDULER, "schedule", None),
     ("F", _SCHEDULER, "update_from_output", _make_update_from_output),
     ("G", _SCHEDULER, "_set_kv_fetch_stage", _make_set_kv_fetch_stage),
