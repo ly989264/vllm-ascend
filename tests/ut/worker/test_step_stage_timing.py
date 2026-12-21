@@ -666,6 +666,42 @@ def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream
     assert bound("x") == "logits"
 
 
+@pytest.mark.parametrize(
+    "errors, expected", [([AttributeError("no hook")] * 3, 1), ([AttributeError("a"), OSError("b")], 2)]
+)
+def test_logits_boundary_failure_warns_once_per_error_and_keeps_the_other_stages(caplog, errors, expected):
+    import vllm.logger as logger_module
+
+    class _Unbindable:
+        """A model state whose hook cannot be replaced: the assignment raises the error."""
+
+        def __init__(self, error):
+            self._error = error
+
+        def compute_sample_logits(self, hidden_states):
+            return "logits"
+
+        def __setattr__(self, name, value):
+            if name == "_error":
+                object.__setattr__(self, name, value)
+            else:
+                raise self._error
+
+    logger_module._print_warning_once.cache_clear()  # logged once per process: start with an empty cache
+    ring = _ring()
+    try:
+        with caplog.at_level(logging.WARNING, logger="vllm"):
+            for error in errors:
+                st.bind_logits_boundary(_Unbindable(error), ring)
+    finally:
+        logger_module._print_warning_once.cache_clear()
+
+    warnings = [record for record in caplog.records if "cannot time every stage" in record.getMessage()]
+    assert len(warnings) == expected
+    assert f"(logits_boundary: {type(errors[0]).__name__}: {errors[0]})" in warnings[0].getMessage()
+    assert ring.enabled is True and ring.tripped is None
+
+
 def test_dummy_profile_and_empty_steps_are_not_timed(upstream_model_execution):
     runner = _timed_runner({})
 

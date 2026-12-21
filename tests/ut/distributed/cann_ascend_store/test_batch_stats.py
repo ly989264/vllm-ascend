@@ -22,7 +22,6 @@ real code; the Prometheus metric classes are the light fakes the sibling
 ``ascend_store/test_metrics.py`` uses.
 """
 
-import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -90,6 +89,22 @@ def test_stats_carry_the_lookup_and_load_keys_and_merge_with_plain_stats():
     assert merged.reduce()["ascend_store_pool_load_steps"] == 2
     assert merged.reduce()["ascend_store_pool_load_requests"] == 4
     assert merged.reduce()["ascend_store_load_get_count"] == 1
+    # The series the default logger reads from this stat class.
+    assert set(merged.reduce()) == {
+        "ascend_store_delayed_release_requests",
+        "ascend_store_delayed_release_blocks",
+        "ascend_store_load_get_count",
+        "ascend_store_load_get_avg_ms",
+        "ascend_store_load_get_keys",
+        "ascend_store_pool_lookup_intervals",
+        "ascend_store_pool_lookup_max_ms",
+        "ascend_store_pool_lookup_p90_ms",
+        "ascend_store_pool_lookups",
+        "ascend_store_pool_load_steps",
+        "ascend_store_pool_load_max_ms",
+        "ascend_store_pool_load_p90_ms",
+        "ascend_store_pool_load_requests",
+    }
     # The other way round: plain stats absorb a payload that carries the keys.
     assert plain.aggregate(_pool_stats()).to_dict()[LOAD]["count"] == 2
     assert AscendStoreKVConnectorStats().is_empty()
@@ -137,10 +152,11 @@ def _bare_connector(worker_role: bool):
     """The connector as ``__init__`` sets it up for a synchronous pool, without the pool objects."""
     connector = AscendStoreConnector.__new__(AscendStoreConnector)
     connector.connector_worker = None
-    connector._batch_stats_lock = threading.Lock()
-    connector._lookup_interval = [0.0, 0, 0.0]
-    connector._scheduler_batch_stats = None if worker_role else AscendStoreKVConnectorStats()
-    connector._load_batch_stats = AscendStoreKVConnectorStats() if worker_role else None
+    connector._pool_batch_stats = batch.SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    if worker_role:
+        connector._pool_batch_stats.time_loads()
+    else:
+        connector._pool_batch_stats.time_lookups()
     return connector
 
 
@@ -187,9 +203,15 @@ def test_connector_times_sync_pool_loads_per_step():
     assert connector.get_kv_connector_stats() is None
 
 
-def test_connector_without_a_sync_pool_records_no_batch_stats():
+@pytest.mark.parametrize("as_init_leaves_it", [False, True])
+def test_connector_without_a_sync_pool_records_no_batch_stats(as_init_leaves_it):
     connector = _bare_connector(worker_role=False)
-    connector._scheduler_batch_stats = None  # asynchronous pool: not timed
+    if as_init_leaves_it:
+        # An asynchronous pool: ``__init__`` leaves both sides off.
+        connector._pool_batch_stats = batch.SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    else:
+        # A shell that never ran ``__init__``: nothing is switched on either.
+        del connector._pool_batch_stats
     connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lambda request, computed: (7, True))
 
     assert connector.get_num_new_matched_tokens("req", 0) == (7, True)

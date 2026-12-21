@@ -19,8 +19,9 @@ Keys and the meaning of one sample:
     one transfer bucket of the Mooncake P2P worker:
     ``[elapsed_ms, bytes, failed]``. A bucket is slow when it took longer
     than ``SLOW_BATCH_THRESHOLD_MS`` or failed; the derived values
-    ``count``, ``total_ms``, ``max_ms`` and ``p90_ms`` describe the slow
-    buckets, ``buckets`` and ``bucket_max_ms`` every bucket.
+    ``count``, ``total_ms`` and ``max_ms`` describe the slow buckets,
+    ``slow_p90_ms`` is their p90, and ``buckets`` and ``bucket_max_ms``
+    cover every bucket.
 ``_ascend_pool_lookup``
     one scheduler interval of synchronous pool lookups:
     ``[lookup_ms, lookups, longest_lookup_ms]``.
@@ -29,13 +30,15 @@ Keys and the meaning of one sample:
     ``[load_ms, requests]``.
 
 The derived dict of each key holds ``count``, ``total_ms``, ``max_ms`` and
-``p90_ms`` of its durations (for the slow batches of the first key), its
-further counters, and the raw ``samples`` (at most ``MAX_SAMPLES``, the
-oldest dropped). ``count``, ``total_ms``, ``max_ms`` and the counters are
-exact for every observation; ``p90_ms`` is that of the kept samples.
+``p90_ms`` of its durations, its further counters, and the raw ``samples``
+(at most ``MAX_SAMPLES``, the oldest dropped). ``count``, ``total_ms``,
+``max_ms`` and the counters are exact for every observation; ``p90_ms`` is
+that of the kept samples, every kept bucket of the first key included.
 """
 
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Callable, Sequence
 from math import ceil
 from typing import Any
 
@@ -171,9 +174,6 @@ def summarize_batch_stats(key: str, stats: dict[str, Any] | None) -> dict[str, A
         slow = [sample for sample in samples if sample[0] > SLOW_BATCH_THRESHOLD_MS or sample[2]]
         summary.update(
             threshold_ms=SLOW_BATCH_THRESHOLD_MS,
-            slow_count=summary["count"],
-            slow_total_ms=summary["total_ms"],
-            slow_max_ms=summary["max_ms"],
             slow_p90_ms=_round(percentile([sample[0] for sample in slow], 0.9)),
         )
     return summary
@@ -189,3 +189,132 @@ def percentile(values: Sequence[float], fraction: float) -> float:
 
 def _round(value: float) -> float:
     return round(float(value), 3)
+
+
+def slow_batch_reduce_values(stats: dict[str, Any] | None) -> dict[str, int | float]:
+    """The slow batch series of the default logger's ``reduce()``; empty without a slow batch."""
+    summary = summarize_batch_stats(P2P_SLOW_BATCH_KEY, stats)
+    if not summary["count"]:
+        return {}
+    return {
+        "Num slow transfer batches": summary["count"],
+        "Slow batch max (ms)": summary["max_ms"],
+        "Slow batch P90 (ms)": summary["slow_p90_ms"],
+    }
+
+
+def record_pool_lookup(stats: dict[str, Any], lookup_ms: float, lookups: int, longest_lookup_ms: float) -> None:
+    """Record the synchronous pool lookups of one scheduler interval in the ``data`` of a stat class."""
+    if lookups <= 0:
+        return
+    record_batch(
+        POOL_LOOKUP_KEY,
+        stats.setdefault(POOL_LOOKUP_KEY, new_batch_stats(POOL_LOOKUP_KEY)),
+        [lookup_ms, lookups, longest_lookup_ms],
+    )
+
+
+def record_pool_load(stats: dict[str, Any], load_ms: float, requests: int) -> None:
+    """Record one step of synchronous pool loading on the worker in the ``data`` of a stat class."""
+    if requests <= 0:
+        return
+    record_batch(POOL_LOAD_KEY, stats.setdefault(POOL_LOAD_KEY, new_batch_stats(POOL_LOAD_KEY)), [load_ms, requests])
+
+
+def pool_summary(stats: dict[str, Any]) -> dict[str, Any]:
+    """The pool lookup and load series of the default logger's ``reduce()``; a key absent is not reported."""
+    reduced: dict[str, Any] = {}
+    if POOL_LOOKUP_KEY in stats:
+        lookup = summarize_batch_stats(POOL_LOOKUP_KEY, stats[POOL_LOOKUP_KEY])
+        reduced.update(
+            ascend_store_pool_lookup_intervals=lookup["count"],
+            ascend_store_pool_lookup_max_ms=lookup["max_ms"],
+            ascend_store_pool_lookup_p90_ms=lookup["p90_ms"],
+            ascend_store_pool_lookups=lookup["lookups"],
+        )
+    if POOL_LOAD_KEY in stats:
+        load = summarize_batch_stats(POOL_LOAD_KEY, stats[POOL_LOAD_KEY])
+        reduced.update(
+            ascend_store_pool_load_steps=load["count"],
+            ascend_store_pool_load_max_ms=load["max_ms"],
+            ascend_store_pool_load_p90_ms=load["p90_ms"],
+            ascend_store_pool_load_requests=load["requests"],
+        )
+    return reduced
+
+
+class SyncPoolBatchStats:
+    """Batch statistics of a connector whose synchronous pool keeps the step waiting.
+
+    The connector hands the lookups of its scheduler (``time_lookup``) and the
+    loads of its worker (``time_load``) to this object; ``time_lookups`` and
+    ``time_loads`` switch each of the two on. The observations go into stat
+    objects made by ``new_stats``, the connector's own stat class, so the
+    ``_ascend_`` keys are aggregated by that class. ``take`` hands out the
+    stat object holding the batches since its last call. Nothing is recorded
+    on a side that was not switched on.
+    """
+
+    def __init__(self, new_stats: Callable[[], Any]) -> None:
+        self._new_stats = new_stats
+        self._lock = threading.Lock()
+        # The lookups of the current scheduler interval:
+        # lookup_ms, lookups, longest_lookup_ms.
+        self._interval = [0.0, 0, 0.0]
+        self._lookups: Any | None = None
+        self._loads: Any | None = None
+
+    def time_lookups(self) -> None:
+        """From now on every ``time_lookup`` counts as one lookup of the current scheduler interval."""
+        self._lookups = self._new_stats()
+
+    def time_loads(self) -> None:
+        """From now on every ``time_load`` is recorded as one loading step."""
+        self._loads = self._new_stats()
+
+    def time_lookup(self, lookup: Callable[..., Any], *args: Any) -> Any:
+        """Run ``lookup(*args)``; its duration is one lookup of the current scheduler interval."""
+        if self._lookups is None:
+            return lookup(*args)
+        started = time.perf_counter()
+        try:
+            return lookup(*args)
+        finally:
+            lookup_ms = (time.perf_counter() - started) * 1000
+            with self._lock:
+                interval = self._interval
+                interval[0] += lookup_ms
+                interval[1] += 1
+                interval[2] = max(interval[2], lookup_ms)
+
+    def time_load(self, load: Callable[[Any], Any], metadata: Any) -> Any:
+        """Run ``load(metadata)``; its duration and the requests of ``metadata`` that can load are one step."""
+        if self._loads is None:
+            return load(metadata)
+        started = time.perf_counter()
+        try:
+            return load(metadata)
+        finally:
+            load_ms = (time.perf_counter() - started) * 1000
+            requests = sum(
+                1 for request in metadata.requests if request.load_spec is not None and request.load_spec.can_load
+            )
+            with self._lock:
+                record_pool_load(self._loads.data, load_ms, requests)
+
+    def take(self) -> Any | None:
+        """The stat object of the lookups and loads since the last call, or ``None`` without observations.
+
+        Lookups and loads are timed in different processes (the scheduler's
+        and the worker's), so one call returns the one that applies.
+        """
+        if self._lookups is None and self._loads is None:
+            return None
+        with self._lock:
+            lookups, self._lookups = self._lookups, None if self._lookups is None else self._new_stats()
+            loads, self._loads = self._loads, None if self._loads is None else self._new_stats()
+            if lookups is not None:
+                record_pool_lookup(lookups.data, *self._interval)
+                self._interval = [0.0, 0, 0.0]
+        stats = lookups if lookups is not None else loads
+        return None if stats.is_empty() else stats

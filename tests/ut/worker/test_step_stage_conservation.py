@@ -1,7 +1,8 @@
 """Two-layer conservation of the five device stages on scripted device timelines.
 
-The event ring and the conservation checks are the real code; the device is
-the scripted ``FakeDevice``. Two kinds of timeline are used:
+The event ring is the real code and the conservation checks live next to this
+test (``step_stage_conservation.py``); they are not shipped with the package.
+The device is the scripted ``FakeDevice``. Two kinds of timeline are used:
 
 - asynchronous scheduling with MTP: virtual microseconds, each step read
   once when its output is ready, as the production path does
@@ -24,9 +25,7 @@ import time
 
 import pytest
 
-from tests.ut.worker.step_timing_fake_device import FAKE_DEVICE, make_ring, record_step, stamp_us
-from vllm_ascend.worker.v2 import step_timing as st
-from vllm_ascend.worker.v2.step_stage_conservation import (
+from tests.ut.worker.step_stage_conservation import (
     CHAIN_RELATIVE_TOLERANCE,
     SYNC_CLOSURE_TOLERANCE,
     chain_additivity_error_us,
@@ -36,6 +35,8 @@ from vllm_ascend.worker.v2.step_stage_conservation import (
     sync_closure_error,
     sync_closure_holds,
 )
+from tests.ut.worker.step_timing_fake_device import FAKE_DEVICE, make_ring, record_step, stamp_us
+from vllm_ascend.worker.v2 import step_timing as st
 
 COPY_TAIL_US = 3000.0
 
