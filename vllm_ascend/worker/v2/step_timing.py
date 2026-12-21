@@ -41,7 +41,10 @@ never timed with events that still belong to an older step.
 
 Nothing in this module raises into inference: on any unexpected error the ring
 switches itself off for the rest of the process, logs one warning and reports
-``None`` for every later step.
+``None`` for every later step. One start-up self-check warns once, under the
+``ascend_diag_selfcheck`` prefix, when an enabled ring reads its first steps
+without a duration for any of the four stages every step has: a hook of this
+vLLM build that no longer marks a boundary shows there, not only as ``None``.
 """
 
 from __future__ import annotations
@@ -76,6 +79,15 @@ NUM_BOUNDARIES = DRAFT_END + 1
 # Idle events kept per boundary for reuse; a step that is read late never
 # shares events with a newer one.
 _RING_SLOTS = 4
+
+# Start-up self-check: the first steps an enabled ring reads without a duration
+# for any of the four stages every step has (``draft`` needs a draft model).
+_EMPTY_READS_BEFORE_WARNING = 5
+_EMPTY_READS_WARNING = (
+    "ascend_diag_selfcheck item=step.first_steps result=empty: the ring is on, but the first %d steps it read "
+    "carry no duration for prepare_inputs, forward, lm_head or sampling; the forward_start hook, the logits "
+    "boundary or the event read has moved in this vLLM build (the stages stay untimed)."
+)
 
 StepUs = list[int | None] | None
 
@@ -139,6 +151,8 @@ class StepStageEventRing:
         # The step whose draft was still running when its output was read;
         # the next step without a complete draft of its own reports it.
         self._pending_draft: _StepEvents | None = None
+        # Steps read so far without a stage duration; negative once one carried a duration.
+        self._empty_reads = 0
 
     @property
     def active(self) -> bool:
@@ -205,12 +219,23 @@ class StepStageEventRing:
         except Exception as exc:
             self.trip("read", exc)
             return None
+        self._note_read(values)
         if self._on_read is not None:
             try:
                 self._on_read(values, step.tag)
             except Exception:
                 logger.warning("Step stage timing could not publish one step", exc_info=True)
         return values
+
+    def _note_read(self, values: StepUs) -> None:
+        """Warn once when the first steps this ring read carry no stage duration (start-up self-check)."""
+        if self._empty_reads < 0:
+            return
+        self._empty_reads = (
+            -1 if any(value is not None for value in values[: NUM_STAGES - 1]) else self._empty_reads + 1
+        )
+        if self._empty_reads == _EMPTY_READS_BEFORE_WARNING:
+            logger.warning(_EMPTY_READS_WARNING, _EMPTY_READS_BEFORE_WARNING)
 
     def span_us(self, step: _StepEvents, first: int, last: int) -> int | None:
         """Duration between two recorded boundaries, or ``None`` if not complete."""

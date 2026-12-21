@@ -26,6 +26,17 @@ attributes. Any failure inside a wrap is a no-op: the original method is still
 called with the same arguments and its return value or exception is passed
 through. The mount inventory is contract I2 section 5; the patch description
 (Why / How / Related PR / Future Plan) is in ``vllm_ascend/patch/__init__.py``.
+
+Two things are checked when this module is imported, and logged under the
+``ascend_diag_selfcheck`` prefix so that the upgrade gate and the field scripts
+can find them. The six hooks that read their arguments by position
+(``_FIXED_PARAMETERS`` and ``_POSITIONAL_PARAMETERS``) are compared with the
+parameter table of their upstream method first: after an upstream change such a
+hook would take another object and leave the diagnostics silently wrong, so a
+mismatch stops the start-up instead. Then the wraps that were applied are
+counted; a wrap that is missing is logged, never fatal. After the first steps,
+one more warning reports an engine whose steps carry no stage timing although
+the timing is switched on.
 """
 
 from __future__ import annotations
@@ -33,7 +44,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import time
+from importlib import metadata
 from typing import Any
 
 import vllm.v1.core.sched.scheduler as _SCHEDULER_MODULE
@@ -44,6 +57,8 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.metrics.stats import KV_FETCH_COMPLETED_WAITING, KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
 from vllm.v1.request import Request
+
+from vllm_ascend.ascend_config import validate_additional_config_bool
 
 _STAGES = ("prepare_inputs", "forward", "lm_head", "sampling", "draft")
 _DIAG_KEY = "_ascend_diag"
@@ -216,6 +231,42 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
         groups[0 if first else 1] = group
 
 
+# Start-up self-check: the first steps of an engine whose timing is switched on
+# and that carry no stage duration at all. A missing carrier and an untimed step
+# look the same here (all None), so the switch is read from the engine's config.
+_EMPTY_FIRST_STEPS = 5
+_EMPTY_FIRST_WARNING = (
+    "ascend_diag_selfcheck item=patch.first_steps result=empty: the step timing is switched on, but the "
+    "first %d steps of this engine carried no stage duration for any request; the workers' step timing "
+    "does not reach the engine in this build (the five stages stay null)."
+)
+
+
+def _timing_expected(scheduler: Any) -> bool:
+    """Whether the config of this engine asks its workers to time their steps; the key defaults to on."""
+    additional = getattr(getattr(scheduler, "vllm_config", None), "additional_config", None)
+    value = additional.get("enable_step_stage_timing", True) if isinstance(additional, dict) else True
+    try:
+        return validate_additional_config_bool(value, "additional_config.enable_step_stage_timing")
+    except ValueError:
+        return True  # the start-up reports the invalid value
+
+
+def _note_first_step(scheduler: Any, first: dict[str, Any]) -> None:
+    """Warn once when the first steps read for this engine carry no timing (``_EMPTY_FIRST_STEPS``)."""
+    try:
+        seen = getattr(scheduler, "_ascend_empty_first", 0)
+        if seen < 0 or not _timing_expected(scheduler):
+            return
+        # Negative once a step carried a timing: the check is over for this engine.
+        seen = -1 if any(first.values()) else seen + 1
+        scheduler._ascend_empty_first = seen
+        if seen == _EMPTY_FIRST_STEPS:
+            logger.warning(_EMPTY_FIRST_WARNING, _EMPTY_FIRST_STEPS)
+    except Exception as exc:
+        _report("first-step self-check", exc)
+
+
 def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
     """Add this step's five stage durations to every request in the batch.
 
@@ -234,6 +285,7 @@ def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
         if getattr(request, "_ascend_first", None) is None:
             request._ascend_first = dict(zip(_STAGES, step_us)) if step_us else dict.fromkeys(_STAGES)
             request._ascend_rest = {**dict.fromkeys(_STAGES), "steps": 0, "tokens": 0}
+            _note_first_step(scheduler, request._ascend_first)
             continue
         rest = request._ascend_rest
         rest["steps"] += 1
@@ -523,6 +575,107 @@ MOUNTS = (
 )
 
 
+# The wraps whose parameter list is fixed instead of ``*args, **kwargs``: the
+# parameters after ``self`` that each wrap names. Upstream changing one of these
+# tables raises TypeError at the upstream call site, outside the wrap, and stops
+# the engine in service; the table is compared before mounting instead, and a
+# mismatch stops the start-up. Every other wrap forwards what it is given and
+# keeps failing open.
+_FIXED_PARAMETERS = {
+    (OutputProcessor, "_update_stats_from_finished"): ("req_state", "finish_reason", "iteration_stats"),
+    (_SCHEDULER, "update_from_output"): ("scheduler_output", "model_runner_output"),
+    (_SCHEDULER, "_set_kv_fetch_stage"): ("request", "stage"),
+}
+
+
+def _table_text(parameters: list[Any]) -> str:
+    names = [p.name if p.default is inspect.Parameter.empty else f"{p.name}={p.default!r}" for p in parameters]
+    return "(" + ", ".join(names) + ")"
+
+
+def _require_fixed_parameters(cls: Any, method: str, names: tuple[str, ...]) -> None:
+    """Raise when the upstream method no longer has the parameter table its wrap is written for."""
+    # A method another patch wrapped with functools.wraps still reports the upstream table.
+    parameters = list(inspect.signature(getattr(cls, method)).parameters.values())[1:]
+    if [(p.name, p.kind, p.default) for p in parameters] != [
+        (name, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.empty) for name in names
+    ]:
+        try:
+            version = metadata.version("vllm")
+        except metadata.PackageNotFoundError:
+            version = "unknown"
+        raise RuntimeError(
+            f"patch_servingbench_diag: {cls.__name__}.{method} has the parameters {_table_text(parameters)} in this "
+            f"vLLM ({version}), but its wrap is written for {names}. The wrap would raise TypeError at the upstream "
+            "call site and stop the engine in service, so the engine is not started: run the upgrade gate on this "
+            "image and adapt the wrap or its parameter table to this vLLM first.",
+        )
+
+
+# The other hooks that read their arguments by position: the names, in order,
+# of the parameters at the positions each hook reads. These upstream methods
+# have further optional parameters the hooks never read, so only the read
+# positions are compared. Upstream renaming or reordering one of them would
+# hand the hook another object and the diagnostics would be silently wrong, so
+# a mismatch stops the start-up the same way. With the three tables above, six
+# hooks are checked. The last wrap reads ``self`` only: its table is empty and
+# the start-up only confirms the method.
+_POSITIONAL_PARAMETERS = {
+    (OutputProcessor, "process_outputs"): ("engine_core_outputs", "engine_core_timestamp"),
+    (_SCHEDULER, "_free_request"): ("request",),
+    (Request, "update_block_hashes"): (),
+}
+
+
+def _require_positional_parameters(cls: Any, method: str, names: tuple[str, ...]) -> None:
+    """Raise when the parameters a hook reads by position are no longer the ones it is written for."""
+    parameters = list(inspect.signature(getattr(cls, method)).parameters.values())[1:]
+    if [p.name for p in parameters[: len(names)]] != list(names):
+        try:
+            version = metadata.version("vllm")
+        except metadata.PackageNotFoundError:
+            version = "unknown"
+        raise RuntimeError(
+            f"patch_servingbench_diag: {cls.__name__}.{method} has the parameters {_table_text(parameters)} in this "
+            f"vLLM ({version}), but its wrap reads {names} by position. The wrap would take another object for one "
+            "of them and the diagnostics would be silently wrong, so the engine is not started: run the upgrade gate "
+            "on this image and adapt the wrap or its parameter table to this vLLM first.",
+        )
+
+
+def _selfcheck_mounts() -> None:
+    """Log the wraps that are not in place; the upgrade gate and the field scripts look for the prefix.
+
+    One entry per class attribute the inventory names (a row that appears twice counts once);
+    ``schedule`` is bound on scheduler instances and is not counted here.
+    """
+    expected = list(
+        dict.fromkeys((_cls, _method) for _, _cls, _method, _make_wrapper in MOUNTS if _make_wrapper is not None)
+    )
+    missing = [
+        f"{_cls.__name__ if _cls is not None else 'BaseRenderer'}.{_method}"
+        for _cls, _method in expected
+        if not getattr(getattr(_cls, _method, None), _WRAP_MARK, False)
+    ]
+    if missing:
+        logger.error(
+            "ascend_diag_selfcheck item=patch.mounts result=missing mounted=%d expected=%d missing=%s",
+            len(expected) - len(missing),
+            len(expected),
+            ",".join(missing),
+        )
+    else:
+        logger.info(
+            "ascend_diag_selfcheck item=patch.mounts result=ok mounted=%d expected=%d", len(expected), len(expected)
+        )
+
+
+for (_cls, _method), _names in _FIXED_PARAMETERS.items():
+    _require_fixed_parameters(_cls, _method, _names)
+
+for (_cls, _method), _names in _POSITIONAL_PARAMETERS.items():
+    _require_positional_parameters(_cls, _method, _names)
+
 for _, _cls, _method, _make_wrapper in MOUNTS:
     if _make_wrapper is None:
         continue
@@ -532,3 +685,5 @@ for _, _cls, _method, _make_wrapper in MOUNTS:
         wrapper = _make_wrapper(original)
         setattr(wrapper, _WRAP_MARK, True)
         setattr(_cls, _method, wrapper)
+
+_selfcheck_mounts()

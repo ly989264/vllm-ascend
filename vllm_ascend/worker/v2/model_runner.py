@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import importlib
 import inspect
 import logging
 from collections.abc import Mapping
@@ -64,7 +65,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, validate_additional_config_bool
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -411,6 +412,9 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def _create_step_timing(self) -> StepStageEventRing:
+        _warn_if_step_timing_switch_ignored(
+            self.ascend_config, getattr(getattr(self, "vllm_config", None), "additional_config", None)
+        )
         # Only the TP rank 0 worker of the last pipeline stage produces the
         # output the engine consumes, so only that worker times its steps.
         # A config without the key is a test stand-in; the key defaults to on.
@@ -424,6 +428,7 @@ class NPUModelRunner(GPUModelRunner):
         if ring.enabled and not bind_forward_start(self, ring):
             logger.warning("Ascend step stage timing is off: the vLLM model runner has no forward_start hook")
             return StepStageEventRing()
+        _probe_step_timing_publishers()
         return ring
 
     def _step_timing(self) -> StepStageEventRing:
@@ -2082,21 +2087,75 @@ class NPUModelRunner(GPUModelRunner):
         return query_start_loc_np, num_reqs_padded
 
 
+def _warn_if_step_timing_switch_ignored(ascend_config: Any, additional_config: Any) -> None:
+    """Hint that ``additional_config`` names the step timing switch while the typed config does not carry its value.
+
+    The switch is read from the typed ``AscendConfig``; a config mechanism that drops the key leaves the
+    timing at its default without a signal. The written value is read with the lax bool rules of
+    ``AscendConfig``; a value those rules reject is left to the start-up that reports it.
+    """
+    if not isinstance(additional_config, dict) or "enable_step_stage_timing" not in additional_config:
+        return
+    written = additional_config["enable_step_stage_timing"]
+    try:
+        wanted = validate_additional_config_bool(written, "additional_config.enable_step_stage_timing")
+    except ValueError:
+        return
+    read = getattr(ascend_config, "enable_step_stage_timing", None)
+    if read is not wanted:
+        logger.warning(
+            "ascend_diag_selfcheck item=step.switch result=ignored: additional_config sets "
+            "enable_step_stage_timing=%r but the model runner reads %r; the config of this build drops the "
+            "switch and the step timing stays at its default",
+            written,
+            read,
+        )
+
+
+_STEP_TIMING_PUBLISHERS = (
+    ("vllm_ascend.observability.ms_metrics.handlers.step_stage", "record_step_stage_handler", "the stage histograms"),
+    ("vllm_ascend.trace", "record_step_stages", "the trace step stages"),
+)
+
+
+def _probe_step_timing_publishers() -> None:
+    """Import the two publishers of the step timing once when the ring is built.
+
+    ``_publish_step_timing`` imports them with every step and reports a failure with the first step;
+    the probe moves that report to the start-up. A failure here never reaches inference.
+    """
+    for module_name, attribute, what in _STEP_TIMING_PUBLISHERS:
+        try:
+            getattr(importlib.import_module(module_name), attribute)
+        except Exception:
+            logger.warning(
+                "ascend_diag_selfcheck item=step.publishers result=missing: %s.%s cannot be imported in this "
+                "build; the step timing will not reach %s",
+                module_name,
+                attribute,
+                what,
+                exc_info=True,
+            )
+
+
 def _publish_step_timing(step_us: StepUs, step_key: Any = None) -> None:
     # Called by the event ring with each step it read. Publishing is
     # observability only: a failure is logged once and never reaches inference.
+    # ``warning_once`` takes no ``exc_info``; the exception type goes into the
+    # message arguments, which is also what the once-per-process deduplication
+    # keys on, so the exception text stays out of them.
     try:
         from vllm_ascend.observability.ms_metrics.handlers.step_stage import record_step_stage_handler
 
         record_step_stage_handler(step_us)
-    except Exception:
-        logger.warning_once("Step stage timing could not record the stage histograms", exc_info=True)
+    except Exception as exc:
+        logger.warning_once("Step stage timing could not record the stage histograms (%s)", type(exc).__name__)
     try:
         from vllm_ascend.trace import record_step_stages
 
         record_step_stages(step_us, step_key)
-    except Exception:
-        logger.warning_once("Step stage timing could not record the trace step stages", exc_info=True)
+    except Exception as exc:
+        logger.warning_once("Step stage timing could not record the trace step stages (%s)", type(exc).__name__)
 
 
 @contextmanager
