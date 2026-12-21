@@ -1495,11 +1495,11 @@
 #       wrap 1 keeps the frontend-side values on the request state, and wrap 2
 #       copies everything into IterationStats for each finished request. A
 #       failure inside any wrap leaves the request untouched.
-#       At import, wraps 2, 13 and 14, which have a fixed parameter list,
-#       check that list against the installed vLLM and refuse to mount on a
-#       mismatch, and the mounted class attributes are counted; once the first
-#       steps ran, five empty stage values raise one warning. Each finding is
-#       one log line with the "ascend_diag_selfcheck" prefix.
+#       At import, six of the wraps that read arguments by position (2, 3, 7,
+#       13, 14, 15) check those parameters against the installed vLLM and refuse
+#       to mount on a mismatch; the mounted class attributes are counted; once
+#       the first steps ran, five empty stage values raise one warning. Each
+#       finding is one log line with the "ascend_diag_selfcheck" prefix.
 #    Related PR (if no, explain why):
 #       A2a five fields (wraps 1 and 2): PR-A2a, a proposal to pass five
 #       read-only fields through FinishedRequestStats; not submitted upstream.

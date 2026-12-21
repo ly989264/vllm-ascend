@@ -29,7 +29,7 @@ through. The mount inventory is contract I2 section 5; the patch description
 
 Two things are checked when this module is imported, and logged under the
 ``ascend_diag_selfcheck`` prefix so that the upgrade gate and the field scripts
-can find them. The six hooks that read their arguments by position
+can find them. Six of the hooks that read their arguments by position
 (``_FIXED_PARAMETERS`` and ``_POSITIONAL_PARAMETERS``) are compared with the
 parameter table of their upstream method first: after an upstream change such a
 hook would take another object and leave the diagnostics silently wrong, so a
@@ -575,12 +575,12 @@ MOUNTS = (
 )
 
 
-# The wraps whose parameter list is fixed instead of ``*args, **kwargs``: the
-# parameters after ``self`` that each wrap names. Upstream changing one of these
-# tables raises TypeError at the upstream call site, outside the wrap, and stops
-# the engine in service; the table is compared before mounting instead, and a
-# mismatch stops the start-up. Every other wrap forwards what it is given and
-# keeps failing open.
+# The wraps whose hooks read their arguments at fixed positions, one of them
+# also by keyword. The hooks depend on the call shape itself (a parameter added
+# with a default, or made keyword-only, changes what upstream passes), so the
+# whole table is compared: names, kinds and defaults. ``_POSITIONAL_PARAMETERS``
+# below compares only the names and order of the parameters at the positions
+# read. Both are compared before mounting; a mismatch stops the start-up.
 _FIXED_PARAMETERS = {
     (OutputProcessor, "_update_stats_from_finished"): ("req_state", "finish_reason", "iteration_stats"),
     (_SCHEDULER, "update_from_output"): ("scheduler_output", "model_runner_output"),
@@ -606,14 +606,14 @@ def _require_fixed_parameters(cls: Any, method: str, names: tuple[str, ...]) -> 
             version = "unknown"
         raise RuntimeError(
             f"patch_servingbench_diag: {cls.__name__}.{method} has the parameters {_table_text(parameters)} in this "
-            f"vLLM ({version}), but its wrap is written for {names}. The wrap would raise TypeError at the upstream "
-            "call site and stop the engine in service, so the engine is not started: run the upgrade gate on this "
-            "image and adapt the wrap or its parameter table to this vLLM first.",
+            f"vLLM ({version}), but its wrap is written for {names}. The wrap reads fixed positions and would take "
+            "another object; the diagnostics would be silently wrong, so the engine is not started: run the upgrade "
+            "gate on this image and adapt the wrap or its parameter table to this vLLM first.",
         )
 
 
-# The other hooks that read their arguments by position: the names, in order,
-# of the parameters at the positions each hook reads. These upstream methods
+# Three more hooks read their arguments by position: the names, in order, of
+# the parameters at the positions each hook reads. These upstream methods
 # have further optional parameters the hooks never read, so only the read
 # positions are compared. Upstream renaming or reordering one of them would
 # hand the hook another object and the diagnostics would be silently wrong, so
