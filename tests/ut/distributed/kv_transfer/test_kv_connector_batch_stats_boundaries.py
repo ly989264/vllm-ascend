@@ -58,27 +58,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import Asc
 PACKAGE = Path(__file__).resolve().parents[4] / "vllm_ascend" / "distributed" / "kv_transfer"
 
 
-def _created_under(tree: ast.AST, attribute: str, guard: str) -> bool:
-    """Whether every creation ``self.<attribute> = SomeStats()`` of ``tree``
-    lies in the body of an ``if`` whose test names ``guard``."""
-    created, guarded = set(), set()
-
-    def creations(node: ast.AST):
-        return {
-            id(inner)
-            for inner in ast.walk(node)
-            if isinstance(inner, ast.Assign)
-            and any(ast.unparse(target) == f"self.{attribute}" for target in inner.targets)
-            and isinstance(inner.value, ast.Call)
-        }
-
-    created = creations(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If) and guard in ast.unparse(node.test):
-            guarded |= creations(ast.Module(body=node.body, type_ignores=[]))
-    return bool(created) and created == guarded
-
-
 def _called_under(tree: ast.AST, method: str, guard: str) -> bool:
     """Whether every call ``self._pool_batch_stats.<method>()`` of ``tree``
     lies in the body of an ``if`` whose test names ``guard``."""
@@ -207,9 +186,10 @@ def test_sfa_transfer_bucket_leaves_the_thread_bucket_stats_empty():
 def test_multi_connector_keeps_the_ascend_keys_one_level_down():
     """``AscendMultiConnector.get_kv_connector_stats`` renames the HiSparse
     child to ``MooncakeConnectorV2`` and changes nothing else: the payload
-    is keyed by connector name and the ``_ascend_*`` keys stay under it
-    (R-41). A consumer that reads the top-level keys, as the record plugin
-    does, finds none of them."""
+    is keyed by connector class name and the ``_ascend_*`` keys stay one
+    level down, under it (R-41). Since stage three, batch one (Caching
+    merge commit ``1f4219608``), the record plugin reads one level down as
+    well and uses the connector class name as its ``connector`` label."""
     multi = MultiKVConnectorStats()
     multi[_HiSparseMooncakePullConnector.__name__] = _mooncake_with_buckets()
     multi["AscendStoreConnector"] = _lookup_stats()
