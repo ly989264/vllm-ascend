@@ -230,10 +230,16 @@ def test_the_keys_are_produced_by_three_stat_modules_only():
     """Every connector whose stats are not made by these three modules
     publishes no ``_ascend_`` key: the push family, the layerwise, hybrid and
     D2RH connectors, the offload connectors."""
+    recorders = {
+        name
+        for name, value in vars(batch).items()
+        if name.startswith("record_") and inspect.isfunction(value) and value.__module__ == batch.__name__
+    }
+    assert recorders, "ascend_batch_stats defines no record_* function: the scan below would look for nothing"
     producers = sorted(
         path.relative_to(PACKAGE).as_posix()
         for path in PACKAGE.rglob("*.py")
-        if "record_batch(" in path.read_text("utf-8") and path.name != "ascend_batch_stats.py"
+        if any(f"{name}(" in path.read_text("utf-8") for name in recorders) and path.name != "ascend_batch_stats.py"
     )
     assert producers == [
         "kv_p2p/mooncake/stats.py",
