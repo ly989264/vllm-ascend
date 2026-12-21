@@ -35,15 +35,31 @@ _APPLIED_SCOPES: set[str] = set()
 
 
 def apply_trace_patches(scope: str) -> None:
-    """Wrap the functions of ``scope`` with their trace hooks; once per scope."""
+    """Wrap the functions of ``scope`` with their trace hooks; once per scope.
+
+    The scope is summed up in one log line under the ``ascend_diag_selfcheck``
+    prefix: how many of its targets are wrapped and how many it lists. A target
+    of a component this build does not have is skipped quietly, so the line is
+    the only signal that an optional point is missing; it is a warning then.
+    """
     if not trace_enabled() or scope in _APPLIED_SCOPES:
         return
     _APPLIED_SCOPES.add(scope)
-    for target in TARGETS_BY_SCOPE[scope]:
-        _wrap_target(target)
+    targets = TARGETS_BY_SCOPE[scope]
+    mounted = sum(1 for target in targets if _wrap_target(target))
+    level = logging.INFO if mounted == len(targets) else logging.WARNING
+    logger.log(
+        level,
+        "ascend_diag_selfcheck item=trace.%s result=%s mounted=%d expected=%d",
+        scope,
+        "ok" if mounted == len(targets) else "degraded",
+        mounted,
+        len(targets),
+    )
 
 
 def _wrap_target(target: Any) -> bool:
+    """Wrap one target; True when its function is wrapped after the call, False when it was skipped."""
     try:
         owner: Any = importlib.import_module(target.module)
         if target.class_name is not None:
@@ -54,7 +70,7 @@ def _wrap_target(target: Any) -> bool:
             logger.warning("Trace target %s.%s is missing in this build: %s", target.module, target.function, exc)
         return False
     if getattr(original, _WRAPPED_ATTR, False):
-        return False
+        return True
     if target.on_item is not None:
         if not inspect.isasyncgenfunction(original):
             logger.warning("Trace target %s.%s is not an async generator in this build", target.module, target.function)

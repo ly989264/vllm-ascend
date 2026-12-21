@@ -399,6 +399,73 @@ def test_trace_off_mounts_nothing(monkeypatch):
     assert not getattr(Scheduler.schedule, _WRAPPED_ATTR, False)
 
 
+@contextlib.contextmanager
+def _selfcheck_lines():
+    """The ``ascend_diag_selfcheck`` lines the patcher logs, read on its own logger at INFO."""
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logger = logging.getLogger(patcher.__name__)
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+
+
+def _selfcheck_of(records):
+    return [
+        (record.levelno, record.getMessage()) for record in records if "ascend_diag_selfcheck" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("scope", ["platform", "worker"])
+def test_apply_trace_patches_logs_how_many_of_its_targets_are_mounted(monkeypatch, scope):
+    monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
+    monkeypatch.setattr(patcher, "_APPLIED_SCOPES", set())
+    targets = hooks.TARGETS_BY_SCOPE[scope]
+    originals = {
+        target: (getattr(_owner(target), target.function), target.function in vars(_owner(target)))
+        for target in targets
+    }
+
+    try:
+        with _selfcheck_lines() as records:
+            apply_trace_patches(scope)
+        lines = _selfcheck_of(records)
+    finally:
+        for target, (original, owned) in originals.items():
+            if owned:
+                setattr(_owner(target), target.function, original)
+            else:
+                delattr(_owner(target), target.function)
+
+    # Every target of this vLLM build resolves, the optional ones included: one INFO line, nothing missing.
+    assert lines == [
+        (
+            logging.INFO,
+            f"ascend_diag_selfcheck item=trace.{scope} result=ok mounted={len(targets)} expected={len(targets)}",
+        )
+    ]
+
+
+def test_a_missing_optional_trace_target_shows_in_the_mounted_count(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
+    monkeypatch.setattr(patcher, "_APPLIED_SCOPES", set())
+    target = hooks.TraceTarget("vllm_ascend.worker.v2.model_runner", "no_such_method", "NPUModelRunner", optional=True)
+    monkeypatch.setattr(patcher, "TARGETS_BY_SCOPE", {"worker": (target,)})
+
+    with _selfcheck_lines() as records:
+        apply_trace_patches("worker")
+    lines = _selfcheck_of(records)
+
+    # An optional target is skipped without a warning of its own; the count is what reports it.
+    assert lines == [(logging.WARNING, "ascend_diag_selfcheck item=trace.worker result=degraded mounted=0 expected=1")]
+
+
 def test_schedule_hooks_log_the_running_queue_from_the_step_output(monkeypatch):
     monkeypatch.setenv("ROLE", "prefill")
     actions = []
