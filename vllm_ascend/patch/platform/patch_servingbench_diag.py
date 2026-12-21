@@ -29,13 +29,14 @@ through. The mount inventory is contract I2 section 5; the patch description
 
 Two things are checked when this module is imported, and logged under the
 ``ascend_diag_selfcheck`` prefix so that the upgrade gate and the field scripts
-can find them. The three wraps with a fixed parameter list (``_FIXED_PARAMETERS``)
-are compared with the parameter table of their upstream method first: a mismatch
-would raise ``TypeError`` at the upstream call site, outside the wrap, and stop
-the engine in service, so it stops the start-up instead. Then the wraps that
-were applied are counted; a wrap that is missing is logged, never fatal. After
-the first steps, one more warning reports an engine whose steps carry no stage
-timing although the timing is switched on.
+can find them. The six hooks that read their arguments by position
+(``_FIXED_PARAMETERS`` and ``_POSITIONAL_PARAMETERS``) are compared with the
+parameter table of their upstream method first: after an upstream change such a
+hook would take another object and leave the diagnostics silently wrong, so a
+mismatch stops the start-up instead. Then the wraps that were applied are
+counted; a wrap that is missing is logged, never fatal. After the first steps,
+one more warning reports an engine whose steps carry no stage timing although
+the timing is switched on.
 """
 
 from __future__ import annotations
@@ -611,6 +612,37 @@ def _require_fixed_parameters(cls: Any, method: str, names: tuple[str, ...]) -> 
         )
 
 
+# The other hooks that read their arguments by position: the names, in order,
+# of the parameters at the positions each hook reads. These upstream methods
+# have further optional parameters the hooks never read, so only the read
+# positions are compared. Upstream renaming or reordering one of them would
+# hand the hook another object and the diagnostics would be silently wrong, so
+# a mismatch stops the start-up the same way. With the three tables above, six
+# hooks are checked. The last wrap reads ``self`` only: its table is empty and
+# the start-up only confirms the method.
+_POSITIONAL_PARAMETERS = {
+    (OutputProcessor, "process_outputs"): ("engine_core_outputs", "engine_core_timestamp"),
+    (_SCHEDULER, "_free_request"): ("request",),
+    (Request, "update_block_hashes"): (),
+}
+
+
+def _require_positional_parameters(cls: Any, method: str, names: tuple[str, ...]) -> None:
+    """Raise when the parameters a hook reads by position are no longer the ones it is written for."""
+    parameters = list(inspect.signature(getattr(cls, method)).parameters.values())[1:]
+    if [p.name for p in parameters[: len(names)]] != list(names):
+        try:
+            version = metadata.version("vllm")
+        except metadata.PackageNotFoundError:
+            version = "unknown"
+        raise RuntimeError(
+            f"patch_servingbench_diag: {cls.__name__}.{method} has the parameters {_table_text(parameters)} in this "
+            f"vLLM ({version}), but its wrap reads {names} by position. The wrap would take another object for one "
+            "of them and the diagnostics would be silently wrong, so the engine is not started: run the upgrade gate "
+            "on this image and adapt the wrap or its parameter table to this vLLM first.",
+        )
+
+
 def _selfcheck_mounts() -> None:
     """Log the wraps that are not in place; the upgrade gate and the field scripts look for the prefix.
 
@@ -640,6 +672,9 @@ def _selfcheck_mounts() -> None:
 
 for (_cls, _method), _names in _FIXED_PARAMETERS.items():
     _require_fixed_parameters(_cls, _method, _names)
+
+for (_cls, _method), _names in _POSITIONAL_PARAMETERS.items():
+    _require_positional_parameters(_cls, _method, _names)
 
 for _, _cls, _method, _make_wrapper in MOUNTS:
     if _make_wrapper is None:

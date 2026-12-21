@@ -61,7 +61,7 @@ from vllm.v1.metrics.stats import (
     PrefillStats,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 import vllm_ascend.patch.platform.patch_servingbench_diag as diag
@@ -1271,6 +1271,146 @@ def test_importing_the_patch_with_a_changed_table_stops_before_any_mount(monkeyp
         importlib.reload(diag)
     assert getattr(diag._SCHEDULER.update_from_output, diag._WRAP_MARK, False)
     assert diag._SCHEDULER.update_from_output.__wrapped__ is upstream
+
+
+def test_the_positional_reads_match_vllm_v0_35_0(monkeypatch):
+    # The other three hooks that read by position. Their upstream methods have
+    # optional parameters the hooks never read, so only the positions they
+    # read are compared; on this vLLM every one of them matches.
+    for (cls, method), names in diag._POSITIONAL_PARAMETERS.items():
+        diag._require_positional_parameters(cls, method, names)
+    assert sorted(f"{cls.__name__}.{method}" for cls, method in diag._POSITIONAL_PARAMETERS) == [
+        "OutputProcessor.process_outputs",
+        "Request.update_block_hashes",
+        "Scheduler._free_request",
+    ]
+
+    # With the three fixed tables every hook that reads by position is covered, and each is a mounted wrap.
+    mounted = {(cls, method) for _, cls, method, _ in diag.MOUNTS}
+    read_by_position = {*diag._FIXED_PARAMETERS, *diag._POSITIONAL_PARAMETERS}
+    assert sorted(f"{cls.__name__}.{method}" for cls, method in read_by_position) == [
+        "OutputProcessor._update_stats_from_finished",
+        "OutputProcessor.process_outputs",
+        "Request.update_block_hashes",
+        "Scheduler._free_request",
+        "Scheduler._set_kv_fetch_stage",
+        "Scheduler.update_from_output",
+    ]
+    assert read_by_position <= mounted
+
+    # The wrap of ``update_block_hashes`` reads ``self`` only: its table is empty, and a
+    # parameter upstream adds there is passed through, not a mismatch.
+    assert diag._POSITIONAL_PARAMETERS[(Request, "update_block_hashes")] == ()
+    monkeypatch.setattr(Request, "update_block_hashes", lambda self, block_size=None: None)
+    diag._require_positional_parameters(Request, "update_block_hashes", ())
+
+
+def _process_outputs_reordered(
+    self, engine_core_outputs, iteration_stats=None, engine_core_timestamp=None, weight_version=None
+):
+    return None
+
+
+def _process_outputs_appended(
+    self, engine_core_outputs, engine_core_timestamp=None, iteration_stats=None, weight_version=None, extra=None
+):
+    return None
+
+
+def _free_request_reordered(self, delay_free_blocks=False, request=None):
+    return None
+
+
+def _free_request_appended(self, request, delay_free_blocks=False, extra=None):
+    return None
+
+
+@pytest.mark.parametrize(
+    "cls, method, names, reordered, appended, expected",
+    [
+        (
+            OutputProcessor,
+            "process_outputs",
+            ("engine_core_outputs", "engine_core_timestamp"),
+            _process_outputs_reordered,
+            _process_outputs_appended,
+            r"OutputProcessor\.process_outputs has the parameters \(engine_core_outputs, iteration_stats=None, "
+            r"engine_core_timestamp=None, weight_version=None\) in this vLLM \([0-9][^)]*\), but its wrap reads "
+            r"\('engine_core_outputs', 'engine_core_timestamp'\) by position",
+        ),
+        (
+            diag._SCHEDULER,
+            "_free_request",
+            ("request",),
+            _free_request_reordered,
+            _free_request_appended,
+            r"Scheduler\._free_request has the parameters \(delay_free_blocks=False, request=None\) in this vLLM "
+            r"\([0-9][^)]*\), but its wrap reads \('request',\) by position",
+        ),
+    ],
+    ids=["process_outputs", "_free_request"],
+)
+def test_a_changed_upstream_positional_read_stops_the_start_up(
+    monkeypatch, cls, method, names, reordered, appended, expected
+):
+    # A parameter moved away from a position the hook reads stops the start-up.
+    monkeypatch.setattr(cls, method, reordered)
+    with pytest.raises(RuntimeError, match=expected):
+        diag._require_positional_parameters(cls, method, names)
+
+    # A parameter added after the positions the hook reads does not: the wrap still reads the same objects.
+    monkeypatch.setattr(cls, method, appended)
+    diag._require_positional_parameters(cls, method, names)
+
+
+@pytest.mark.parametrize(
+    "call, recorded",
+    [
+        (
+            lambda processor, state, stats: processor._update_stats_from_finished(state, FinishReason.LENGTH, stats),
+            True,
+        ),
+        (
+            lambda processor, state, stats: processor._update_stats_from_finished(
+                state, FinishReason.LENGTH, iteration_stats=stats
+            ),
+            True,
+        ),
+        (
+            lambda processor, state, stats: processor._update_stats_from_finished(
+                req_state=state, finish_reason=FinishReason.LENGTH, iteration_stats=stats
+            ),
+            False,
+        ),
+    ],
+    ids=["all positional", "third by keyword", "all by keyword"],
+)
+def test_finished_request_wrap_under_the_three_call_forms(caplog, call, recorded):
+    # vLLM v0.35.0 passes the three arguments by position. The third one by keyword still
+    # reaches the entry; with every argument by keyword the wrap finds no request, reports
+    # it once and skips this diagnosis. This is the behaviour of today, pinned as it is.
+    processor = OutputProcessor(None, collect_stats=True)
+    queue = _queue("id-14")
+    processor.add_request(_engine_request("id-14"), "prompt", queue=queue)
+    state = processor.request_states["id-14"]
+    stats = IterationStats()
+    # error_once logs each message once per process: start with an empty cache.
+    logger_module._print_error_once.cache_clear()
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        call(processor, state, stats)
+
+    assert len(stats.finished_requests) == 1  # the upstream ran in every form
+    reports = [record.getMessage() for record in caplog.records if "patch_servingbench_diag" in record.getMessage()]
+    if recorded:
+        assert list(stats._ascend_finished) == [0]
+        assert reports == []
+    else:
+        assert not hasattr(stats, "_ascend_finished")
+        assert reports == [
+            "patch_servingbench_diag: OutputProcessor._update_stats_from_finished failed (IndexError); "
+            "its diagnostics are skipped for this call."
+        ]
 
 
 def test_the_mount_inventory_logs_one_ok_line(caplog):
