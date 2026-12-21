@@ -24,6 +24,7 @@ not exist yet) and, for the stop-string path, a token-to-text tokenizer.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import subprocess
@@ -301,6 +302,15 @@ def test_patch_description_is_registered_with_the_other_patches():
     assert "AsyncLLM.add_request`" in block and "Scheduler.__init__`" in block
     assert platform.count("patch_servingbench_diag") == 1  # the import
     assert "import vllm_ascend.patch.platform.patch_servingbench_diag" in platform
+
+
+def test_mounting_again_leaves_every_wrap_as_it_is():
+    before = {(cls, method): getattr(cls, method) for _, cls, method, make in diag.MOUNTS if make is not None}
+
+    importlib.reload(diag)
+
+    after = {(cls, method): getattr(cls, method) for _, cls, method, make in diag.MOUNTS if make is not None}
+    assert after == before
 
 
 # ---------------------------------------------------------------------------
@@ -809,6 +819,42 @@ def test_stop_string_completed_request_has_no_engine_data_and_drops_the_late_car
     terminal = _terminal_output("id-9", {"v": 1})
     assert processor.process_outputs([terminal], time.time() + 12, IterationStats()).request_outputs == []
     assert terminal.kv_transfer_params is None
+
+
+def test_finished_request_without_stats_collection_gets_no_entry_and_reports_nothing(caplog):
+    # vLLM hands ``None`` as ``iteration_stats`` when it does not collect
+    # stats (``--disable-log-stats``). The finished-request wrap then records
+    # nothing, reports nothing and leaves the upstream return value as it is.
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = _queue("id-12")
+    processor.add_request(_engine_request("id-12"), "prompt", queue=queue)
+    state = processor.request_states["id-12"]
+    wrapped = OutputProcessor._update_stats_from_finished
+
+    assert wrapped(processor, state, FinishReason.LENGTH, None) == wrapped.__wrapped__(
+        processor, state, FinishReason.LENGTH, None
+    )
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        processor.process_outputs([_terminal_output("id-12", {"v": 1})], time.time() + 10, None)
+
+    assert _collect(queue).finished
+    assert [record for record in caplog.records if "patch_servingbench_diag" in record.getMessage()] == []
+
+
+def test_carrier_is_popped_when_the_timestamp_is_passed_by_keyword():
+    # vllm/v1/engine/llm_engine.py calls process_outputs with
+    # ``engine_core_timestamp`` as a keyword argument.
+    processor = OutputProcessor(None, collect_stats=True)
+    terminal = _terminal_output("id-13", {"v": 1})
+    queue = _queue("id-13")
+    processor.add_request(_engine_request("id-13"), "prompt", queue=queue)
+    last = IterationStats()
+
+    processor.process_outputs([terminal], engine_core_timestamp=100.0, iteration_stats=last)
+
+    assert terminal.kv_transfer_params is None
+    assert _collect(queue).kv_transfer_params is None
+    assert last._ascend_finished[0]["engine"] == {"v": 1}
 
 
 class _Renderer(BaseRenderer):
