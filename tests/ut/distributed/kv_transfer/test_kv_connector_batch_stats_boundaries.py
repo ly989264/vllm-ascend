@@ -198,7 +198,7 @@ def test_multi_connector_keeps_the_ascend_keys_one_level_down():
     payload = stats.to_dict()
     assert set(payload) == {MooncakeConnectorV2.__name__, "AscendStoreConnector"}
     assert not any(key.startswith(batch.ASCEND_KEY_PREFIX) for key in payload)
-    assert payload[MooncakeConnectorV2.__name__][SLOW]["slow_count"] == 2
+    assert payload[MooncakeConnectorV2.__name__][SLOW]["count"] == 2
     assert payload["AscendStoreConnector"][LOOKUP]["count"] == 2
     assert payload["AscendStoreConnector"][LOAD]["requests"] == 4
 
