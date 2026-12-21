@@ -8,8 +8,8 @@ carries a batch-level summary under ``_ascend_p2p_slow_batch`` (see
 duration, size and outcome. A bucket that took longer than
 ``SLOW_BATCH_THRESHOLD_MS`` or failed is a slow batch. The dict a consumer
 reads for the key describes the slow batches: ``count``, ``total_ms``,
-``max_ms`` and ``p90_ms`` (also repeated as ``slow_*``), ``slow_bytes`` and
-``slow_failed``; ``buckets`` and ``bucket_max_ms`` cover every bucket and
+``max_ms``, ``slow_p90_ms``, ``slow_bytes`` and ``slow_failed``; ``p90_ms``,
+``buckets`` and ``bucket_max_ms`` cover every kept bucket and
 ``threshold_ms`` is the slow threshold.
 """
 
@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
     merge_batch_stats,
     new_batch_stats,
     record_batch,
+    slow_batch_reduce_values,
     summarize_batch_stats,
 )
 
@@ -112,43 +113,32 @@ class MooncakeKVConnectorStats(KVConnectorStats):
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        reduced: dict[str, int | float] = {}
-        summary = summarize_batch_stats(P2P_SLOW_BATCH_KEY, self._slow_batches())
-        if summary["slow_count"]:
-            reduced = {
-                "Num slow transfer batches": summary["slow_count"],
-                "Slow batch max (ms)": summary["slow_max_ms"],
-                "Slow batch P90 (ms)": summary["slow_p90_ms"],
-            }
+        slow = slow_batch_reduce_values(self._slow_batches())
         if self.num_successful_transfers == 0:
-            reduced.update(
-                {
-                    "Num successful transfers": 0,
-                    "Num failed transfers": len(self.data["num_failed_transfers"]),
-                    "Avg xfer time (ms)": 0,
-                    "P90 xfer time (ms)": 0,
-                    "Avg MB per transfer": 0,
-                    "Throughput (MB/s)": 0,
-                }
-            )
-            return reduced
+            return {
+                **slow,
+                "Num successful transfers": 0,
+                "Num failed transfers": len(self.data["num_failed_transfers"]),
+                "Avg xfer time (ms)": 0,
+                "P90 xfer time (ms)": 0,
+                "Avg MB per transfer": 0,
+                "Throughput (MB/s)": 0,
+            }
 
         durations = np.asarray(self.data["transfer_duration"])
         megabytes = np.asarray(self.data["bytes_transferred"]) / 2**20
         total_duration = durations.sum()
         throughput = megabytes.sum() / total_duration if total_duration > 0 else 0
 
-        reduced.update(
-            {
-                "Num successful transfers": self.num_successful_transfers,
-                "Num failed transfers": len(self.data["num_failed_transfers"]),
-                "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
-                "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
-                "Avg MB per transfer": round(megabytes.mean(), 3),
-                "Throughput (MB/s)": round(float(throughput), 3),
-            }
-        )
-        return reduced
+        return {
+            **slow,
+            "Num successful transfers": self.num_successful_transfers,
+            "Num failed transfers": len(self.data["num_failed_transfers"]),
+            "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
+            "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
+            "Avg MB per transfer": round(megabytes.mean(), 3),
+            "Throughput (MB/s)": round(float(throughput), 3),
+        }
 
     @property
     def num_successful_transfers(self) -> int:

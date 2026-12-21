@@ -7,7 +7,6 @@ real code. The Prometheus metric classes are the light fakes the sibling
 ``ascend_store/test_metrics.py`` uses, so no series is registered.
 """
 
-import threading
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -86,7 +85,7 @@ def test_sample_cap_cuts_the_sample_list_but_no_count_or_sum():
 
     assert len(summary["samples"]) == batch.MAX_SAMPLES  # the newest ones
     assert summary["samples"][0] == [150.0 + (count - batch.MAX_SAMPLES) / 1000, MIB + count - batch.MAX_SAMPLES, 0]
-    assert summary["buckets"] == count and summary["count"] == summary["slow_count"] == count
+    assert summary["buckets"] == count and summary["count"] == count
     assert summary["total_ms"] == pytest.approx(sum(150.0 + index / 1000 for index in range(count)), abs=0.01)
     assert summary["slow_bytes"] == count * MIB + sum(range(count))
     assert summary["slow_failed"] == len(range(0, count, 3))
@@ -142,7 +141,6 @@ def test_slow_batch_max_stays_the_maximum_when_payloads_merge():
     summary = merged.to_dict()[SLOW]
     assert summary["count"] == 2 and summary["total_ms"] == 400.0
     assert summary["max_ms"] == 250.0
-    assert summary["slow_max_ms"] == 250.0
     assert merged.reduce()["Slow batch max (ms)"] == 250.0
 
 
@@ -153,12 +151,48 @@ def test_slow_batch_summary_counts_max_and_percentile():
     summary = payload[SLOW]
     assert summary["buckets"] == 4 and summary["bucket_max_ms"] == 300.0
     assert summary["threshold_ms"] == 100.0
-    assert summary["count"] == 2 and summary["slow_count"] == 2
-    assert summary["slow_max_ms"] == 300.0 and summary["slow_p90_ms"] == 300.0
-    assert summary["slow_total_ms"] == 450.0 and summary["slow_bytes"] == 12 * MIB
+    assert summary["count"] == 2 and summary["total_ms"] == 450.0
+    assert summary["max_ms"] == 300.0 and summary["slow_p90_ms"] == 300.0
+    assert summary["slow_bytes"] == 12 * MIB
     assert summary["slow_failed"] == 1
     # The raw observations travel along, so a later merge stays exact.
     assert summary["samples"] == [[20.0, MIB, 0], [150.0, 4 * MIB, 0], [90.0, 2 * MIB, 0], [300.0, 8 * MIB, 1]]
+
+
+def test_slow_p90_is_that_of_the_slow_buckets_and_p90_that_of_every_kept_bucket():
+    stats = MooncakeKVConnectorStats()
+    for elapsed_ms in (20, 30, 40, 50, 60, 70, 80, 90, 100, 300):
+        stats.record_bucket_transfer(float(elapsed_ms), MIB, failed=False)
+    summary = stats.to_dict()[SLOW]
+
+    # ``slow_p90_ms`` is not a second name of ``p90_ms``: the default logger's
+    # "Slow batch P90 (ms)" is the percentile of the slow buckets only.
+    assert summary["p90_ms"] == 100.0 and summary["slow_p90_ms"] == 300.0
+    assert stats.reduce()["Slow batch P90 (ms)"] == 300.0
+
+
+def _numeric_leaves(node, prefix=""):
+    """The paths of the numeric leaves of ``node``, as the ledger plugin exports them."""
+    if isinstance(node, dict):
+        children = [_numeric_leaves(value, f"{prefix}.{key}" if prefix else key) for key, value in node.items()]
+        return set().union(*children)
+    return {prefix} if isinstance(node, (int, float)) and not isinstance(node, bool) else set()
+
+
+def test_exported_leaf_names_of_the_ascend_keys():
+    """Every numeric leaf of an ``_ascend_`` key is exported under its path; these are all of them."""
+    payload = {**_mooncake_with_buckets().to_dict(), **_lookup_stats().to_dict()}
+
+    leaves = {
+        leaf for key, value in payload.items() if key.startswith("_ascend_") for leaf in _numeric_leaves(value, key)
+    }
+    assert leaves == {
+        *(f"{SLOW}.{name}" for name in ("buckets", "bucket_max_ms", "slow_bytes", "slow_failed", "threshold_ms")),
+        *(f"{name}.{leaf}" for name in (SLOW, LOOKUP, LOAD) for leaf in ("count", "total_ms", "max_ms", "p90_ms")),
+        f"{SLOW}.slow_p90_ms",
+        *(f"{LOOKUP}.{name}" for name in ("lookups", "lookup_max_ms")),
+        f"{LOAD}.requests",
+    }
 
 
 def test_mooncake_stats_with_only_slow_batches_are_not_empty_and_serialize():
@@ -168,7 +202,7 @@ def test_mooncake_stats_with_only_slow_batches_are_not_empty_and_serialize():
 
     assert stats.is_empty() is False
     restored = ForkingPickler.loads(ForkingPickler.dumps(stats))
-    assert restored.to_dict()[SLOW]["slow_count"] == 2
+    assert restored.to_dict()[SLOW]["count"] == 2
     assert MooncakeKVConnectorStats().is_empty() is True
     assert SLOW not in MooncakeKVConnectorStats().to_dict()
 
@@ -180,7 +214,7 @@ def test_mooncake_payload_with_only_the_ascend_key_passes_the_default_loggers():
     kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
 
     # A plugin runs before the default loggers and reads the key from the payload.
-    assert payload[SLOW]["slow_count"] == 2
+    assert payload[SLOW]["count"] == 2
 
     # The default logging stat logger rebuilds the stats from the payload.
     logging_stats = KVConnectorLogging(kv_transfer_config)
@@ -200,7 +234,7 @@ def test_mooncake_aggregate_merges_a_counterpart_without_ascend_keys():
 
     merged = worker.aggregate(scheduler_side)
 
-    assert merged.to_dict()[SLOW]["slow_count"] == 2
+    assert merged.to_dict()[SLOW]["count"] == 2
     assert merged.num_successful_transfers == 1
     # The other way round: plain stats absorb a payload that carries the key.
     plain = MooncakeKVConnectorStats()
@@ -215,20 +249,31 @@ def test_mooncake_clone_and_reset_keeps_the_summary_with_the_clone():
 
     snapshot = worker.clone_and_reset()
 
-    assert snapshot.to_dict()[SLOW]["slow_count"] == 2
+    assert snapshot.to_dict()[SLOW]["count"] == 2
     assert worker.is_empty() is True
     assert SLOW not in worker.to_dict()
 
 
 def test_mooncake_reduce_reports_slow_batches_only_when_there_are():
+    upstream = {
+        "Num successful transfers",
+        "Num failed transfers",
+        "Avg xfer time (ms)",
+        "P90 xfer time (ms)",
+        "Avg MB per transfer",
+        "Throughput (MB/s)",
+    }
     quiet = MooncakeKVConnectorStats()
     quiet.record_transfer(0.5, 1024)
     assert "Num slow transfer batches" not in quiet.reduce()
+    assert set(quiet.reduce()) == upstream  # the upstream series, unchanged
 
     busy = _mooncake_with_buckets()
     reduced = busy.reduce()
     assert reduced["Num slow transfer batches"] == 2
     assert reduced["Slow batch max (ms)"] == 300.0 and reduced["Slow batch P90 (ms)"] == 300.0
+    assert list(reduced)[:3] == ["Num slow transfer batches", "Slow batch max (ms)", "Slow batch P90 (ms)"]
+    assert set(reduced) == upstream | set(list(reduced)[:3])
 
 
 def test_pull_worker_records_each_transfer_bucket():
@@ -371,12 +416,14 @@ def test_store_aggregate_keeps_ascend_keys_when_the_counterpart_has_none():
 
 
 def _bare_store_connector(worker_role: bool):
+    """The connector as ``__init__`` sets it up for a synchronous pool, without the pool objects."""
     connector = AscendStoreConnector.__new__(AscendStoreConnector)
     connector.connector_worker = None
-    connector._batch_stats_lock = threading.Lock()
-    connector._lookup_interval = [0.0, 0, 0.0]
-    connector._scheduler_batch_stats = None if worker_role else AscendStoreKVConnectorStats()
-    connector._load_batch_stats = AscendStoreKVConnectorStats() if worker_role else None
+    connector._pool_batch_stats = batch.SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    if worker_role:
+        connector._pool_batch_stats.time_loads()
+    else:
+        connector._pool_batch_stats.time_lookups()
     return connector
 
 
@@ -424,10 +471,43 @@ def test_store_connector_times_sync_pool_loads_per_step():
     assert connector.get_kv_connector_stats() is None
 
 
-def test_store_connector_without_sync_pool_records_no_batch_stats():
+@pytest.mark.parametrize("as_init_leaves_it", [False, True])
+def test_store_connector_without_sync_pool_records_no_batch_stats(as_init_leaves_it):
     connector = _bare_store_connector(worker_role=False)
-    connector._scheduler_batch_stats = None  # asynchronous pool: not timed
+    if as_init_leaves_it:
+        # An asynchronous pool: ``__init__`` leaves both sides off.
+        connector._pool_batch_stats = batch.SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    else:
+        # A shell that never ran ``__init__``: nothing is switched on either.
+        del connector._pool_batch_stats
     connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lambda request, computed: (7, True))
 
     assert connector.get_num_new_matched_tokens("req", 0) == (7, True)
     assert connector.get_kv_connector_stats() is None
+
+
+def test_store_connector_counts_a_failing_lookup_or_load_and_lets_the_error_through():
+    connector = _bare_store_connector(worker_role=False)
+
+    def failing_lookup(request, computed):
+        raise LookupError("pool down")
+
+    connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=failing_lookup)
+    with patch("time.perf_counter", side_effect=[1.0, 1.02]), pytest.raises(LookupError, match="pool down"):
+        connector.get_num_new_matched_tokens("req", 0)
+    assert connector.get_kv_connector_stats().to_dict()[LOOKUP]["count"] == 1
+
+    worker = _bare_store_connector(worker_role=True)
+    worker.connector_worker = SimpleNamespace(
+        start_load_kv=MagicMock(side_effect=OSError("pool down")), get_stats=lambda: None
+    )
+    worker._get_connector_metadata = lambda: SimpleNamespace(
+        requests=[
+            SimpleNamespace(
+                req_id="a", load_spec=SimpleNamespace(can_load=True, vllm_cached_tokens=0, kvpool_cached_tokens=0)
+            )
+        ]
+    )
+    with patch("time.perf_counter", side_effect=[1.0, 1.02]), pytest.raises(OSError, match="pool down"):
+        worker.start_load_kv(None)
+    assert worker.get_kv_connector_stats().to_dict()[LOAD]["count"] == 1
