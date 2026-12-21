@@ -7,6 +7,7 @@ real code. The Prometheus metric classes are the light fakes the sibling
 ``ascend_store/test_metrics.py`` uses, so no series is registered.
 """
 
+import logging
 import threading
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
@@ -281,6 +282,23 @@ def test_pull_worker_records_each_transfer_bucket():
     assert summary["count"] == 2 and summary["slow_failed"] == 1
     assert summary["max_ms"] == 250.0 and summary["slow_bytes"] == 2 * 3 * 4096
     assert pull_worker.MooncakePullConnectorWorker.get_kv_connector_stats(worker) is None
+
+
+def test_pull_worker_without_the_receiving_thread_attribute_reports_it_once(caplog):
+    worker = pull_worker.MooncakePullConnectorWorker.__new__(pull_worker.MooncakePullConnectorWorker)
+    worker.xfer_stats = MooncakeKVConnectorStats()
+
+    # A build that renamed the attribute: no AttributeError from the statistics interval, one error line.
+    with caplog.at_level(logging.ERROR, logger="vllm"):
+        for _ in range(3):
+            assert pull_worker.MooncakePullConnectorWorker.get_kv_connector_stats(worker) is None
+
+    assert [
+        record.getMessage() for record in caplog.records if "item=mooncake.receiving_thread" in record.getMessage()
+    ] == [
+        "ascend_diag_selfcheck item=mooncake.receiving_thread result=missing: MooncakePullConnectorWorker has no "
+        "_recving_thread in this build; the transfer buckets of its receiving thread are not reported"
+    ]
 
 
 def test_pool_lookup_and_load_summaries():
