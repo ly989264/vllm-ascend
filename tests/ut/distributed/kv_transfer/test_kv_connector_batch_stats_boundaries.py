@@ -79,33 +79,56 @@ def _created_under(tree: ast.AST, attribute: str, guard: str) -> bool:
     return bool(created) and created == guarded
 
 
+def _called_under(tree: ast.AST, method: str, guard: str) -> bool:
+    """Whether every call ``self._pool_batch_stats.<method>()`` of ``tree``
+    lies in the body of an ``if`` whose test names ``guard``."""
+    guarded = set()
+
+    def calls(node: ast.AST):
+        return {
+            id(inner)
+            for inner in ast.walk(node)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == method
+            and ast.unparse(inner.func.value) == "self._pool_batch_stats"
+        }
+
+    called = calls(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and guard in ast.unparse(node.test):
+            guarded |= calls(ast.Module(body=node.body, type_ignores=[]))
+    return bool(called) and called == guarded
+
+
 def test_sync_pool_follows_load_async_in_both_store_connectors():
     """``AscendStoreConnector.__init__``: ``_sync_pool`` is false with
-    ``kv_connector_extra_config.load_async=true``, and the two stat objects
-    are made under ``if self._sync_pool`` only. The CANN variant reads the
-    flag off its pool objects and guards the same way."""
+    ``kv_connector_extra_config.load_async=true``. The stat object is made
+    unconditionally; it is armed under ``if self._sync_pool`` only, so with
+    an asynchronous pool neither ``time_lookups()`` nor ``time_loads()`` is
+    called and no pooled key is timed. The CANN variant reads the flag off
+    its pool objects and guards the same way."""
     source = textwrap.dedent(inspect.getsource(StoreConnector.__init__))
     tree = ast.parse(source)
     assert 'self._sync_pool = not extra_config.get("load_async", False)' in source
-    for attribute in ("_scheduler_batch_stats", "_load_batch_stats"):
-        assert _created_under(tree, attribute, "_sync_pool")
+    for method in ("time_lookups", "time_loads"):
+        assert _called_under(tree, method, "_sync_pool")
 
     source = textwrap.dedent(inspect.getsource(CannStoreConnector.__init__))
     assert "self._sync_pool = not pool.load_async" in source
-    for attribute in ("_scheduler_batch_stats", "_load_batch_stats"):
-        assert _created_under(ast.parse(source), attribute, "_sync_pool")
+    for method in ("time_lookups", "time_loads"):
+        assert _called_under(ast.parse(source), method, "_sync_pool")
 
 
 def _async_store_connector(worker_role: bool):
     """The connector as ``__init__`` sets it up for ``load_async=true``, without
-    the pool objects: no synchronous pool, so no stat object either."""
+    the pool objects: no synchronous pool, so the stat object stays unarmed."""
     connector = StoreConnector.__new__(StoreConnector)
     connector.connector_worker = None
     connector._sync_pool = False
     connector._batch_stats_lock = threading.Lock()
     connector._lookup_interval = [0.0, 0, 0.0]
-    connector._scheduler_batch_stats = None
-    connector._load_batch_stats = None
+    connector._pool_batch_stats = batch.SyncPoolBatchStats(AscendStoreKVConnectorStats)
     return connector
 
 
