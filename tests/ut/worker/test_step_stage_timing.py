@@ -857,3 +857,90 @@ def test_stage_histogram_records_each_timed_stage_at_detail_level(monkeypatch):
     recorder.observed.clear()
     record_step_stage_handler([1, 1, 1, 1, 1])
     assert recorder.observed == []
+
+
+# ---- start-up self-checks of the step timing ---------------------------------------------------------------
+
+
+def _selfcheck_messages(caplog, item):
+    return [record.getMessage() for record in caplog.records if f"item={item}" in record.getMessage()]
+
+
+def test_ring_warns_once_when_its_first_steps_carry_no_timing(caplog):
+    ring = _ring()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        for _ in range(st._EMPTY_READS_BEFORE_WARNING + 2):
+            ring.begin_step()  # a real step whose boundaries were never marked
+            assert ring.read(ring.take_step()) == [None] * 5
+
+    assert _selfcheck_messages(caplog, "step.first_steps") == [st._EMPTY_READS_WARNING % st._EMPTY_READS_BEFORE_WARNING]
+    assert ring.enabled is True  # a report, never a trip
+
+
+def test_ring_does_not_warn_once_a_read_carries_a_timing(caplog):
+    ring = _ring()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        for _ in range(st._EMPTY_READS_BEFORE_WARNING - 1):
+            ring.begin_step()
+            ring.read(ring.take_step())
+        step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0], with_draft=False)
+        _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+        assert ring.read(step)[:4] == pytest.approx([100, 5000, 200, 300], abs=1)
+        for _ in range(st._EMPTY_READS_BEFORE_WARNING):
+            ring.begin_step()
+            ring.read(ring.take_step())
+
+    assert _selfcheck_messages(caplog, "step.first_steps") == []
+
+
+def _runner_that_can_build_its_ring(monkeypatch):
+    from vllm_ascend.worker.v2 import model_runner
+
+    monkeypatch.setattr(model_runner, "make_step_timing", lambda **kwargs: _ring(on_read=kwargs.get("on_read")))
+    monkeypatch.setattr(model_runner, "is_step_timing_rank", lambda: True)
+    return model_runner, _make_runner(ring=None)
+
+
+def test_building_the_ring_probes_the_publishers_at_startup(monkeypatch, caplog):
+    model_runner, runner = _runner_that_can_build_its_ring(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        assert NPUModelRunner._create_step_timing(runner).enabled is True
+    assert _selfcheck_messages(caplog, "step.publishers") == []
+
+    # A publisher this build no longer has is reported when the ring is built, not with the first step.
+    missing = ("no.such.publisher", "record_nothing", "the nothing")
+    monkeypatch.setattr(model_runner, "_STEP_TIMING_PUBLISHERS", (*model_runner._STEP_TIMING_PUBLISHERS, missing))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        assert NPUModelRunner._create_step_timing(runner).enabled is True
+    assert _selfcheck_messages(caplog, "step.publishers") == [
+        "ascend_diag_selfcheck item=step.publishers result=missing: no.such.publisher.record_nothing cannot be "
+        "imported in this build; the step timing will not reach the nothing"
+    ]
+
+
+def test_a_switch_the_config_dropped_is_reported_at_startup(monkeypatch, caplog):
+    _, runner = _runner_that_can_build_its_ring(monkeypatch)
+
+    def build(typed, written):
+        runner.ascend_config = typed
+        runner.vllm_config.additional_config = written
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="vllm"):
+            NPUModelRunner._create_step_timing(runner)
+        return _selfcheck_messages(caplog, "step.switch")
+
+    # The user switched the timing off, but the typed config the runner reads has no such field.
+    assert build(SimpleNamespace(), {"enable_step_stage_timing": False}) == [
+        "ascend_diag_selfcheck item=step.switch result=ignored: additional_config sets "
+        "enable_step_stage_timing=False but the model runner reads None; the config of this build drops the "
+        "switch and the step timing stays at its default"
+    ]
+    assert build(SimpleNamespace(enable_step_stage_timing=True), {"enable_step_stage_timing": "false"}) != []
+    # The typed config carries the written value, in either direction and with the lax bool rules.
+    assert build(SimpleNamespace(enable_step_stage_timing=False), {"enable_step_stage_timing": "false"}) == []
+    assert build(SimpleNamespace(enable_step_stage_timing=True), {"enable_step_stage_timing": 1}) == []
+    # A value AscendConfig rejects fails the start-up itself; nothing is added here.
+    assert build(SimpleNamespace(), {"enable_step_stage_timing": "maybe"}) == []
+    assert build(SimpleNamespace(), {"another_key": True}) == []
