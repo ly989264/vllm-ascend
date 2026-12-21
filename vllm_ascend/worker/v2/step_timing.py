@@ -113,20 +113,18 @@ class AscendModelRunnerOutput(ModelRunnerOutput):
         return cls(**base, ascend_step_us=ascend_step_us)
 
 
+@dataclass(slots=True)
 class _StepEvents:
     """The event set of one step and the boundaries recorded on it."""
 
-    __slots__ = ("events", "marks", "tag", "draft_reported", "draft_us")
-
-    def __init__(self, events: list[Any], tag: Any = None) -> None:
-        self.events = events
-        self.marks = 0
-        # Identifies the step for consumers of the durations (the trace).
-        self.tag = tag
-        # The step's own draft duration, once a read returned it: the same
-        # draft event is never reported twice.
-        self.draft_reported = False
-        self.draft_us: int | None = None
+    events: list[Any]
+    # Identifies the step for consumers of the durations (the trace).
+    tag: Any = None
+    marks: int = 0
+    # The step's own draft duration, once a read returned it: the same
+    # draft event is never reported twice.
+    draft_reported: bool = False
+    draft_us: int | None = None
 
 
 class StepStageEventRing:
@@ -143,7 +141,6 @@ class StepStageEventRing:
     ) -> None:
         self.enabled = new_event is not None and current_stream is not None and capturing is not None
         self.tripped: str | None = None
-        self._warned: set[str] = set()
         self._new_event = new_event
         self._current_stream = current_stream
         self._capturing = capturing
@@ -302,16 +299,6 @@ class StepStageEventRing:
             return None
         return int(round(ms * 1000))
 
-    def warn_once(self, where: str, exc: Exception) -> None:
-        """Report a condition that leaves part of a step untimed; logged once per ``where``."""
-        if where not in self._warned:
-            self._warned.add(where)
-            logger.warning(
-                "Ascend step stage timing cannot time every stage (%s: %s); the affected stages stay untimed.",
-                where,
-                exc,
-            )
-
     def trip(self, where: str, exc: Exception) -> None:
         """Switch the timing off for this process; the first error is logged once."""
         self.enabled = False
@@ -437,8 +424,12 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
         model_state._ascend_step_timing_bound = True
     except Exception as exc:
         # Without this boundary lm_head and sampling stay None; the other
-        # stages are still timed.
-        ring.warn_once("logits_boundary", exc)
+        # stages are still timed. The same error is logged once.
+        logger.warning_once(
+            "Ascend step stage timing cannot time every stage (%s: %s); the affected stages stay untimed.",
+            "logits_boundary",
+            f"{type(exc).__name__}: {exc}",
+        )
 
 
 def is_step_timing_rank() -> bool:
