@@ -123,7 +123,7 @@ def _make_hooked(before: Any = None, after: Any = None) -> Any:
     """Wrap a method with diagnostics hooks and isolate their failures.
 
     ``before(self, state, args, kwargs)`` runs before the original and
-    ``after(self, state, args, result)`` after it; both get the same ``state``
+    ``after(self, state, args, kwargs, result)`` after it; both get the same ``state``
     dict. A failing hook is reported once and skipped. The original is always
     called with the same arguments; a non-None return of ``after`` replaces
     its return value.
@@ -141,7 +141,7 @@ def _make_hooked(before: Any = None, after: Any = None) -> Any:
             result = original(self, *args, **kwargs)
             try:
                 if after is not None:
-                    replaced = after(self, state, args, result)
+                    replaced = after(self, state, args, kwargs, result)
                     if replaced is not None:
                         result = replaced
             except Exception as exc:
@@ -318,7 +318,7 @@ def _snap_diag(self: Any, state: dict[str, Any], args: Any, kwargs: Any) -> None
     state["diag"] = _build_diag(args[0])
 
 
-def _attach_snap(self: Any, state: dict[str, Any], args: Any, result: Any) -> Any:
+def _attach_snap(self: Any, state: dict[str, Any], args: Any, kwargs: Any, result: Any) -> Any:
     diag = state.get("diag")
     if diag is None:
         return None
@@ -401,7 +401,7 @@ def _note_submit(self: Any, state: dict[str, Any], args: Any, kwargs: Any) -> No
     state["submit_end_ts"] = time.monotonic()
 
 
-def _store_frontend(self: Any, state: dict[str, Any], args: Any, result: Any) -> None:
+def _store_frontend(self: Any, state: dict[str, Any], args: Any, kwargs: Any, result: Any) -> None:
     req_state = self.request_states.get(args[0].request_id)
     if req_state is None:
         return
@@ -413,10 +413,11 @@ def _store_frontend(self: Any, state: dict[str, Any], args: Any, result: Any) ->
         sidecar["tokenizer_time"] = handoff[1]
 
 
-def _note_finished(self: Any, state: dict[str, Any], args: Any, result: Any) -> None:
+def _note_finished(self: Any, state: dict[str, Any], args: Any, kwargs: Any, result: Any) -> None:
     # vLLM passes ``iteration_stats=None`` when it does not collect stats (``--disable-log-stats``).
-    if args[2] is not None:
-        _record_finished(args[0], args[2])
+    iteration_stats = args[2] if len(args) > 2 else kwargs.get("iteration_stats")
+    if iteration_stats is not None:
+        _record_finished(args[0], iteration_stats)
 
 
 def _unwrap(self: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> None:
@@ -513,10 +514,10 @@ MOUNTS = (
     ("F", KVCacheManager, "get_computed_blocks", _make_timed(1, reentrant=True)),
     ("F", KVCacheManager, "get_computed_blocks_for_connector", _make_timed(1, reentrant=True)),
     ("F", KVCacheManager, "allocate_slots", _make_timed(2)),
-    ("F", _SCHEDULER, "__init__", _make_hooked(after=lambda s, st, a, r: _bind_timed_schedule(s))),
+    ("F", _SCHEDULER, "__init__", _make_hooked(after=lambda s, st, a, k, r: _bind_timed_schedule(s))),
     ("F", _SCHEDULER, "schedule", None),
     ("F", _SCHEDULER, "update_from_output", _make_hooked(before=lambda s, st, a, k: _accumulate_step(s, a[1]))),
-    ("G", _SCHEDULER, "_set_kv_fetch_stage", _make_hooked(after=lambda s, st, a, r: _settle_kv_fetch(a[0], a[1]))),
+    ("G", _SCHEDULER, "_set_kv_fetch_stage", _make_hooked(after=lambda s, st, a, k, r: _settle_kv_fetch(a[0], a[1]))),
     ("H", _SCHEDULER, "_free_request", _make_hooked(before=_snap_diag, after=_attach_snap)),
     ("H", OutputProcessor, "process_outputs", _make_hooked(before=_note_outputs)),
 )
