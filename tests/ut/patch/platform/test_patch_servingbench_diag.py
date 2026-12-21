@@ -1136,3 +1136,178 @@ def test_default_scheduler_classes_are_covered_in_a_fresh_process(async_scheduli
         "diag": THREE_STEP_CARRIER,
     }
     assert all(isinstance(value, int) and value >= 0 for value in sched)
+
+
+# ---------------------------------------------------------------------------
+# Start-up self-checks: the fixed parameter tables, the mount inventory, the first steps
+# ---------------------------------------------------------------------------
+
+
+def test_the_fixed_parameter_tables_match_vllm_v0_35_0():
+    # The three wraps that name their parameters are checked against the upstream
+    # method before mounting; on this vLLM every table matches.
+    for (cls, method), names in diag._FIXED_PARAMETERS.items():
+        diag._require_fixed_parameters(cls, method, names)
+    assert sorted(f"{cls.__name__}.{method}" for cls, method in diag._FIXED_PARAMETERS) == [
+        "OutputProcessor._update_stats_from_finished",
+        "Scheduler._set_kv_fetch_stage",
+        "Scheduler.update_from_output",
+    ]
+    # The other wraps forward their arguments and are not part of the check.
+    assert len({(cls, method) for _, cls, method, _ in diag.MOUNTS}) - len(diag._FIXED_PARAMETERS) == 12
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        lambda original: (
+            lambda self, req_state, finish_reason, iteration_stats, extra=None: original(
+                self, req_state, finish_reason, iteration_stats
+            )
+        ),
+        lambda original: (
+            lambda self, state, finish_reason, iteration_stats: original(self, state, finish_reason, iteration_stats)
+        ),
+        lambda original: (
+            lambda self, req_state, finish_reason, iteration_stats=None: original(
+                self, req_state, finish_reason, iteration_stats
+            )
+        ),
+    ],
+    ids=["added parameter", "renamed parameter", "default added"],
+)
+def test_a_changed_upstream_parameter_table_stops_the_start_up(monkeypatch, changed):
+    upstream = OutputProcessor._update_stats_from_finished.__wrapped__
+    monkeypatch.setattr(OutputProcessor, "_update_stats_from_finished", changed(upstream))
+
+    with pytest.raises(
+        RuntimeError, match=r"OutputProcessor\._update_stats_from_finished has the parameters .*wrap is written for"
+    ):
+        diag._require_fixed_parameters(
+            OutputProcessor, "_update_stats_from_finished", ("req_state", "finish_reason", "iteration_stats")
+        )
+
+    # A wrap of another patch in between, made with functools.wraps, still reports the upstream table.
+    import functools
+
+    @functools.wraps(upstream)
+    def wrapped_by_another_patch(self, req_state, finish_reason, iteration_stats):
+        return upstream(self, req_state, finish_reason, iteration_stats)
+
+    monkeypatch.setattr(OutputProcessor, "_update_stats_from_finished", wrapped_by_another_patch)
+    diag._require_fixed_parameters(
+        OutputProcessor, "_update_stats_from_finished", ("req_state", "finish_reason", "iteration_stats")
+    )
+
+
+def test_importing_the_patch_with_a_changed_table_stops_before_any_mount(monkeypatch):
+    import importlib
+
+    upstream = diag._SCHEDULER.__dict__["update_from_output"].__wrapped__
+    monkeypatch.setattr(
+        diag._SCHEDULER,
+        "update_from_output",
+        lambda self, scheduler_output, model_runner_output, extra=None: None,
+    )
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match=r"Scheduler\.update_from_output has the parameters "
+            r"\(scheduler_output, model_runner_output, extra=None\) in this vLLM "
+            r"\([0-9][^)]*\), but its wrap is written for "
+            r"\('scheduler_output', 'model_runner_output'\)",
+        ):
+            importlib.reload(diag)
+        # The wraps of the earlier import stay in place: the failed import stopped before its own.
+        assert getattr(OutputProcessor.add_request, diag._WRAP_MARK, False)
+    finally:
+        monkeypatch.setattr(diag._SCHEDULER, "update_from_output", upstream)
+        importlib.reload(diag)
+    assert getattr(diag._SCHEDULER.update_from_output, diag._WRAP_MARK, False)
+    assert diag._SCHEDULER.update_from_output.__wrapped__ is upstream
+
+
+def test_the_mount_inventory_logs_one_ok_line(caplog):
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        diag._selfcheck_mounts()
+
+    records = [record.getMessage() for record in caplog.records if "item=patch.mounts" in record.getMessage()]
+    # 14 class attributes carry the mark; ``schedule`` is bound on instances and is not counted.
+    assert records == ["ascend_diag_selfcheck item=patch.mounts result=ok mounted=14 expected=14"]
+
+
+def test_the_mount_inventory_names_the_missing_wraps(monkeypatch, caplog):
+    class _Unwrapped:
+        def add_request(self, request, prompt, parent_req=None, request_index=0, queue=None):
+            return None
+
+    # What MOUNTS looks like when BaseRenderer could not be imported, plus one row that is not mounted.
+    rows = tuple(
+        (group, None if cls is diag.BaseRenderer else cls, method, make_wrapper)
+        for group, cls, method, make_wrapper in diag.MOUNTS
+    ) + (("B", _Unwrapped, "add_request", diag._make_add_request),)
+    monkeypatch.setattr(diag, "MOUNTS", rows)
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        diag._selfcheck_mounts()
+
+    records = [record for record in caplog.records if "item=patch.mounts" in record.getMessage()]
+    assert len(records) == 1 and records[0].levelno == logging.ERROR
+    assert records[0].getMessage() == (
+        "ascend_diag_selfcheck item=patch.mounts result=missing mounted=12 expected=15 "
+        "missing=BaseRenderer.render_chat_async,BaseRenderer.render_cmpl_async,_Unwrapped.add_request"
+    )
+
+
+def _run_first_steps(scheduler, count, additional_config):
+    """Finish ``count`` one-step requests whose first step carries no timing."""
+    scheduler.vllm_config.additional_config = additional_config
+    for request_id in range(1, count + 1):
+        scheduler.add_request(create_request(request_id=request_id, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE))
+        _step(scheduler, None)
+
+
+def _first_step_warnings(caplog):
+    return [record.getMessage() for record in caplog.records if "item=patch.first_steps" in record.getMessage()]
+
+
+def test_engine_warns_once_when_its_first_steps_carry_no_timing(caplog):
+    scheduler = _make_scheduler(diag._SCHEDULER)
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS + 3, {})
+
+    assert _first_step_warnings(caplog) == [diag._EMPTY_FIRST_WARNING % diag._EMPTY_FIRST_STEPS]
+
+
+def test_engine_does_not_warn_when_a_step_is_timed_or_the_timing_is_off(caplog):
+    scheduler = _make_scheduler(diag._SCHEDULER)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        # A timed first step among the first steps ends the check for this engine.
+        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS - 1, {})
+        scheduler.add_request(create_request(request_id=99, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE))
+        _step(scheduler, [1, 2, 3, 4, None])
+        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS, {})
+        # The switch is read with the lax bool rules of AscendConfig; off means no warning.
+        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS, {"enable_step_stage_timing": "false"})
+
+    assert _first_step_warnings(caplog) == []
+    assert scheduler._ascend_empty_first == -1
+
+
+def test_first_step_check_reads_the_switch_from_the_scheduler_config(caplog):
+    # A scheduler stand-in without a config, or with a value the start-up rejects: timing expected.
+    stand_in = SimpleNamespace()
+    empty = dict.fromkeys(STAGES)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        diag._note_first_step(stand_in, empty)
+        diag._note_first_step(stand_in, empty)
+        invalid = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"enable_step_stage_timing": "maybe"}))
+        for _ in range(diag._EMPTY_FIRST_STEPS):
+            diag._note_first_step(invalid, empty)
+        off = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"enable_step_stage_timing": 0}))
+        for _ in range(diag._EMPTY_FIRST_STEPS):
+            diag._note_first_step(off, empty)
+    assert stand_in._ascend_empty_first == 2 and not hasattr(off, "_ascend_empty_first")
+    assert _first_step_warnings(caplog) == [diag._EMPTY_FIRST_WARNING % diag._EMPTY_FIRST_STEPS]
+    # A failure inside the check never reaches the request.
+    diag._note_first_step(object(), empty)
