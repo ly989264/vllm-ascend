@@ -1190,8 +1190,8 @@ def test_default_scheduler_classes_are_covered_in_a_fresh_process(async_scheduli
 
 
 def test_the_fixed_parameter_tables_match_vllm_v0_35_0():
-    # The three wraps that name their parameters are checked against the upstream
-    # method before mounting; on this vLLM every table matches.
+    # The three wraps whose hooks read fixed positions, one also by keyword, are
+    # checked against the upstream method before mounting; on this vLLM every table matches.
     for (cls, method), names in diag._FIXED_PARAMETERS.items():
         diag._require_fixed_parameters(cls, method, names)
     assert sorted(f"{cls.__name__}.{method}" for cls, method in diag._FIXED_PARAMETERS) == [
@@ -1199,7 +1199,8 @@ def test_the_fixed_parameter_tables_match_vllm_v0_35_0():
         "Scheduler._set_kv_fetch_stage",
         "Scheduler.update_from_output",
     ]
-    # The other wraps forward their arguments and are not part of the check.
+    # The other twelve method targets are not in this table; three of them are in
+    # _POSITIONAL_PARAMETERS.
     assert len({(cls, method) for _, cls, method, _ in diag.MOUNTS}) - len(diag._FIXED_PARAMETERS) == 12
 
 
@@ -1274,7 +1275,7 @@ def test_importing_the_patch_with_a_changed_table_stops_before_any_mount(monkeyp
 
 
 def test_the_positional_reads_match_vllm_v0_35_0(monkeypatch):
-    # The other three hooks that read by position. Their upstream methods have
+    # Three more hooks read by position. Their upstream methods have
     # optional parameters the hooks never read, so only the positions they
     # read are compared; on this vLLM every one of them matches.
     for (cls, method), names in diag._POSITIONAL_PARAMETERS.items():
@@ -1285,7 +1286,9 @@ def test_the_positional_reads_match_vllm_v0_35_0(monkeypatch):
         "Scheduler._free_request",
     ]
 
-    # With the three fixed tables every hook that reads by position is covered, and each is a mounted wrap.
+    # The six hooks of the two tables are all mounted wraps. The check is not
+    # exhaustive: seven other wraps read a leading argument by position and are
+    # not listed (ruling in issue 42, comment 7903152008).
     mounted = {(cls, method) for _, cls, method, _ in diag.MOUNTS}
     read_by_position = {*diag._FIXED_PARAMETERS, *diag._POSITIONAL_PARAMETERS}
     assert sorted(f"{cls.__name__}.{method}" for cls, method in read_by_position) == [

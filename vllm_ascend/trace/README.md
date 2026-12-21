@@ -89,6 +89,13 @@ MooncakeHybrid KV transfer worker.
 If a target module, class, or function is not available in the current runtime,
 the target is skipped with a warning and service startup continues.
 
+When a scope has been applied, the patcher logs one startup line for it:
+`ascend_diag_selfcheck item=trace.<scope> result=<ok|degraded> mounted=<n> expected=<m>`.
+It is INFO with `result=ok` when every target of the scope is wrapped, and a
+WARNING with `result=degraded` when some are missing. An optional target of a
+component this build does not have is skipped without a message of its own, so
+this line is the only signal that the point is missing.
+
 ## Output
 
 Trace logs are written under `TRACE_OUTPUT_DIRECTORY`, one log file per
