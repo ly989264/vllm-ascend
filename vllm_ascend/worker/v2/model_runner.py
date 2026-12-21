@@ -2141,18 +2141,21 @@ def _probe_step_timing_publishers() -> None:
 def _publish_step_timing(step_us: StepUs, step_key: Any = None) -> None:
     # Called by the event ring with each step it read. Publishing is
     # observability only: a failure is logged once and never reaches inference.
+    # ``warning_once`` takes no ``exc_info``; the exception type goes into the
+    # message arguments, which is also what the once-per-process deduplication
+    # keys on, so the exception text stays out of them.
     try:
         from vllm_ascend.observability.ms_metrics.handlers.step_stage import record_step_stage_handler
 
         record_step_stage_handler(step_us)
-    except Exception:
-        logger.warning_once("Step stage timing could not record the stage histograms", exc_info=True)
+    except Exception as exc:
+        logger.warning_once("Step stage timing could not record the stage histograms (%s)", type(exc).__name__)
     try:
         from vllm_ascend.trace import record_step_stages
 
         record_step_stages(step_us, step_key)
-    except Exception:
-        logger.warning_once("Step stage timing could not record the trace step stages", exc_info=True)
+    except Exception as exc:
+        logger.warning_once("Step stage timing could not record the trace step stages (%s)", type(exc).__name__)
 
 
 @contextmanager

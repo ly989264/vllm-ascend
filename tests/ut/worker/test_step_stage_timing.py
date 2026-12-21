@@ -956,6 +956,43 @@ def test_building_the_ring_probes_the_publishers_at_startup(monkeypatch, caplog)
     ]
 
 
+@pytest.mark.parametrize("failing", ["histograms", "trace"])
+def test_a_failing_publisher_is_reported_and_the_other_exit_of_the_step_still_runs(monkeypatch, caplog, failing):
+    import vllm_ascend.trace as trace_module
+    from vllm_ascend.observability.ms_metrics.handlers import step_stage
+    from vllm_ascend.worker.v2 import model_runner
+
+    class _PublisherError(Exception):
+        # The exception type is the argument of ``warning_once``, which dedupes per process on
+        # ``(logger, message, *args)``: a name that exists here only keeps this test order-independent.
+        pass
+
+    calls = []
+
+    def histogram_exit(step_us):
+        calls.append("histograms")
+        if failing == "histograms":
+            raise _PublisherError("the histogram exit failed")
+
+    def trace_exit(step_us, step_key):
+        calls.append("trace")
+        if failing == "trace":
+            raise _PublisherError("the trace exit failed")
+
+    monkeypatch.setattr(step_stage, "record_step_stage_handler", histogram_exit)
+    monkeypatch.setattr(trace_module, "record_step_stages", trace_exit)
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        model_runner._publish_step_timing([1, 2, 3, 4, None], "step-7")
+
+    # One exit failing neither skips the other nor reaches inference.
+    assert calls == ["histograms", "trace"]
+    what = "the stage histograms" if failing == "histograms" else "the trace step stages"
+    assert [record.getMessage() for record in caplog.records if "could not record" in record.getMessage()] == [
+        f"Step stage timing could not record {what} (_PublisherError)"
+    ]
+
+
 def test_a_switch_the_config_dropped_is_reported_at_startup(monkeypatch, caplog):
     _, runner = _runner_that_can_build_its_ring(monkeypatch)
 
