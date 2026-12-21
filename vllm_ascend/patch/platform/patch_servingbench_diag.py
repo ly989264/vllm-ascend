@@ -16,24 +16,16 @@
 """Per-request engine-side diagnostics for latency breakdowns.
 
 The wraps below (``MOUNTS``) collect, for every request, the five per-step
-execution stages in a first-step bucket and a later-steps bucket, the four
-scheduling segments, the three KV fetch waits, ``tokenizer_time`` and the
-cache-hit split, and hand them to the stat loggers:
-
-* EngineCore: state lives only on ``Request`` instances and is written once,
-  when the request finishes, into ``kv_transfer_params["_ascend_diag"]`` of the
-  terminal ``EngineCoreOutput``.
-* Frontend: ``OutputProcessor.process_outputs`` pops that key at its entry
-  before anything else reads the output, so it never reaches a client. The
-  value is kept on ``RequestState`` and copied next to each finished request
-  into ``IterationStats``. ``tokenizer_time`` is written into the rendered
-  engine input by the two renderer entries and moved onto ``RequestState``
-  by ``OutputProcessor.add_request``; it travels from one
-  ``AsyncLLM.add_request`` call to the ``OutputProcessor.add_request`` calls
-  that call makes, and nowhere else.
-
-Any failure inside a wrap is a no-op: the original method is still called with
-the same arguments and its return value or exception is passed through.
+execution stages in a first-step and a later-steps bucket, the four scheduling
+segments, the three KV fetch waits, ``tokenizer_time`` and the cache-hit split.
+EngineCore writes the first three once, when the request finishes, into
+``kv_transfer_params["_ascend_diag"]`` of the terminal ``EngineCoreOutput``;
+the frontend pops that key at the entry of ``OutputProcessor.process_outputs``
+and keeps the values on ``RequestState`` and ``IterationStats`` instance
+attributes. Any failure inside a wrap is a no-op: the original method is still
+called with the same arguments and its return value or exception is passed
+through. The mount inventory is contract I2 section 5; the patch description
+(Why / How / Related PR / Future Plan) is in ``vllm_ascend/patch/__init__.py``.
 """
 
 from __future__ import annotations
@@ -46,14 +38,11 @@ from typing import Any
 
 import vllm.v1.core.sched.scheduler as _SCHEDULER_MODULE
 from vllm.logger import logger
+from vllm.renderers.base import BaseRenderer
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import OutputProcessor
-from vllm.v1.metrics.stats import (
-    KV_FETCH_COMPLETED_WAITING,
-    KV_FETCH_IN_PROGRESS,
-    KV_FETCH_WAITING_TO_START,
-)
+from vllm.v1.metrics.stats import KV_FETCH_COMPLETED_WAITING, KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
 from vllm.v1.request import Request
 
 _STAGES = ("prepare_inputs", "forward", "lm_head", "sampling", "draft")
@@ -79,24 +68,9 @@ def _micros(start_ns: int) -> int:
     return round((time.monotonic_ns() - start_ns) / 1000)
 
 
-def _micros_value(value: Any) -> int | None:
-    """A carrier position is an integer number of microseconds or None."""
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-# --------------------------------------------------------------------------
-# EngineCore: scheduling segments and the two step buckets
-# --------------------------------------------------------------------------
-
 # The requests the ``schedule()`` call in progress timed for hash, lookup or
 # alloc, or None outside such a call. The timing wraps sit on ``Request`` and
-# ``KVCacheManager``, which do not know the scheduler, so they report here;
-# the list lives for that one call only and is handed to ``_fold_schedule``.
+# ``KVCacheManager``, which do not know the scheduler, so they report here.
 _TIMED: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar("ascend_diag_timed", default=None)
 
 
@@ -114,45 +88,69 @@ def _credit(request: Any, segment: int, start_ns: int) -> None:
         _report("scheduling segment", exc)
 
 
-def _make_update_block_hashes(original: Any) -> Any:
-    @functools.wraps(original)
-    def update_block_hashes(self: Any) -> Any:
-        start_ns = time.monotonic_ns()
-        result = original(self)
-        _credit(self, 0, start_ns)
-        return result
+def _make_timed(segment: int, on_self: bool = False, reentrant: bool = False) -> Any:
+    """Time a hash/lookup/alloc method of ``Request`` or ``KVCacheManager``.
 
-    return update_block_hashes
+    The request is ``self`` when ``on_self`` is set, otherwise the first
+    argument. ``reentrant``: ``get_computed_blocks_for_connector`` delegates
+    to ``get_computed_blocks`` and the outer call already times that lookup,
+    so a nested call is passed through untimed (plan item F).
+    """
+
+    def make(original: Any) -> Any:
+        @functools.wraps(original)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if reentrant and getattr(self, "_ascend_in_lookup", False):
+                return original(self, *args, **kwargs)
+            request = self if on_self else args[0]
+            start_ns = time.monotonic_ns()
+            if reentrant:
+                self._ascend_in_lookup = True
+            try:
+                result = original(self, *args, **kwargs)
+            finally:
+                if reentrant:
+                    self._ascend_in_lookup = False
+            _credit(request, segment, start_ns)
+            return result
+
+        return wrapper
+
+    return make
 
 
-def _make_lookup(original: Any) -> Any:
-    @functools.wraps(original)
-    def lookup(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-        # get_computed_blocks_for_connector delegates to get_computed_blocks;
-        # the outer call already times that lookup.
-        if getattr(self, "_ascend_in_lookup", False):
-            return original(self, request, *args, **kwargs)
-        self._ascend_in_lookup = True
-        start_ns = time.monotonic_ns()
-        try:
-            result = original(self, request, *args, **kwargs)
-        finally:
-            self._ascend_in_lookup = False
-        _credit(request, 1, start_ns)
-        return result
+def _make_hooked(before: Any = None, after: Any = None) -> Any:
+    """Wrap a method with diagnostics hooks and isolate their failures.
 
-    return lookup
+    ``before(self, state, args, kwargs)`` runs before the original and
+    ``after(self, state, args, result)`` after it; both get the same ``state``
+    dict. A failing hook is reported once and skipped. The original is always
+    called with the same arguments; a non-None return of ``after`` replaces
+    its return value.
+    """
 
+    def make(original: Any) -> Any:
+        @functools.wraps(original)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            state: dict[str, Any] = {}
+            try:
+                if before is not None:
+                    before(self, state, args, kwargs)
+            except Exception as exc:
+                _report(original.__qualname__, exc)
+            result = original(self, *args, **kwargs)
+            try:
+                if after is not None:
+                    replaced = after(self, state, args, result)
+                    if replaced is not None:
+                        result = replaced
+            except Exception as exc:
+                _report(original.__qualname__, exc)
+            return result
 
-def _make_allocate_slots(original: Any) -> Any:
-    @functools.wraps(original)
-    def allocate_slots(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-        start_ns = time.monotonic_ns()
-        result = original(self, request, *args, **kwargs)
-        _credit(request, 2, start_ns)
-        return result
+        return wrapper
 
-    return allocate_slots
+    return make
 
 
 def _bind_timed_schedule(scheduler: Any) -> None:
@@ -164,8 +162,6 @@ def _bind_timed_schedule(scheduler: Any) -> None:
     so it is not timed twice.
     """
     bound = scheduler.schedule
-    if getattr(bound, _WRAP_MARK, False):
-        return
 
     @functools.wraps(bound)
     def schedule(*args: Any, **kwargs: Any) -> Any:
@@ -186,38 +182,17 @@ def _bind_timed_schedule(scheduler: Any) -> None:
     scheduler.schedule = schedule
 
 
-def _make_scheduler_init(original: Any) -> Any:
-    @functools.wraps(original)
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
-        original(self, *args, **kwargs)
-        # After the original: the instance exists, so its schedule() is timed
-        # from the engine's first step. Every scheduler class gets here through
-        # Scheduler.__init__.
-        try:
-            _bind_timed_schedule(self)
-        except Exception as exc:
-            _report("Scheduler.__init__", exc)
-
-    return __init__
-
-
 def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: list[Any]) -> None:
     """Move this call's segments of every request it involved into its buckets.
 
     Only two kinds of request are looked at: those the call timed for hash,
-    lookup or alloc (``timed``) and those the step scheduled. The cost of
-    the fold therefore does not grow with the number of requests the
-    scheduler holds. Every request that was timed carries the call's outer
-    duration, whether or not the step scheduled it: a request waiting for
-    remote KV is looked up and allocated in a candidate step and scheduled
-    only in a later one.
-
-    ``_ascend_sched`` is ``[first-step group, later-steps group]``, the same
-    split as the two step buckets. A group is ``[outer, hash, lookup,
-    alloc]`` in microseconds. The first-step group is the request's first
-    step: the call that first schedules it and every earlier call that timed
-    it go there. Every later call goes to the later-steps group. A request
-    that was never scheduled has no later-steps group.
+    lookup or alloc (``timed``) and those the step scheduled, so the cost does
+    not grow with the number of requests the scheduler holds. Every timed
+    request carries the call's outer duration, whether or not the step
+    scheduled it. ``_ascend_sched`` is ``[first-step group, later-steps
+    group]``, a group being ``[outer, hash, lookup, alloc]`` in microseconds:
+    the first-step group takes the call that first schedules the request and
+    every earlier call that timed it, every later call goes to the other.
     """
     scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
     involved = {request.request_id: request for request in timed}
@@ -233,14 +208,12 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
             groups = request._ascend_sched = [None, None]
         first = not getattr(request, "_ascend_sched_scheduled", False)
         if req_id in scheduled:
-            # This call is the request's first step unless an earlier one was.
             request._ascend_sched_scheduled = True
-        index = 0 if first else 1
-        group = groups[index] or [0, 0, 0, 0]
+        group = groups[0 if first else 1] or [0, 0, 0, 0]
         group[0] += outer_us
         for segment in range(3):
             group[segment + 1] += pending[segment]
-        groups[index] = group
+        groups[0 if first else 1] = group
 
 
 def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
@@ -259,45 +232,16 @@ def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
         if request is None:
             continue
         if getattr(request, "_ascend_first", None) is None:
-            if step_us is None:
-                request._ascend_first = dict.fromkeys(_STAGES)
-            else:
-                request._ascend_first = {stage: _micros_value(value) for stage, value in zip(_STAGES, step_us)}
+            request._ascend_first = dict(zip(_STAGES, step_us)) if step_us else dict.fromkeys(_STAGES)
             request._ascend_rest = {**dict.fromkeys(_STAGES), "steps": 0, "tokens": 0}
             continue
         rest = request._ascend_rest
         rest["steps"] += 1
         tokens = sampled[index] if index < len(sampled) else ()
         rest["tokens"] += len(tokens) if isinstance(tokens, (list, tuple)) else 1
-        if step_us:
-            for stage, value in zip(_STAGES, step_us):
-                value = _micros_value(value)
-                if value is not None:
-                    rest[stage] = (rest[stage] or 0) + value
-
-
-def _make_update_from_output(original: Any) -> Any:
-    @functools.wraps(original)
-    def update_from_output(self: Any, scheduler_output: Any, model_runner_output: Any) -> Any:
-        try:
-            _accumulate_step(self, model_runner_output)
-        except Exception as exc:
-            _report("Scheduler.update_from_output", exc)
-        return original(self, scheduler_output, model_runner_output)
-
-    return update_from_output
-
-
-def _make_set_kv_fetch_stage(original: Any) -> Any:
-    @functools.wraps(original)
-    def _set_kv_fetch_stage(self: Any, request: Any, stage: str | None) -> None:
-        original(self, request, stage)
-        try:
-            _settle_kv_fetch(request, stage)
-        except Exception as exc:
-            _report("Scheduler._set_kv_fetch_stage", exc)
-
-    return _set_kv_fetch_stage
+        for stage, value in zip(_STAGES, step_us or ()):
+            if value is not None:
+                rest[stage] = (rest[stage] or 0) + value
 
 
 def _settle_kv_fetch(request: Any, stage: str | None) -> None:
@@ -369,42 +313,28 @@ def _attach_diag(kv_transfer_params: Any, diag: dict[str, Any]) -> Any:
     return kv_transfer_params
 
 
-def _make_free_request(original: Any) -> Any:
-    @functools.wraps(original)
-    def _free_request(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            # Before the original: it releases the request.
-            diag = _build_diag(request)
-        except Exception as exc:
-            _report("Scheduler._free_request", exc)
-            diag = None
-        result = original(self, request, *args, **kwargs)
-        if diag is not None:
-            try:
-                # vLLM returns (kv_transfer_params, ec_transfer_params).
-                if isinstance(result, tuple):
-                    result = (_attach_diag(result[0], diag), *result[1:])
-                else:
-                    result = _attach_diag(result, diag)
-            except Exception as exc:
-                _report("Scheduler._free_request", exc)
-        return result
-
-    return _free_request
+def _snap_diag(self: Any, state: dict[str, Any], args: Any, kwargs: Any) -> None:
+    # Before the original: it releases the request.
+    state["diag"] = _build_diag(args[0])
 
 
-# --------------------------------------------------------------------------
-# Frontend: tokenizer_time and the request-state sidecar
-# --------------------------------------------------------------------------
+def _attach_snap(self: Any, state: dict[str, Any], args: Any, result: Any) -> Any:
+    diag = state.get("diag")
+    if diag is None:
+        return None
+    # vLLM returns (kv_transfer_params, ec_transfer_params).
+    if isinstance(result, tuple):
+        return (_attach_diag(result[0], diag), *result[1:])
+    return _attach_diag(result, diag)
+
 
 # ``type`` of the TypedDicts that make up ``vllm.inputs.EngineInput``.
 _ENGINE_INPUT_TYPES = ("token", "embeds", "multimodal", "enc_dec")
 
 # The ``tokenizer_time`` of the ``AsyncLLM.add_request`` call in progress,
 # with the task that runs the call: ``(task, value)``, or ``None`` outside
-# such a call. A context variable is seen by the call's own task only, so
-# concurrent calls do not read each other's value; it is reset when the call
-# returns or raises. Nothing is kept per request at module level.
+# such a call. A context variable is seen by the call's own task only, and
+# is reset when the call returns or raises (ruling W1-1).
 _HANDOFF: contextvars.ContextVar[tuple[object, float | None] | None] = contextvars.ContextVar(
     "ascend_diag_tokenizer_time", default=None
 )
@@ -414,20 +344,13 @@ def _tokenizer_time(prompt: Any) -> float | None:
     """``tokenizer_time`` of the engine input given to ``AsyncLLM.add_request``.
 
     A rendered ``EngineInput`` carries the value a renderer entry wrote into
-    it, or 0.0 when it has no such key: the D-side reuse path forwards token
-    ids without going through a renderer entry. Anything else did not come
-    from a renderer entry and gets ``None``.
+    it, or 0.0 when it has no such key (the D-side reuse path forwards token
+    ids without going through a renderer entry). Anything else gets ``None``
+    (ruling W1-2).
     """
     if not (isinstance(prompt, dict) and prompt.get("type") in _ENGINE_INPUT_TYPES):
         return None
     return prompt.get("tokenizer_time", 0.0)
-
-
-def _frontend(req_state: Any) -> dict[str, Any]:
-    sidecar = getattr(req_state, "_ascend_frontend", None)
-    if sidecar is None:
-        sidecar = req_state._ascend_frontend = {}
-    return sidecar
 
 
 def _reuse_token_ids(prompts: Any) -> bool:
@@ -474,30 +397,31 @@ def _make_async_llm_add_request(original: Any) -> Any:
     return add_request
 
 
-def _make_add_request(original: Any) -> Any:
-    @functools.wraps(original)
-    def add_request(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-        submit_end_ts = time.monotonic()
-        result = original(self, request, *args, **kwargs)
-        try:
-            req_state = self.request_states.get(request.request_id)
-            if req_state is not None:
-                sidecar = _frontend(req_state)
-                sidecar["submit_end_ts"] = submit_end_ts
-                # Read only by the AsyncLLM.add_request call that set it.
-                handoff = _HANDOFF.get()
-                if handoff is not None and handoff[0] is asyncio.current_task() and handoff[1] is not None:
-                    sidecar["tokenizer_time"] = handoff[1]
-        except Exception as exc:
-            _report("OutputProcessor.add_request", exc)
-        return result
-
-    return add_request
+def _note_submit(self: Any, state: dict[str, Any], args: Any, kwargs: Any) -> None:
+    state["submit_end_ts"] = time.monotonic()
 
 
-def _unwrap(outputs: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> None:
+def _store_frontend(self: Any, state: dict[str, Any], args: Any, result: Any) -> None:
+    req_state = self.request_states.get(args[0].request_id)
+    if req_state is None:
+        return
+    sidecar = req_state.__dict__.setdefault("_ascend_frontend", {})
+    sidecar["submit_end_ts"] = state["submit_end_ts"]
+    # Read only by the AsyncLLM.add_request call that set it.
+    handoff = _HANDOFF.get()
+    if handoff is not None and handoff[0] is asyncio.current_task() and handoff[1] is not None:
+        sidecar["tokenizer_time"] = handoff[1]
+
+
+def _note_finished(self: Any, state: dict[str, Any], args: Any, result: Any) -> None:
+    # vLLM passes ``iteration_stats=None`` when it does not collect stats (``--disable-log-stats``).
+    if args[2] is not None:
+        _record_finished(args[0], args[2])
+
+
+def _unwrap(self: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> None:
     """Pop the carrier of every output, then keep what the sidecar needs."""
-    request_states = outputs.request_states
+    request_states = self.request_states
     diags: list[Any] = []
     for output in engine_core_outputs:
         params = output.kv_transfer_params
@@ -516,7 +440,7 @@ def _unwrap(outputs: Any, engine_core_outputs: Any, engine_core_timestamp: Any) 
                 continue
             if diag is not None:
                 req_state._ascend_diag = diag
-            sidecar = _frontend(req_state)
+            sidecar = req_state.__dict__.setdefault("_ascend_frontend", {})
             prefill_stats = output.prefill_stats
             if prefill_stats is not None:
                 sidecar["num_local_cached_tokens"] = prefill_stats.num_local_cached_tokens
@@ -532,34 +456,6 @@ def _unwrap(outputs: Any, engine_core_outputs: Any, engine_core_timestamp: Any) 
             _report("OutputProcessor.process_outputs", exc)
 
 
-def _make_process_outputs(original: Any) -> Any:
-    @functools.wraps(original)
-    def process_outputs(
-        self: Any, engine_core_outputs: Any, engine_core_timestamp: Any = None, *args: Any, **kwargs: Any
-    ) -> Any:
-        try:
-            _unwrap(self, engine_core_outputs, engine_core_timestamp)
-        except Exception as exc:
-            _report("OutputProcessor.process_outputs", exc)
-        return original(self, engine_core_outputs, engine_core_timestamp, *args, **kwargs)
-
-    return process_outputs
-
-
-def _make_update_stats_from_finished(original: Any) -> Any:
-    @functools.wraps(original)
-    def _update_stats_from_finished(self: Any, req_state: Any, finish_reason: Any, iteration_stats: Any) -> Any:
-        result = original(self, req_state, finish_reason, iteration_stats)
-        try:
-            if iteration_stats is not None:
-                _record_finished(req_state, iteration_stats)
-        except Exception as exc:
-            _report("OutputProcessor._update_stats_from_finished", exc)
-        return result
-
-    return _update_stats_from_finished
-
-
 def _record_finished(req_state: Any, iteration_stats: Any) -> None:
     sidecar = getattr(req_state, "_ascend_frontend", None) or {}
     stats = req_state.stats
@@ -568,7 +464,7 @@ def _record_finished(req_state: Any, iteration_stats: Any) -> None:
         finished = iteration_stats._ascend_finished = {}
     # The original method appended this request's FinishedRequestStats; its
     # index in the list is the key, so children of an n > 1 request that
-    # finish in the same step keep one entry each.
+    # finish in the same step keep one entry each (ruling N-1).
     finished[len(iteration_stats.finished_requests) - 1] = {
         "engine": getattr(req_state, "_ascend_diag", None),
         "num_local_cached_tokens": sidecar.get("num_local_cached_tokens"),
@@ -584,10 +480,6 @@ def _record_finished(req_state: Any, iteration_stats: Any) -> None:
     }
 
 
-# --------------------------------------------------------------------------
-# Mounts
-# --------------------------------------------------------------------------
-
 # patch_balance_schedule has already rebound the module-level name. The wraps
 # go on the upstream base class, which every scheduler class in use inherits.
 _SCHEDULER = next(
@@ -596,51 +488,46 @@ _SCHEDULER = next(
     if cls.__module__ == _SCHEDULER_MODULE.__name__ and cls.__name__ == "Scheduler"
 )
 
-try:
-    from vllm.renderers.base import BaseRenderer
-except Exception:
-    logger.warning(
-        "patch_servingbench_diag: cannot import BaseRenderer; tokenizer_time wrap skipped.",
-        exc_info=True,
-    )
-    BaseRenderer = None  # type: ignore[assignment, misc]
+_CHAT = functools.partial(_make_render_async, prompt_key="conversations", engine_inputs=lambda r: r[1])
+_CMPL = functools.partial(_make_render_async, prompt_key="prompts", engine_inputs=lambda r: r)
+_ADD_REQUEST = _make_hooked(before=_note_submit, after=_store_frontend)
+_FINISHED = _make_hooked(after=_note_finished)
+
+
+def _note_outputs(self: Any, state: dict[str, Any], args: Any, kwargs: Any) -> None:
+    _unwrap(self, args[0], args[1] if len(args) > 1 else kwargs.get("engine_core_timestamp"))
+
 
 # (sub-item, class, method, wrapper factory). A factory of None is the
 # ``schedule()`` timing version: the ``Scheduler.__init__`` wrap binds it on
 # the scheduler instance instead of replacing the class attribute.
-_CHAT = functools.partial(_make_render_async, prompt_key="conversations", engine_inputs=lambda r: r[1])
-_CMPL = functools.partial(_make_render_async, prompt_key="prompts", engine_inputs=lambda r: r)
 MOUNTS = (
-    ("B", OutputProcessor, "add_request", _make_add_request),
-    ("B", OutputProcessor, "_update_stats_from_finished", _make_update_stats_from_finished),
-    ("C", OutputProcessor, "_update_stats_from_finished", _make_update_stats_from_finished),
+    ("B", OutputProcessor, "add_request", _ADD_REQUEST),
+    ("B", OutputProcessor, "_update_stats_from_finished", _FINISHED),
+    ("C", OutputProcessor, "_update_stats_from_finished", _FINISHED),
     ("D", BaseRenderer, "render_chat_async", _CHAT),
     ("D", BaseRenderer, "render_cmpl_async", _CMPL),
     ("D", AsyncLLM, "add_request", _make_async_llm_add_request),
-    ("D", OutputProcessor, "add_request", _make_add_request),
-    ("F", Request, "update_block_hashes", _make_update_block_hashes),
-    ("F", KVCacheManager, "get_computed_blocks", _make_lookup),
-    ("F", KVCacheManager, "get_computed_blocks_for_connector", _make_lookup),
-    ("F", KVCacheManager, "allocate_slots", _make_allocate_slots),
-    ("F", _SCHEDULER, "__init__", _make_scheduler_init),
+    ("D", OutputProcessor, "add_request", _ADD_REQUEST),
+    ("F", Request, "update_block_hashes", _make_timed(0, on_self=True)),
+    ("F", KVCacheManager, "get_computed_blocks", _make_timed(1, reentrant=True)),
+    ("F", KVCacheManager, "get_computed_blocks_for_connector", _make_timed(1, reentrant=True)),
+    ("F", KVCacheManager, "allocate_slots", _make_timed(2)),
+    ("F", _SCHEDULER, "__init__", _make_hooked(after=lambda s, st, a, r: _bind_timed_schedule(s))),
     ("F", _SCHEDULER, "schedule", None),
-    ("F", _SCHEDULER, "update_from_output", _make_update_from_output),
-    ("G", _SCHEDULER, "_set_kv_fetch_stage", _make_set_kv_fetch_stage),
-    ("H", _SCHEDULER, "_free_request", _make_free_request),
-    ("H", OutputProcessor, "process_outputs", _make_process_outputs),
+    ("F", _SCHEDULER, "update_from_output", _make_hooked(before=lambda s, st, a, k: _accumulate_step(s, a[1]))),
+    ("G", _SCHEDULER, "_set_kv_fetch_stage", _make_hooked(after=lambda s, st, a, r: _settle_kv_fetch(a[0], a[1]))),
+    ("H", _SCHEDULER, "_free_request", _make_hooked(before=_snap_diag, after=_attach_snap)),
+    ("H", OutputProcessor, "process_outputs", _make_hooked(before=_note_outputs)),
 )
 
 
-def _wrap(cls: Any, method: str, make_wrapper: Any) -> None:
-    original = getattr(cls, method)
-    if getattr(original, _WRAP_MARK, False):
-        return
-    wrapper = make_wrapper(original)
-    setattr(wrapper, _WRAP_MARK, True)
-    setattr(cls, method, wrapper)
-
-
 for _, _cls, _method, _make_wrapper in MOUNTS:
-    # A failed import leaves the two renderer rows out; every other row is applied.
-    if _make_wrapper is not None and _cls is not None:
-        _wrap(_cls, _method, _make_wrapper)
+    if _make_wrapper is None:
+        continue
+    original = getattr(_cls, _method)
+    # A row already wrapped is left alone, so a repeated mount does not wrap twice.
+    if not getattr(original, _WRAP_MARK, False):
+        wrapper = _make_wrapper(original)
+        setattr(wrapper, _WRAP_MARK, True)
+        setattr(_cls, _method, wrapper)
