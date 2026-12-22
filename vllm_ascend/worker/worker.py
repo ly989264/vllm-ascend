@@ -234,25 +234,6 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
     return max(1, int(max_num_tokens * scale))
 
 
-_FAULT_BARRIER_OUTPUT_CLASSES: dict[type, type] = {}
-
-
-def _fault_barrier_output_class(base: type[AsyncOutput]) -> type[AsyncOutput]:
-    """The class an ``AsyncOutput`` takes to guard ``get_output`` with the fault barrier.
-
-    A subclass the model runner already put on the output (the step stage
-    timing) keeps its own ``get_output``: the barrier class goes in front
-    of it in the method order, so both run.
-    """
-    if base is AsyncOutput or issubclass(base, AscendAsyncOutput):
-        return AscendAsyncOutput
-    composed = _FAULT_BARRIER_OUTPUT_CLASSES.get(base)
-    if composed is None:
-        composed = type(f"Ascend{base.__name__}", (AscendAsyncOutput, base), {})
-        _FAULT_BARRIER_OUTPUT_CLASSES[base] = composed
-    return composed
-
-
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
@@ -1108,10 +1089,14 @@ class NPUWorker(GPUWorker):
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
-        # get_output is guarded by the fault barrier. A subclass the model
-        # runner put on it keeps its get_output (the step stage timing).
-        if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
-            output.__class__ = _fault_barrier_output_class(type(output))
+        # get_output is guarded by the fault barrier. An output whose step the model runner timed carries
+        # that barrier in its class already (step_timing.attach_step_timing).
+        if (
+            self.parallel_config.enable_fault_tolerance
+            and isinstance(output, AsyncOutput)
+            and not isinstance(output, AscendAsyncOutput)
+        ):
+            output.__class__ = AscendAsyncOutput
         return output
 
     def load_model(self) -> None:

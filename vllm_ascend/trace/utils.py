@@ -12,17 +12,13 @@
 
 """Output of the on-demand trace: records, their clock and the log writer.
 
-Every timestamp and duration in a trace record is read from the monotonic
-clock, so differences between two records of one process do not move with the
-wall clock. Records of different processes or nodes are not comparable.
-
-Records do not reach the log files on the calling thread. ``log_action`` and
-``log_raw`` put a line into a bounded queue; one writer thread drains the
-queue, writes the lines to one file per producing thread and flushes them.
-A caller never waits for the disk: when the queue is full the line is dropped
-and counted, and when the files cannot be written the writer stops after one
-warning. Nothing here is created until the first record is written, so a
-process that does not trace pays nothing.
+Every timestamp of a trace record is read from the monotonic clock, so
+differences between two records of one process do not move with the wall
+clock; records of different processes or nodes are not comparable. Records
+reach the log files through a bounded queue and one writer thread, never on
+the calling thread: a caller never waits for the disk, a line is dropped and
+counted when the queue is full, and the writer stops after one warning when
+the files cannot be written. Nothing is created before the first record.
 """
 
 import atexit
@@ -40,8 +36,6 @@ from typing import Any
 import regex as re
 
 PREFILL = "prefill"
-DECODE = "decode"
-
 # Lines a caller may leave to the writer before lines are dropped.
 _MAX_PENDING_LINES = 65536
 # Lines the writer takes from the queue before it flushes the files.
@@ -111,7 +105,11 @@ class TraceWriter:
             item = self._queue.get()
             try:
                 while item is not None:
-                    self._handle(item)
+                    if isinstance(item, threading.Event):
+                        self._flush_files()
+                        item.set()
+                    else:
+                        self._write(item)
                     try:
                         item = self._queue.get_nowait()
                     except queue.Empty:
@@ -126,13 +124,6 @@ class TraceWriter:
         if self.stopped is None:
             self.stopped = f"{type(exc).__name__}: {exc}"
             _logger.warning("Trace output stopped: the log files cannot be written (%s)", self.stopped)
-
-    def _handle(self, item: Any) -> None:
-        if isinstance(item, threading.Event):
-            self._flush_files()
-            item.set()
-        else:
-            self._write(item)
 
     def _write(self, item: tuple[int, str]) -> None:
         thread_id, line = item
@@ -179,55 +170,51 @@ def _log_line(message: str) -> None:
     _get_writer().write(f"{stamp} - {message}")
 
 
-def get_ip() -> str:
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(("10.255.255.255", 1))
-        local_ip = sock.getsockname()[0]
-        sock.close()
-        return local_ip
-    except Exception as exc:  # pragma: no cover - depends on host networking.
-        return f"Error getting local IP: {exc}"
+_ip: str | None = None
 
 
-ip_str = get_ip()
+def ip_str() -> str:
+    """The local IP the records name, read once on first use from the route of a UDP socket (no packet is sent)."""
+    global _ip
+    if _ip is None:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("10.255.255.255", 1))
+                _ip = sock.getsockname()[0]
+        except Exception as exc:  # pragma: no cover - depends on host networking
+            _ip = f"Error getting local IP: {exc}"
+    return _ip
 
 
 def get_role() -> str:
+    """The role of this process (``prefill`` or ``decode``) from ``ROLE``."""
     return os.getenv("ROLE", "unknown_role")
 
 
 def _request_id_from_attrs(obj: Any, default: str = "unknown") -> str:
     for attr in ("external_req_id", "raw_request_id", "request_id", "req_id"):
-        value = getattr(obj, attr, None)
-        if value is not None:
+        if (value := getattr(obj, attr, None)) is not None:
             return str(value)
     return default
 
 
 def normalize_request_id(request_id: Any, default: str = "unknown") -> str:
-    """Return the external request ID used to aggregate trace records."""
-    if isinstance(request_id, str):
-        request_id_str = request_id
-    else:
+    """The external request ID used to aggregate trace records; vLLM's internal suffix is dropped."""
+    if not isinstance(request_id, str):
         fallback = str(request_id) if default == "unknown" else default
-        request_id_str = _request_id_from_attrs(request_id, fallback)
+        request_id = _request_id_from_attrs(request_id, fallback)
+    match = _VLLM_INTERNAL_REQUEST_ID_RE.fullmatch(request_id)
+    return match.group("external") if match else request_id
 
-    match = _VLLM_INTERNAL_REQUEST_ID_RE.fullmatch(request_id_str)
-    if match:
-        return match.group("external")
-    return request_id_str
+
+def request_id_from_obj(obj: Any, default: str = "unknown") -> str:
+    return normalize_request_id(_request_id_from_attrs(obj, default))
 
 
 def log_action(action: str, request_id: Any, role: str | None = None) -> None:
-    """Queue one action record of a request.
-
-    The record keeps the report format the ``tools/trace`` parser reads; the
-    timestamp is a monotonic-clock reading, so only differences between the
-    records of one process are meaningful.
-    """
+    """Queue one action record of a request, in the format the ``tools/trace`` parser reads."""
     request_id = normalize_request_id(request_id)
-    _log_line(f"<<<Action: {action}; Timestamp:{now()}; RequestID:{request_id}; Role:{role or get_role()}_{ip_str}")
+    _log_line(f"<<<Action: {action}; Timestamp:{now()}; RequestID:{request_id}; Role:{role or get_role()}_{ip_str()}")
 
 
 def log_raw(message: str) -> None:
@@ -235,15 +222,25 @@ def log_raw(message: str) -> None:
     _log_line(message)
 
 
+def _headers_get(raw_request: Any, key: str) -> str | None:
+    try:
+        return getattr(raw_request, "headers", None).get(key)
+    except Exception:
+        return None
+
+
 def get_or_set_chat_request_id(request: Any, raw_request: Any | None = None) -> str:
-    base_id = _headers_get(raw_request, "X-Request-Id")
-    if base_id is None:
-        base_id = getattr(request, "request_id", None)
+    """The request ID the timeline of a chat request is aggregated under.
+
+    ``X-Request-Id`` of the HTTP request comes first, then the ID of the engine
+    request, then a new one. The ID is written back to the request, with the
+    ``chatcmpl-`` prefix vLLM gives its own request IDs.
+    """
+    base_id = _headers_get(raw_request, "X-Request-Id") or getattr(request, "request_id", None)
     if base_id is None:
         base_id = uuid.uuid4().hex
         with suppress(Exception):
             request.request_id = base_id
-
     request_id = str(base_id)
     if not request_id.startswith("chatcmpl-"):
         request_id = f"chatcmpl-{request_id}"
@@ -252,32 +249,16 @@ def get_or_set_chat_request_id(request: Any, raw_request: Any | None = None) -> 
     return request_id
 
 
-def _headers_get(raw_request: Any, key: str) -> str | None:
-    headers = getattr(raw_request, "headers", None)
-    if headers is None:
-        return None
-    try:
-        return headers.get(key)
-    except Exception:
-        return None
-
-
-def request_id_from_obj(obj: Any, default: str = "unknown") -> str:
-    return normalize_request_id(_request_id_from_attrs(obj, default))
-
-
 def record_step_stages(step_us: Any, step_key: Any = None) -> None:
     """Queue one worker record with the five device stages of a step (microseconds).
 
     Nothing is written while the trace is off, so the resident mode never
-    writes a per-step record.
-
-    The line is ``profile_stages: <role>_<ip>|<step key>|<prepare_inputs>|
-    <forward>|<lm_head>|<sampling>|<draft>``; a stage without a value and a
-    step without a key are written as ``-``. The step key is the engine core
-    step string that the ``profile:`` and ``profile_mainmodel:`` lines carry.
+    writes a per-step record. The line is ``profile_stages: <role>_<ip>|<step
+    key>|<prepare_inputs>|<forward>|<lm_head>|<sampling>|<draft>``; a stage
+    without a value and a step without a key are written as ``-``. The step key
+    is the engine core step string that the ``profile:`` lines carry.
     """
     if step_us is None or not trace_enabled():
         return
     stages = "|".join("-" if value is None else str(value) for value in step_us)
-    log_raw(f"profile_stages: {get_role()}_{ip_str}|{step_key or '-'}|{stages}")
+    log_raw(f"profile_stages: {get_role()}_{ip_str()}|{step_key or '-'}|{stages}")

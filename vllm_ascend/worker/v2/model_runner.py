@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import importlib
 import inspect
 import logging
 from collections.abc import Mapping
@@ -43,7 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -65,7 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config, validate_additional_config_bool
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -152,6 +151,7 @@ if not vllm_version_is("0.35.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
 
+from vllm_ascend.worker.v2 import step_timing
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -160,21 +160,6 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
-from vllm_ascend.worker.v2.step_timing import (
-    DRAFT_END,
-    FORWARD_END,
-    PREPARE_START,
-    SAMPLING_END,
-    SAMPLING_START,
-    AscendModelRunnerOutput,
-    StepStageEventRing,
-    StepUs,
-    attach_step_timing,
-    bind_forward_start,
-    bind_logits_boundary,
-    is_step_timing_rank,
-    make_step_timing,
-)
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
@@ -405,70 +390,50 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        # Whether get_output of an async output runs behind the fault barrier (the worker re-classes it otherwise).
+        self._step_guarded = getattr(vllm_config.parallel_config, "enable_fault_tolerance", False)
         self._step_ring = self._create_step_timing()
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
 
-    def _create_step_timing(self) -> StepStageEventRing:
-        _warn_if_step_timing_switch_ignored(
-            self.ascend_config, getattr(getattr(self, "vllm_config", None), "additional_config", None)
-        )
-        # Only the TP rank 0 worker of the last pipeline stage produces the
-        # output the engine consumes, so only that worker times its steps.
-        # A config without the key is a test stand-in; the key defaults to on.
-        if (
-            not getattr(self.ascend_config, "enable_step_stage_timing", True)
-            or not self.is_last_pp_rank
-            or not is_step_timing_rank()
-        ):
-            return StepStageEventRing()
-        ring = make_step_timing(on_read=_publish_step_timing)
-        if ring.enabled and not bind_forward_start(self, ring):
-            logger.warning("Ascend step stage timing is off: the vLLM model runner has no forward_start hook")
-            return StepStageEventRing()
-        _probe_step_timing_publishers()
+    def _create_step_timing(self) -> step_timing.StepStageEventRing:
+        # Only the TP rank 0 worker of the last pipeline stage produces the output the engine consumes, so only
+        # that worker times its steps. A config without the switch is a test stand-in; it defaults to on.
+        switched_on = getattr(self.ascend_config, "enable_step_stage_timing", True)
+        if not switched_on or not self.is_last_pp_rank or not step_timing.is_step_timing_rank():
+            return step_timing.NO_STEP_TIMING
+        ring = step_timing.make_step_timing(self)
+        if ring.enabled:
+            step_timing.bind_logits_boundary(self.model_state, ring)
         return ring
 
-    def _step_timing(self) -> StepStageEventRing:
-        # Runners built without __init__ (unit-test shells) carry no ring.
-        return getattr(self, "_step_ring", None) or StepStageEventRing()
-
     def _finish_step_timing(self, output: Any) -> Any:
-        """End the timed step on ``output``, the value sample_tokens returned.
+        """End the timed step on ``output``, what ``sample_tokens`` returned.
 
-        The timing never changes the value the caller gets beyond the
-        ``ascend_step_us`` field, and an error inside it only switches the
-        timing off.
+        ``output`` itself is returned when no step is timed. Beyond the ``ascend_step_us`` field the timing
+        never changes the value the caller gets, and an error inside it only switches the timing off.
         """
-        timing = self._step_timing()
-        if not timing.active:
-            if isinstance(output, ModelRunnerOutput):
-                return AscendModelRunnerOutput.from_output(output, None)
-            if isinstance(output, AsyncModelRunnerOutput) and isinstance(
-                getattr(output, "model_runner_output", None), ModelRunnerOutput
-            ):
-                output.model_runner_output = AscendModelRunnerOutput.from_output(output.model_runner_output, None)
+        ring = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
+        if not ring.active:
             return output
         try:
             if getattr(self, "speculator", None) is not None:
-                timing.mark(DRAFT_END)
-            step = timing.take_step()
-            if isinstance(output, ModelRunnerOutput):
-                return AscendModelRunnerOutput.from_output(output, timing.read(step))
-            inner = getattr(output, "model_runner_output", None) if isinstance(output, AsyncModelRunnerOutput) else None
+                ring.mark(step_timing.DRAFT_END)
+            step = ring.take_step()
+            inner = getattr(output, "model_runner_output", None)
             if isinstance(inner, ModelRunnerOutput):
-                step_output = AscendModelRunnerOutput.from_output(inner, None)
-                output.model_runner_output = step_output
-                if attach_step_timing(output, timing, step):
-                    return output
-                # The output cannot report after its get_output(); read now.
-                step_output.ascend_step_us = timing.read(step)
-                return output
-            timing.discard(step)
+                # The output is read after get_output() waited for the step, or now when the output cannot.
+                output.model_runner_output = inner = step_timing.AscendModelRunnerOutput.from_output(inner, None)
+                if not step_timing.attach_step_timing(output, ring, step, getattr(self, "_step_guarded", False)):
+                    inner.ascend_step_us = ring.read(step)
+            elif isinstance(output, ModelRunnerOutput):
+                return step_timing.AscendModelRunnerOutput.from_output(output, ring.read(step))
+            else:
+                ring.discard(step)
         except Exception as exc:
-            timing.trip("finish_step", exc)
+            ring.trip("finish_step", exc)
         return output
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -561,8 +526,7 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        output = self._finish_step_timing(output)
+        output = self._finish_step_timing(super().sample_tokens(grammar_output))
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1011,12 +975,12 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
-        timing = self._step_timing()
+        timing = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
         timing.begin_step(
-            skip=dummy_run or is_profile or getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0,
+            skip=dummy_run or is_profile or not scheduler_output.total_num_scheduled_tokens,
             tag=getattr(scheduler_output, "engine_core_str", None),
         )
-        timing.mark(PREPARE_START)
+        timing.mark(step_timing.PREPARE_START)
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
@@ -1072,10 +1036,7 @@ class NPUModelRunner(GPUModelRunner):
                     **profile_kwargs,
                 )
                 forward_failed = False
-                timing.mark(FORWARD_END)
-                if not dummy_run and not is_profile and isinstance(output, ModelRunnerOutput):
-                    # A step without sampling still reports an untimed step.
-                    output = AscendModelRunnerOutput.from_output(output, None)
+                timing.mark(step_timing.FORWARD_END)
             finally:
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
@@ -1583,12 +1544,10 @@ class NPUModelRunner(GPUModelRunner):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
-        timing = self._step_timing()
-        if timing.active:
-            bind_logits_boundary(self.model_state, timing)
+        timing = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
         if not lmhead_tp_enable():
             sampler_output = super().sample(hidden_states, input_batch, grammar_output)
-            timing.mark(SAMPLING_END)
+            timing.mark(step_timing.SAMPLING_END)
             return sampler_output
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1618,7 +1577,7 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         # lmhead TP computes the logits here, so the sampling boundary is here too.
-        timing.mark(SAMPLING_START)
+        timing.mark(step_timing.SAMPLING_START)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
@@ -1632,7 +1591,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
-        timing.mark(SAMPLING_END)
+        timing.mark(step_timing.SAMPLING_END)
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
@@ -2085,77 +2044,6 @@ class NPUModelRunner(GPUModelRunner):
         )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
-
-
-def _warn_if_step_timing_switch_ignored(ascend_config: Any, additional_config: Any) -> None:
-    """Hint that ``additional_config`` names the step timing switch while the typed config does not carry its value.
-
-    The switch is read from the typed ``AscendConfig``; a config mechanism that drops the key leaves the
-    timing at its default without a signal. The written value is read with the lax bool rules of
-    ``AscendConfig``; a value those rules reject is left to the start-up that reports it.
-    """
-    if not isinstance(additional_config, dict) or "enable_step_stage_timing" not in additional_config:
-        return
-    written = additional_config["enable_step_stage_timing"]
-    try:
-        wanted = validate_additional_config_bool(written, "additional_config.enable_step_stage_timing")
-    except ValueError:
-        return
-    read = getattr(ascend_config, "enable_step_stage_timing", None)
-    if read is not wanted:
-        logger.warning(
-            "ascend_diag_selfcheck item=step.switch result=ignored: additional_config sets "
-            "enable_step_stage_timing=%r but the model runner reads %r; the config of this build drops the "
-            "switch and the step timing stays at its default",
-            written,
-            read,
-        )
-
-
-_STEP_TIMING_PUBLISHERS = (
-    ("vllm_ascend.observability.ms_metrics.handlers.step_stage", "record_step_stage_handler", "the stage histograms"),
-    ("vllm_ascend.trace", "record_step_stages", "the trace step stages"),
-)
-
-
-def _probe_step_timing_publishers() -> None:
-    """Import the two publishers of the step timing once when the ring is built.
-
-    ``_publish_step_timing`` imports them with every step and reports a failure with the first step;
-    the probe moves that report to the start-up. A failure here never reaches inference.
-    """
-    for module_name, attribute, what in _STEP_TIMING_PUBLISHERS:
-        try:
-            getattr(importlib.import_module(module_name), attribute)
-        except Exception:
-            logger.warning(
-                "ascend_diag_selfcheck item=step.publishers result=missing: %s.%s cannot be imported in this "
-                "build; the step timing will not reach %s",
-                module_name,
-                attribute,
-                what,
-                exc_info=True,
-            )
-
-
-def _publish_step_timing(step_us: StepUs, step_key: Any = None) -> None:
-    # Called by the event ring with each step it read. Publishing is
-    # observability only: a failure is logged once and never reaches inference.
-    # ``warning_once`` takes no ``exc_info``; the exception type goes into the
-    # message arguments, which is also what the once-per-process deduplication
-    # keys on, so the exception text stays out of them.
-    try:
-        from vllm_ascend.observability.ms_metrics.handlers.step_stage import record_step_stage_handler
-
-        record_step_stage_handler(step_us)
-    except Exception as exc:
-        logger.warning_once("Step stage timing could not record the stage histograms (%s)", type(exc).__name__)
-    try:
-        from vllm_ascend.trace import record_step_stages
-
-        record_step_stages(step_us, step_key)
-    except Exception as exc:
-        logger.warning_once("Step stage timing could not record the trace step stages (%s)", type(exc).__name__)
 
 
 @contextmanager

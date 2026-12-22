@@ -181,8 +181,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return super().__new__(cls)
 
     shared_pool_enabled = False
-    # Neither side is switched on until ``__init__`` does it for a synchronous
-    # pool; a shell built without ``__init__`` records no batch.
+    # Neither side is switched on until ``__init__`` does it for a synchronous pool.
     _pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
 
     @classmethod
@@ -275,19 +274,23 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
-        # A synchronous pool keeps the step waiting for its lookups and loads;
-        # their time per batch is reported through the connector stats.
-        self._sync_pool = not extra_config.get("load_async", False)
         self._pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
 
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None
         self.dspark_prefix_cache_enabled = False
+        # A synchronous pool keeps the step waiting for its lookups and loads; their time per batch is reported
+        # through the connector stats. The pool's own switch is the effective one (SWA bounded replay loads
+        # asynchronously whatever the configuration says).
+        load_async = extra_config.get("load_async", False)
 
         if role == KVConnectorRole.SCHEDULER:
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
-            if self._sync_pool and self.connector_scheduler.enable_lookup:
+            if (
+                not getattr(self.connector_scheduler, "load_async", load_async)
+                and self.connector_scheduler.enable_lookup
+            ):
                 self._pool_batch_stats.time_lookups()
         else:
             if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
@@ -298,7 +301,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config,
             )
             assert self.connector_worker is not None
-            if self._sync_pool:
+            if not getattr(self.connector_worker, "load_async", load_async):
                 self._pool_batch_stats.time_loads()
             if (not self.use_layerwise or self.shared_pool_enabled) and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
@@ -714,15 +717,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """The worker's stats plus the synchronous pool batches of this process."""
-        batch_stats = self._pool_batch_stats.take()
-        if getattr(self, "connector_worker", None) is None:
-            return batch_stats
-        worker_stats = self.connector_worker.get_stats()
-        if batch_stats is None:
-            return worker_stats
-        if worker_stats is None:
-            return batch_stats
-        return worker_stats.aggregate(batch_stats)
+        worker = getattr(self, "connector_worker", None)
+        stats = worker.get_stats() if worker is not None else None
+        batches = self._pool_batch_stats.take()
+        return stats if batches is None else batches if stats is None else stats.aggregate(batches)
 
     @classmethod
     def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:

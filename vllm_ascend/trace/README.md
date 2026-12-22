@@ -27,6 +27,15 @@ per-step record.
   that join the running queue, or that start waiting for a remote KV
   transfer, are logged from the scheduler's own state around
   `Scheduler.schedule()`.
+- The `schedule()` boundary is wrapped on `Scheduler` and on
+  `RecomputeScheduler` only. `DyntraLBScheduler`
+  (`vllm_ascend/core/dyntra_lb_scheduler.py`) replaces `schedule()` with an
+  implementation of its own that the trace does not wrap (F-40). With that
+  scheduler the records of this boundary are missing: `try to schedule in
+  waiting queue`, `Add need pulling sequence`, `success add to seq groups`,
+  `Start append running sequence for decode`, `Prefill start execute_model`
+  and `Start to send output`. The steps carry no step key then, so the
+  `profile_stages` lines of the worker name the step as `-`.
 
 ## Enable Trace
 

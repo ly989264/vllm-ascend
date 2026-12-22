@@ -7,8 +7,9 @@ belongs into the test process. The allocator is replaced by an empty
 stand-in (the device library layer); sleep mode is not under test.
 
 Two JSON lines are printed, for fault tolerance off and on: whether the
-output is an ``AscendAsyncOutput``, whether its ``get_output`` is the fault
-barrier, and the five stages the output carries.
+output is an ``AscendAsyncOutput``, whether a failing upstream ``get_output``
+surfaces as the fault barrier's error, the five stages the output carries, and
+how many dynamic classes the step timing and the worker make.
 """
 
 import contextlib

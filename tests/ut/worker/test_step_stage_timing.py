@@ -13,11 +13,14 @@ replaced:
   ``ModelRunnerOutput``.
 """
 
+import builtins
 import contextlib
+import inspect
 import json
 import logging
 import subprocess
 import sys
+import threading
 from dataclasses import fields
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
@@ -435,7 +438,7 @@ def test_attached_output_reads_after_get_output_as_a_subclass_instance():
     assert output.get_output().ascend_step_us == pytest.approx([10, 20, 30, 40, None], abs=1)
     assert output.calls == 2
     assert isinstance(output, _AsyncOutput) and type(output) is not _AsyncOutput
-    assert type(output).__name__ == "_StepTimed_AsyncOutput"
+    assert type(output).__name__ == "Ascend_AsyncOutput"  # one class made for the output's own class
 
 
 def test_attach_declines_an_output_without_usable_get_output():
@@ -541,8 +544,9 @@ def _run_step(runner, **kwargs):
 
 def _timed_runner(work):
     runner = _make_runner(ring=_ring())
-    st.bind_forward_start(runner, runner._step_timing())
-    _enqueue_before_mark(runner._step_timing(), work)
+    st.bind_forward_start(runner, runner._step_ring)
+    st.bind_logits_boundary(runner.model_state, runner._step_ring)
+    _enqueue_before_mark(runner._step_ring, work)
     return runner
 
 
@@ -563,7 +567,7 @@ def test_runner_step_reports_its_stages_on_the_async_output(upstream_model_execu
     assert isinstance(result, st.AscendModelRunnerOutput) and result.req_ids == ["req-0"]
     assert result.ascend_step_us == pytest.approx([100, 5000, 0, None, None], abs=1)
     # Sampling was still running when the output became ready; no draft model.
-    assert runner._step_timing().active is False
+    assert runner._step_ring.active is False
 
 
 def test_runner_step_with_mtp_times_the_draft(upstream_model_execution):
@@ -595,30 +599,57 @@ def test_runner_outputs_carry_the_draft_left_by_the_step_before(upstream_model_e
 WORKER_TIMING_WORK = {st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLING_END: 650.0}
 
 
-def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> tuple[bool, bool, st.StepUs]:
-    """``Worker.sample_tokens`` with one timed step.
+def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> dict[str, object]:
+    """``Worker.sample_tokens`` with one timed step, for ``step_timing_fault_tolerance_probe``.
 
-    Returns whether the output is an ``AscendAsyncOutput``, whether its
-    ``get_output`` is the fault barrier (which calls the barrier class first
-    in the method order), and the five stages the output carries.
-
-    Only ``step_timing_fault_tolerance_probe`` calls this: importing
+    Returns whether the output is an ``AscendAsyncOutput``, whether a failing
+    upstream ``get_output`` surfaces as the fault barrier's error, the five
+    stages the output carries, and how many dynamic classes the step timing
+    and the worker make. Only the probe calls this: importing
     ``vllm_ascend.worker.worker`` needs vLLM's CUDA memory allocator and
     patches vLLM classes, so it runs in a process of its own.
     """
     from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+    from vllm_ascend.worker.sentinel import npu_worker_sentinel
     from vllm_ascend.worker.worker import NPUWorker
 
+    # The fault barrier acts on the worker's sentinel, which a worker creates at start-up.
+    npu_worker_sentinel._sentinel = SimpleNamespace(worker_faulted=False, fault_info=None, _fault_lock=threading.Lock())
     runner = _timed_runner(WORKER_TIMING_WORK)
+    runner._step_guarded = enable_fault_tolerance
     worker = NPUWorker.__new__(NPUWorker)
     worker.model_runner = runner
     worker.parallel_config = SimpleNamespace(enable_fault_tolerance=enable_fault_tolerance)
     runner.execute_model(_scheduler_output())
     output = worker.sample_tokens(None)
+
     # The output is read once the device passed sampling, as the engine core does.
     _DEVICE.complete_to(_DEVICE.enqueue_us - WORKER_TIMING_WORK[st.SAMPLING_END])
-    barrier_first = type(output).get_output.__qualname__.startswith("fault_barrier_wrapper")
-    return isinstance(output, AscendAsyncOutput), barrier_first, output.get_output().ascend_step_us
+    step_us = output.get_output().ascend_step_us
+
+    def failing_synchronize(self):
+        raise LookupError("the copy of the sampled tokens failed")
+
+    with patch.object(_FakeEvent, "synchronize", failing_synchronize):
+        try:
+            output.get_output()
+            barrier_error = False
+        except RuntimeError as exc:
+            barrier_error = "worker faulted" in str(exc)
+        except LookupError:
+            barrier_error = False
+
+    repo_root = Path(__file__).resolve().parents[3]
+    worker_source = repo_root.joinpath("vllm_ascend", "worker", "worker.py").read_text(encoding="utf-8")
+    sample_tokens = worker_source[worker_source.index("    def sample_tokens(") :].split("\n    def ", 2)[0]
+    return {
+        "barrier_class": isinstance(output, AscendAsyncOutput),
+        "barrier_error": barrier_error,
+        "step_us": step_us,
+        "timing_classes": inspect.getsource(st._timed_output_class).count("type("),
+        "worker_classes": sample_tokens.count("type("),
+        "worker_reclasses_plain_outputs": "output.__class__ = AscendAsyncOutput" in sample_tokens,
+    }
 
 
 def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
@@ -634,33 +665,36 @@ def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
     without = json.loads(probe.stdout.splitlines()[-2])
     with_fault_tolerance = json.loads(probe.stdout.splitlines()[-1])
 
-    # With fault tolerance the output is re-classed so that its get_output is
-    # the fault barrier; the step timing must survive that.
-    assert without[:2] == [False, False]
-    assert with_fault_tolerance[:2] == [True, True]
-    assert without[2] == pytest.approx([100, 5000, 0, None, None], abs=1)
-    assert with_fault_tolerance[2] == without[2]
+    # Without fault tolerance the upstream get_output is called as it is; with
+    # it, the fault barrier turns its failure into the worker's own error.
+    assert without["barrier_class"] is False and without["barrier_error"] is False
+    assert with_fault_tolerance["barrier_class"] is True and with_fault_tolerance["barrier_error"] is True
+    assert without["step_us"] == pytest.approx([100, 5000, 0, None, None], abs=1)
+    assert with_fault_tolerance["step_us"] == without["step_us"]
+    # One dynamic class carries the barrier and the timing: the worker makes
+    # none and re-classes only outputs whose class does not carry the barrier.
+    assert with_fault_tolerance["timing_classes"] == 1 and with_fault_tolerance["worker_classes"] == 0
+    assert with_fault_tolerance["worker_reclasses_plain_outputs"] is True
 
 
 def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
-    runner = _timed_runner({st.SAMPLING_START: 300.0, st.SAMPLING_END: 120.0})
     calls = []
-
-    def compute_sample_logits(hidden_states):
-        calls.append(hidden_states)
-        return "logits"
-
-    runner.model_state.compute_sample_logits = compute_sample_logits
+    runner = _make_runner(ring=_ring())
+    runner.model_state.compute_sample_logits = lambda hidden_states: calls.append(hidden_states) or "logits"
+    st.bind_forward_start(runner, runner._step_ring)
+    # The boundary is wrapped once, when the ring is built; the wrapper stays the same object afterwards.
+    st.bind_logits_boundary(runner.model_state, runner._step_ring)
+    st.bind_logits_boundary(runner.model_state, runner._step_ring)
+    bound = runner.model_state.compute_sample_logits
+    _enqueue_before_mark(runner._step_ring, {st.SAMPLING_START: 300.0, st.SAMPLING_END: 120.0})
 
     first = _run_step(runner)
     _DEVICE.complete_to(_DEVICE.enqueue_us)
-    bound = runner.model_state.compute_sample_logits
     second = _run_step(runner)
     _DEVICE.complete_to(_DEVICE.enqueue_us)
 
     assert first.get_output().ascend_step_us[2:4] == pytest.approx([300, 120], abs=1)
     assert second.get_output().ascend_step_us[2:4] == pytest.approx([300, 120], abs=1)
-    # One wrapper per model-state object, and it still returns the logits.
     assert runner.model_state.compute_sample_logits is bound
     assert calls == [None, None]
     assert bound("x") == "logits"
@@ -707,11 +741,12 @@ def test_dummy_profile_and_empty_steps_are_not_timed(upstream_model_execution):
 
     for kwargs in ({"dummy_run": True}, {"is_profile": True}):
         runner.execute_model(_scheduler_output(), **kwargs)
-        assert runner._step_timing().active is False
-    assert _run_step(runner, dummy_run=True).get_output().ascend_step_us is None
+        assert runner._step_ring.active is False
+    # No step is timed: the upstream output is returned as it is (F-16), without a step field.
+    assert not hasattr(_run_step(runner, dummy_run=True).get_output(), "ascend_step_us")
 
     runner.execute_model(_scheduler_output(tokens=0))
-    assert runner._step_timing().active is False
+    assert runner._step_ring.active is False
 
 
 def test_capture_period_is_not_timed(upstream_model_execution):
@@ -720,18 +755,30 @@ def test_capture_period_is_not_timed(upstream_model_execution):
 
     output = _run_step(runner)
 
-    assert runner._step_timing().active is False
-    assert output.get_output().ascend_step_us is None
+    assert runner._step_ring.active is False
+    assert not hasattr(output.get_output(), "ascend_step_us")
 
 
-def test_disabled_ring_creates_no_event_and_reports_none(upstream_model_execution):
+def test_disabled_ring_creates_no_event_and_returns_the_upstream_output(upstream_model_execution):
     runner = _make_runner(ring=st.StepStageEventRing())
 
-    with patch("torch.npu.Event") as npu_event:
+    with patch("torch.npu.Event") as npu_event, patch.object(st.AscendModelRunnerOutput, "from_output") as copy:
         result = _run_step(runner).get_output()
 
     npu_event.assert_not_called()
-    assert isinstance(result, st.AscendModelRunnerOutput) and result.ascend_step_us is None
+    # F-16: a worker that times nothing copies no field of the upstream output.
+    copy.assert_not_called()
+    assert type(result) is ModelRunnerOutput and result.req_ids == ["req-0"]
+
+
+def test_a_step_after_the_timing_tripped_is_returned_as_it_was(upstream_model_execution):
+    """F-16: once the ring tripped, every later step is returned without a copy, like on a rank that never timed."""
+    runner = _timed_runner({})
+    runner._step_ring.trip("test", RuntimeError("device error"))
+    upstream = ModelRunnerOutput(req_ids=["req-7"])
+
+    with patch.object(GPUModelRunner, "sample_tokens", return_value=upstream):
+        assert runner.sample_tokens(None) is upstream
 
 
 def test_plain_runner_output_is_reported_as_a_step(upstream_model_execution):
@@ -739,10 +786,8 @@ def test_plain_runner_output_is_reported_as_a_step(upstream_model_execution):
     plain = ModelRunnerOutput(req_ids=["req-1"])
 
     with patch.object(GPUModelRunner, "sample_tokens", return_value=plain):
-        # No step is being timed: the whole step is reported as untimed.
-        output = runner.sample_tokens(None)
-        assert isinstance(output, st.AscendModelRunnerOutput)
-        assert output.ascend_step_us is None
+        # No step is being timed: the output is returned as it is.
+        assert runner.sample_tokens(None) is plain
 
         # A timed step whose output is not an async output is read at once,
         # without waiting: only the stages before sampling exist here.
@@ -753,18 +798,15 @@ def test_plain_runner_output_is_reported_as_a_step(upstream_model_execution):
 
 
 def test_create_step_timing_follows_switch_and_rank(monkeypatch):
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.model_runner.make_step_timing",
-        lambda **kwargs: _ring(on_read=kwargs.get("on_read")),
-    )
+    monkeypatch.setattr(st, "make_step_timing", lambda runner: _ring())
     runner = _make_runner(ring=None)
 
     def create():
         return NPUModelRunner._create_step_timing(runner)
 
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.is_step_timing_rank", lambda: False)
+    monkeypatch.setattr(st, "is_step_timing_rank", lambda: False)
     assert create().enabled is False
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.is_step_timing_rank", lambda: True)
+    monkeypatch.setattr(st, "is_step_timing_rank", lambda: True)
     assert create().enabled is True
     runner.ascend_config.enable_step_stage_timing = False
     assert create().enabled is False
@@ -849,7 +891,8 @@ def test_timing_error_in_the_runner_never_changes_the_output(upstream_model_exec
         result = _run_step(runner).get_output()
 
     assert isinstance(result, ModelRunnerOutput) and result.req_ids == ["req-0"]
-    assert result.ascend_step_us is None
+    # The step was still timed when the ring tripped on reading it: it carries no timing, nothing else changed.
+    assert getattr(result, "ascend_step_us", None) is None
     assert ring.enabled is False and ring.tripped is not None
     warnings = [record for record in caplog.records if "step stage timing is switched off" in record.getMessage()]
     assert len(warnings) == 1
@@ -895,11 +938,23 @@ def test_stage_histogram_records_each_timed_stage_at_detail_level(monkeypatch):
     assert recorder.observed == []
 
 
-# ---- start-up self-checks of the step timing ---------------------------------------------------------------
+# ---- start-up self-check and the exits of a step ------------------------------------------------------------
 
 
 def _selfcheck_messages(caplog, item):
     return [record.getMessage() for record in caplog.records if f"item={item}" in record.getMessage()]
+
+
+def _step_without_forward_end(ring):
+    """A step whose FORWARD_END boundary was not recorded: forward and lm_head are untimed, the rest is timed."""
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    for boundary in (st.FORWARD_START, st.SAMPLING_START, st.SAMPLING_END):
+        _DEVICE.enqueue(100.0)
+        ring.mark(boundary)
+    step = ring.take_step()
+    _DEVICE.complete_to(_DEVICE.enqueue_us)
+    return step
 
 
 def test_ring_warns_once_when_its_first_steps_carry_no_timing(caplog):
@@ -909,11 +964,52 @@ def test_ring_warns_once_when_its_first_steps_carry_no_timing(caplog):
             ring.begin_step()  # a real step whose boundaries were never marked
             assert ring.read(ring.take_step()) == [None] * 5
 
-    assert _selfcheck_messages(caplog, "step.first_steps") == [st._EMPTY_READS_WARNING % st._EMPTY_READS_BEFORE_WARNING]
+    stages = " and ".join(st.STAGE_NAMES[stage] for stage in st._MANDATORY_STAGES)
+    assert _selfcheck_messages(caplog, "step.first_steps") == [
+        st._EMPTY_READS_WARNING % (stages, st._EMPTY_READS_BEFORE_WARNING)
+    ]
     assert ring.enabled is True  # a report, never a trip
 
 
-def test_ring_does_not_warn_once_a_read_carries_a_timing(caplog):
+def test_ring_warns_once_when_one_mandatory_stage_alone_stays_untimed(caplog):
+    """F-15: a moved hook that leaves one mandatory stage untimed is reported,
+    not only a step whose four stages are all untimed."""
+    ring = _ring()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        for _ in range(st._EMPTY_READS_BEFORE_WARNING - 1):
+            ring.read(_step_without_forward_end(ring))
+        assert _selfcheck_messages(caplog, "step.first_steps") == []
+        assert ring.read(_step_without_forward_end(ring)) == pytest.approx([100, None, None, 100, None], abs=1)
+        ring.read(_step_without_forward_end(ring))
+
+    assert _selfcheck_messages(caplog, "step.first_steps") == [
+        st._EMPTY_READS_WARNING % ("forward", st._EMPTY_READS_BEFORE_WARNING)
+    ]
+
+
+def _step_without_logits_boundary(ring):
+    """A step as batch-sharded sampling records it: no SAMPLING_START, so lm_head and sampling are untimed."""
+    ring.begin_step()
+    ring.mark(st.PREPARE_START)
+    for boundary in (st.FORWARD_START, st.FORWARD_END, st.SAMPLING_END):
+        _DEVICE.enqueue(100.0)
+        ring.mark(boundary)
+    step = ring.take_step()
+    _DEVICE.complete_to(_DEVICE.enqueue_us)
+    return step
+
+
+def test_ring_does_not_warn_for_stages_batch_sharded_sampling_leaves_untimed(caplog):
+    """lm_head and sampling are not mandatory: under batch-sharded sampling their boundary is never recorded."""
+    ring = _ring()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        for _ in range(2 * st._EMPTY_READS_BEFORE_WARNING):
+            assert ring.read(_step_without_logits_boundary(ring)) == pytest.approx([100, 100, None, None, None], abs=1)
+
+    assert _selfcheck_messages(caplog, "step.first_steps") == []
+
+
+def test_a_read_with_a_timing_resets_the_count_of_untimed_steps(caplog):
     ring = _ring()
     with caplog.at_level(logging.WARNING, logger="vllm"):
         for _ in range(st._EMPTY_READS_BEFORE_WARNING - 1):
@@ -922,98 +1018,92 @@ def test_ring_does_not_warn_once_a_read_carries_a_timing(caplog):
         step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0], with_draft=False)
         _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
         assert ring.read(step)[:4] == pytest.approx([100, 5000, 200, 300], abs=1)
-        for _ in range(st._EMPTY_READS_BEFORE_WARNING):
+        for _ in range(st._EMPTY_READS_BEFORE_WARNING - 1):
             ring.begin_step()
             ring.read(ring.take_step())
+        assert _selfcheck_messages(caplog, "step.first_steps") == []
+        ring.begin_step()
+        ring.read(ring.take_step())
 
-    assert _selfcheck_messages(caplog, "step.first_steps") == []
-
-
-def _runner_that_can_build_its_ring(monkeypatch):
-    from vllm_ascend.worker.v2 import model_runner
-
-    monkeypatch.setattr(model_runner, "make_step_timing", lambda **kwargs: _ring(on_read=kwargs.get("on_read")))
-    monkeypatch.setattr(model_runner, "is_step_timing_rank", lambda: True)
-    return model_runner, _make_runner(ring=None)
+    assert len(_selfcheck_messages(caplog, "step.first_steps")) == 1
 
 
-def test_building_the_ring_probes_the_publishers_at_startup(monkeypatch, caplog):
-    model_runner, runner = _runner_that_can_build_its_ring(monkeypatch)
+def _bind_exits_to(monkeypatch, histogram, trace):
+    """Make the next published step bind the exits of a step to the two stand-ins."""
+    import vllm_ascend.trace as trace_module
+    from vllm_ascend.observability.ms_metrics.handlers import step_stage
 
-    with caplog.at_level(logging.WARNING, logger="vllm"):
-        assert NPUModelRunner._create_step_timing(runner).enabled is True
-    assert _selfcheck_messages(caplog, "step.publishers") == []
+    monkeypatch.setattr(step_stage, "record_step_stage_handler", histogram)
+    monkeypatch.setattr(trace_module, "record_step_stages", trace)
+    monkeypatch.setattr(st, "_bound_exits", None)
 
-    # A publisher this build no longer has is reported when the ring is built, not with the first step.
-    missing = ("no.such.publisher", "record_nothing", "the nothing")
-    monkeypatch.setattr(model_runner, "_STEP_TIMING_PUBLISHERS", (*model_runner._STEP_TIMING_PUBLISHERS, missing))
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="vllm"):
-        assert NPUModelRunner._create_step_timing(runner).enabled is True
-    assert _selfcheck_messages(caplog, "step.publishers") == [
-        "ascend_diag_selfcheck item=step.publishers result=missing: no.such.publisher.record_nothing cannot be "
-        "imported in this build; the step timing will not reach the nothing"
+
+def test_a_read_step_reaches_both_exits_and_no_import_runs_on_later_steps(monkeypatch, caplog):
+    """F-23: the exits of a step are bound when the first step is published; a later step imports nothing."""
+    calls = []
+    _bind_exits_to(
+        monkeypatch,
+        lambda step_us, step_key: calls.append(("histograms", step_us)),
+        lambda step_us, step_key: calls.append(("trace", step_us, step_key)),
+    )
+    st.publish_step([1, 2, 3, 4, None], "step-7")
+    st.publish_step([5, 6, 7, 8, None], "step-8")
+    assert calls == [
+        ("histograms", [1, 2, 3, 4, None]),
+        ("trace", [1, 2, 3, 4, None], "step-7"),
+        ("histograms", [5, 6, 7, 8, None]),
+        ("trace", [5, 6, 7, 8, None], "step-8"),
     ]
+
+    def no_import(name, *args, **kwargs):
+        raise ImportError(f"{name} is not imported on the step")
+
+    monkeypatch.setattr(builtins, "__import__", no_import)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        st.publish_step([9, 10, 11, 12, None], "step-9")
+    assert calls[4:] == [("histograms", [9, 10, 11, 12, None]), ("trace", [9, 10, 11, 12, None], "step-9")]
+    assert [record.getMessage() for record in caplog.records] == []
 
 
 @pytest.mark.parametrize("failing", ["histograms", "trace"])
-def test_a_failing_publisher_is_reported_and_the_other_exit_of_the_step_still_runs(monkeypatch, caplog, failing):
-    import vllm_ascend.trace as trace_module
-    from vllm_ascend.observability.ms_metrics.handlers import step_stage
-    from vllm_ascend.worker.v2 import model_runner
-
-    class _PublisherError(Exception):
-        # The exception type is the argument of ``warning_once``, which dedupes per process on
-        # ``(logger, message, *args)``: a name that exists here only keeps this test order-independent.
+def test_a_failing_exit_is_reported_once_and_the_other_exit_still_runs(monkeypatch, caplog, failing):
+    class _ExitError(Exception):
+        # The exception type is an argument of ``warning_once``, which logs once per process for
+        # the same arguments: a type that exists here only keeps this test order-independent.
         pass
 
     calls = []
 
-    def histogram_exit(step_us):
-        calls.append("histograms")
-        if failing == "histograms":
-            raise _PublisherError("the histogram exit failed")
+    def exit_(name):
+        def record(step_us, step_key):
+            calls.append(name)
+            if name == failing:
+                raise _ExitError("the exit failed")
 
-    def trace_exit(step_us, step_key):
-        calls.append("trace")
-        if failing == "trace":
-            raise _PublisherError("the trace exit failed")
+        return record
 
-    monkeypatch.setattr(step_stage, "record_step_stage_handler", histogram_exit)
-    monkeypatch.setattr(trace_module, "record_step_stages", trace_exit)
-
+    _bind_exits_to(monkeypatch, exit_("histograms"), exit_("trace"))
     with caplog.at_level(logging.WARNING, logger="vllm"):
-        model_runner._publish_step_timing([1, 2, 3, 4, None], "step-7")
+        for _ in range(2):
+            st.publish_step([1, 2, 3, 4, None], "step-7")
 
-    # One exit failing neither skips the other nor reaches inference.
-    assert calls == ["histograms", "trace"]
+    # One exit failing neither skips the other nor reaches inference, and it is reported once.
+    assert calls == ["histograms", "trace"] * 2
     what = "the stage histograms" if failing == "histograms" else "the trace step stages"
-    assert [record.getMessage() for record in caplog.records if "could not record" in record.getMessage()] == [
-        f"Step stage timing could not record {what} (_PublisherError)"
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Step stage timing could not record {what} (_ExitError)"
     ]
 
 
-def test_a_switch_the_config_dropped_is_reported_at_startup(monkeypatch, caplog):
-    _, runner = _runner_that_can_build_its_ring(monkeypatch)
+def test_an_exit_this_build_lacks_is_reported_when_the_exits_are_bound(monkeypatch, caplog):
+    missing = ("no.such.publisher", "record_nothing", "the nothing")
+    monkeypatch.setattr(st, "_STEP_EXITS", (*st._STEP_EXITS, missing))
+    monkeypatch.setattr(st, "_bound_exits", None)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        st.publish_step([1, 2, 3, 4, None], "step-7")
 
-    def build(typed, written):
-        runner.ascend_config = typed
-        runner.vllm_config.additional_config = written
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="vllm"):
-            NPUModelRunner._create_step_timing(runner)
-        return _selfcheck_messages(caplog, "step.switch")
-
-    # The user switched the timing off, but the typed config the runner reads has no such field.
-    assert build(SimpleNamespace(), {"enable_step_stage_timing": False}) == [
-        "ascend_diag_selfcheck item=step.switch result=ignored: additional_config sets "
-        "enable_step_stage_timing=False but the model runner reads None; the config of this build drops the "
-        "switch and the step timing stays at its default"
+    assert _selfcheck_messages(caplog, "step.publishers") == [
+        "ascend_diag_selfcheck item=step.publishers result=missing: no.such.publisher.record_nothing cannot be "
+        "imported in this build; the step timing will not reach the nothing"
     ]
-    assert build(SimpleNamespace(enable_step_stage_timing=True), {"enable_step_stage_timing": "false"}) != []
-    # The typed config carries the written value, in either direction and with the lax bool rules.
-    assert build(SimpleNamespace(enable_step_stage_timing=False), {"enable_step_stage_timing": "false"}) == []
-    assert build(SimpleNamespace(enable_step_stage_timing=True), {"enable_step_stage_timing": 1}) == []
-    # A value AscendConfig rejects fails the start-up itself; nothing is added here.
-    assert build(SimpleNamespace(), {"enable_step_stage_timing": "maybe"}) == []
-    assert build(SimpleNamespace(), {"another_key": True}) == []
+    assert len(st._bound_exits) == 2  # the two exits the build has
