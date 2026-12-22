@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Transfer statistics and Prometheus metrics for Mooncake.
 
-Besides the connector's own per-transfer series, ``MooncakeKVConnectorStats``
-carries the slow batch summary of the pull worker's transfer buckets under
-``_ascend_p2p_slow_batch`` (see ``ascend_batch_stats``).
+Besides the connector's own per-transfer series, ``MooncakeKVConnectorStats`` carries the slow batch summary
+of the pull worker's transfer buckets under ``_ascend_p2p_slow_batch`` (see ``ascend_batch_stats``).
 """
 
 import copy
@@ -21,24 +20,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
 
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
-    BATCH_STATS_LOCK,
-    P2P_SLOW_BATCH_KEY,
-    AscendBatchStats,
-    batch_observed,
-    reduce_series,
-)
+from vllm_ascend.distributed.kv_transfer import ascend_batch_stats as batch
 
 _TRANSFER_KEYS = ("transfer_duration", "bytes_transferred", "num_failed_transfers")
 
 
 @dataclass
-class MooncakeKVConnectorStats(AscendBatchStats, KVConnectorStats):
+class MooncakeKVConnectorStats(batch.AscendBatchStats, KVConnectorStats):
     """D2D transfer statistics collected by a Mooncake worker, with the slow batch summary."""
 
     def __post_init__(self) -> None:
-        # A payload may carry only the Ascend batch summary: the transfer
-        # series then start empty instead of failing a later read.
+        # A payload may carry only the Ascend batch summary: the transfer series then start empty.
         for key in _TRANSFER_KEYS:
             self.data.setdefault(key, [])
 
@@ -59,22 +51,15 @@ class MooncakeKVConnectorStats(AscendBatchStats, KVConnectorStats):
         self.data["num_failed_transfers"].append(1)
 
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
-        with BATCH_STATS_LOCK:  # a worker thread may be recording a transfer bucket
+        with batch.BATCH_STATS_LOCK:  # a worker thread may be recording a transfer bucket
             previous = copy.copy(self)
             self.reset()
         return previous
 
-    def is_empty(self) -> bool:
-        return (
-            self.num_successful_transfers == 0
-            and not self.data["num_failed_transfers"]
-            and not batch_observed(P2P_SLOW_BATCH_KEY, self.data.get(P2P_SLOW_BATCH_KEY))
-        )
-
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for key, values in other.data.items():
-                if key != P2P_SLOW_BATCH_KEY:
+                if key != batch.P2P_SLOW_BATCH_KEY:
                     accumulator = self.data.setdefault(key, [])
                     assert isinstance(accumulator, list)
                     accumulator.extend(values)
@@ -82,7 +67,7 @@ class MooncakeKVConnectorStats(AscendBatchStats, KVConnectorStats):
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        slow = reduce_series(self.data, P2P_SLOW_BATCH_KEY)
+        slow = batch.reduce_series(self.data, (batch.P2P_SLOW_BATCH_KEY,))
         if self.num_successful_transfers == 0:
             return {
                 **slow,

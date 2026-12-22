@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Batch-level timing summaries the Ascend KV connectors add to their stats under ``_ascend_`` keys.
 
-A key keeps its raw figures in one process: the newest ``MAX_SAMPLES`` samples ``[duration_ms, *counters]``
-and the figures of every observation. The summary a consumer reads carries no samples, because the scheduler
-sends it with every step; summaries merged in the logger process add their sums and keep the larger maxima.
-Samples: ``_ascend_p2p_slow_batch`` ``[elapsed_ms, bytes, failed]`` is a Mooncake P2P transfer bucket, slow
-when it takes more than ``SLOW_BATCH_THRESHOLD_MS`` or fails; ``_ascend_pool_lookup`` ``[lookup_ms, lookups,
-longest_lookup_ms]`` is a scheduler interval of synchronous pool lookups; ``_ascend_pool_load`` ``[load_ms,
-requests]`` is a step of synchronous pool loading on the worker.
+A key keeps its raw figures in one process, the newest ``MAX_SAMPLES`` samples ``[duration_ms, *counters]`` and
+the figures of every observation. The summary a consumer reads carries no samples, because the scheduler sends
+it with every step; summaries merged in the logger process add their sums and keep the larger maxima. A sample
+of ``_ascend_p2p_slow_batch`` is a Mooncake P2P transfer bucket ``[elapsed_ms, bytes, failed]``, slow when it
+takes more than ``SLOW_BATCH_THRESHOLD_MS`` or fails; one of ``_ascend_pool_lookup`` a scheduler interval of
+synchronous pool lookups ``[lookup_ms, lookups, longest_lookup_ms]``; one of ``_ascend_pool_load`` a loading
+step of the worker ``[load_ms, requests]``.
 """
 
 import threading
@@ -22,6 +22,7 @@ P2P_SLOW_BATCH_KEY = f"{ASCEND_KEY_PREFIX}p2p_slow_batch"
 POOL_LOOKUP_KEY = f"{ASCEND_KEY_PREFIX}pool_lookup"
 POOL_LOAD_KEY = f"{ASCEND_KEY_PREFIX}pool_load"
 ASCEND_BATCH_STATS_KEYS = (P2P_SLOW_BATCH_KEY, POOL_LOOKUP_KEY, POOL_LOAD_KEY)
+_POOL_KEYS = (POOL_LOOKUP_KEY, POOL_LOAD_KEY)  # the keys whose series reduce_series names unless told otherwise
 SLOW_BATCH_THRESHOLD_MS = 100.0  # a P2P transfer bucket slower than this, or failed, is a slow batch
 MAX_SAMPLES = 256  # the newest raw observations a key keeps; its figures cover every observation
 _SAMPLES = "samples"
@@ -43,16 +44,15 @@ _SERIES = (
     (POOL_LOAD_KEY, "p90_ms", "ascend_store_pool_load_p90_ms"),
     (POOL_LOAD_KEY, "requests", "ascend_store_pool_load_requests"),
 )
-# Stat objects are recorded into, swapped and cloned under this lock: worker
-# threads record their batches while the statistics interval hands them out.
+# Stat objects are recorded into, swapped and cloned under this lock: worker threads record their batches
+# while the statistics interval hands them out.
 BATCH_STATS_LOCK = threading.RLock()
 
 
 def new_batch_stats(key: str) -> dict[str, Any]:
     """The raw figures of ``key`` before its first observation."""
     names = ["count", "total_ms", "max_ms", *_POOL_FIGURES.get(key, ())]
-    if key == P2P_SLOW_BATCH_KEY:
-        names += ["buckets", "bucket_max_ms", "slow_bytes", "slow_failed"]
+    names += ["buckets", "bucket_max_ms", "slow_bytes", "slow_failed"] if key == P2P_SLOW_BATCH_KEY else []
     return {_SAMPLES: [], **dict.fromkeys(names, 0)}
 
 
@@ -75,8 +75,7 @@ def record_sample(key: str, stats: dict[str, Any], sample: Sequence[float]) -> N
         stats["total_ms"] += duration
         stats["max_ms"] = max(stats["max_ms"], duration)
         for name, column in _POOL_FIGURES.get(key, {}).items():
-            added = sample[column]
-            stats[name] = max(stats[name], added) if name.endswith("_ms") else stats[name] + added
+            stats[name] = max(stats[name], sample[column]) if name.endswith("_ms") else stats[name] + sample[column]
 
 
 def batch_observed(key: str, stats: dict[str, Any] | None) -> bool:
@@ -88,8 +87,8 @@ def batch_observed(key: str, stats: dict[str, Any] | None) -> bool:
 def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str, Any] | None) -> dict[str, Any] | None:
     """The observations of both sides in a new dict, or ``target`` itself when ``source`` holds none.
 
-    Two raw sides keep the newest ``MAX_SAMPLES`` samples. A summarized side has
-    no samples, so both are summarized first.
+    Two raw sides keep the newest ``MAX_SAMPLES`` samples; a summarized side has no samples, so both are
+    summarized first.
     """
     if not batch_observed(key, source):
         return target
@@ -128,12 +127,9 @@ def percentile(values: Sequence[float], fraction: float) -> float:
     return sorted(values)[max(ceil(fraction * len(values)) - 1, 0)]
 
 
-def reduce_series(data: dict[str, Any], *keys: str) -> dict[str, int | float]:
-    """The default logger's ``reduce()`` series of ``keys`` in the ``data`` of a stat class.
-
-    A key that is absent, or whose ``count`` is zero (a slow batch key without
-    a slow batch), adds no series.
-    """
+def reduce_series(data: dict[str, Any], keys: Sequence[str] = _POOL_KEYS) -> dict[str, int | float]:
+    """The default logger's ``reduce()`` series of ``keys`` in the ``data`` of a stat class; a key that is absent
+    or whose ``count`` is zero (a slow batch key without a slow batch) adds no series."""
     series = {}
     for key in keys:
         summary = summarize_batch_stats(key, data.get(key))
@@ -143,11 +139,8 @@ def reduce_series(data: dict[str, Any], *keys: str) -> dict[str, int | float]:
 
 
 class AscendBatchStats:
-    """The ``_ascend_`` keys in the ``data`` of a connector's stat class.
-
-    The class records them, summarizes them for the payload without the
-    samples and merges them; the other series of the stat class stay its own.
-    """
+    """The ``_ascend_`` keys in the ``data`` of a connector's stat class: recording, the payload without the
+    samples and the merge; the other series of the stat class stay its own."""
 
     def record_batch(self, key: str, *sample: float) -> None:
         with BATCH_STATS_LOCK:  # the stat dict is taken under the lock a swap hands it out with
@@ -168,17 +161,22 @@ class AscendBatchStats:
             self.record_batch(POOL_LOAD_KEY, load_ms, requests)
 
     def is_empty(self) -> bool:
-        # A batch key without observations is empty; any other value is content.
-        return not any(not isinstance(value, dict) or batch_observed(key, value) for key, value in self.data.items())
+        # Content is an observed batch key, a non-empty list (a series) or a value of another type: a counter
+        # is content even when it is zero, so that a gauge which went back to zero is still reported.
+        return not any(
+            batch_observed(key, value) if isinstance(value, dict) else bool(value) if isinstance(value, list) else True
+            for key, value in self.data.items()
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """The payload of these stats: every batch key that holds observations, as its summary."""
         data = dict(self.data)
-        for key in ASCEND_BATCH_STATS_KEYS:
-            stats = data.pop(key, None)
-            if batch_observed(key, stats):
-                data[key] = summarize_batch_stats(key, stats)
-        return data
+        summaries = {
+            key: summarize_batch_stats(key, data.pop(key))
+            for key in ASCEND_BATCH_STATS_KEYS
+            if batch_observed(key, data.get(key))
+        }
+        return data | summaries
 
     def merge_ascend_batch_stats(self, other: Any) -> Any:
         """Add the batch observations of ``other`` to these stats; returns ``self``."""
@@ -189,13 +187,9 @@ class AscendBatchStats:
 
 
 class SyncPoolBatchStats:
-    """The lookups and loads of a connector whose synchronous pool keeps the step waiting, timed per batch.
-
-    ``time_lookups`` and ``time_loads`` switch the scheduler side and the
-    worker side on. The batches go into stat objects of the connector's own
-    stat class, so that class aggregates the ``_ascend_`` keys; ``take`` hands
-    out the object recorded since its last call.
-    """
+    """The lookups of the scheduler side and the loads of the worker side of a connector whose synchronous pool
+    keeps the step waiting. ``time_lookups`` and ``time_loads`` switch a side on; the batches go into stat
+    objects of the connector's own stat class, and ``take`` hands out the one recorded since its last call."""
 
     def __init__(self, new_stats: Callable[[], Any]) -> None:
         self._new_stats = new_stats
@@ -204,11 +198,9 @@ class SyncPoolBatchStats:
         self._loads: Any | None = None
 
     def time_lookups(self) -> None:
-        """From now on every ``time_lookup`` counts as one lookup of the current scheduler interval."""
         self._lookups = self._new_stats()
 
     def time_loads(self) -> None:
-        """From now on every ``time_load`` is recorded as one loading step."""
         self._loads = self._new_stats()
 
     @staticmethod
@@ -241,11 +233,7 @@ class SyncPoolBatchStats:
         self._loads.record_pool_load_step(load_ms, requests)
 
     def take(self) -> Any | None:
-        """The stat object of the lookups or the loads since the last call, or ``None`` without observations.
-
-        Lookups and loads are timed in different processes (the scheduler's
-        and the worker's), so one call returns the one that applies.
-        """
+        """The stat object of the lookups or the loads since the last call, or ``None`` without observations."""
         with BATCH_STATS_LOCK:
             lookups, self._lookups = self._lookups, None if self._lookups is None else self._new_stats()
             loads, self._loads = self._loads, None if self._loads is None else self._new_stats()

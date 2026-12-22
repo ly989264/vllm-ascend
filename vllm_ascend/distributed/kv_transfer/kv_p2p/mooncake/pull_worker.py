@@ -1653,13 +1653,12 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """The worker's transfer statistics plus the transfer buckets of its receiving thread."""
         stats = super().get_kv_connector_stats()
-        # The receiving thread is read by name: a build that renamed it is reported once here
-        # instead of raising from every statistics interval.
+        # The receiving thread is read by name: a build that renamed it is reported once, not on every interval.
         thread = getattr(self, "_recving_thread", None)
         if thread is None:
             logger.error_once(
-                "ascend_diag_selfcheck item=mooncake.receiving_thread result=missing: %s has no "
-                "_recving_thread in this build; the transfer buckets of its receiving thread are not reported",
+                "ascend_diag_selfcheck item=mooncake.receiving_thread result=missing: %s has no _recving_thread "
+                "in this build; the transfer buckets of its receiving thread are not reported",
                 type(self).__name__,
             )
         # The thread records its buckets under the lock clone_and_reset swaps them with.

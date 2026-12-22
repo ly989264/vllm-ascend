@@ -130,9 +130,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self.use_layerwise_range,
                 )
 
-        # A synchronous pool keeps the step waiting for its lookups and loads;
-        # their time per batch is reported through the connector stats, as the
-        # AscendStore connector reports it.
+        # A synchronous pool keeps the step waiting for its lookups and loads; their time per batch is
+        # reported through the connector stats, as the AscendStore connector reports it.
         pool = self.connector_scheduler if role == KVConnectorRole.SCHEDULER else self.connector_worker
         self._pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
         if not pool.load_async:

@@ -14,12 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
 
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
-    POOL_LOAD_KEY,
-    POOL_LOOKUP_KEY,
-    AscendBatchStats,
-    reduce_series,
-)
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import AscendBatchStats, reduce_series
 
 LOAD_GET_HISTOGRAM_BUCKETS = (
     1e-3,
@@ -66,7 +61,7 @@ class AscendStoreKVConnectorStats(AscendBatchStats, KVConnectorStats):
             reduced["ascend_store_load_get_count"] = len(durations)
             reduced["ascend_store_load_get_avg_ms"] = round(fmean(durations) * 1e3, 3)
             reduced["ascend_store_load_get_keys"] = self.data.get("load_get_keys", 0)
-        reduced.update(reduce_series(self.data, POOL_LOOKUP_KEY, POOL_LOAD_KEY))
+        reduced.update(reduce_series(self.data))
         return reduced
 
     def record_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:

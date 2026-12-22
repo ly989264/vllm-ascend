@@ -279,9 +279,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None
         self.dspark_prefix_cache_enabled = False
-        # A synchronous pool keeps the step waiting for its lookups and loads; their time per batch is
-        # reported through the connector stats. The pool's own switch is the effective one: SWA bounded
-        # replay loads asynchronously whatever the configuration says.
+        # A synchronous pool keeps the step waiting for its lookups and loads; their time per batch is reported
+        # through the connector stats. The pool's own switch is the effective one (SWA bounded replay loads
+        # asynchronously whatever the configuration says).
         load_async = extra_config.get("load_async", False)
 
         if role == KVConnectorRole.SCHEDULER:
