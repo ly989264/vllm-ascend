@@ -1120,8 +1120,14 @@ def test_engine_core_wraps_fail_open(monkeypatch):
     _warm_up(scheduler)
     request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
     scheduler.add_request(request)
-    monkeypatch.setattr(diag, "_accumulate_step", _boom)
     monkeypatch.setattr(diag, "_fold_schedule", _boom)
+    # A wrap holds its step from the mount: the wrap of update_from_output is mounted again
+    # around the upstream method with a step that fails.
+    monkeypatch.setattr(
+        diag._SCHEDULER,
+        "update_from_output",
+        diag._guarded(_boom, diag._SCHEDULER.update_from_output.__wrapped__),
+    )
 
     terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],))
 
@@ -1135,18 +1141,30 @@ def test_engine_core_wraps_fail_open(monkeypatch):
     assert _run_request(scheduler, other, ([1, 2, 3, 4, 5],)).kv_transfer_params is None
 
 
-def test_frontend_wraps_fail_open(monkeypatch):
-    monkeypatch.setattr(diag, "_record_finished", _boom)
-    monkeypatch.setattr(diag, "_unwrap", _boom)
+def test_frontend_wraps_fail_open(monkeypatch, caplog):
+    # A wrap holds its step from the mount: the two frontend wraps are mounted again around
+    # the upstream methods with a step that fails.
+    for name, after in (("process_outputs", False), ("_update_stats_from_finished", True)):
+        monkeypatch.setattr(
+            OutputProcessor, name, diag._guarded(_boom, getattr(OutputProcessor, name).__wrapped__, after=after)
+        )
     processor = OutputProcessor(None, collect_stats=True)
     queue = _queue("id-11")
     processor.add_request(_engine_request("id-11"), "prompt", queue=queue)
     last = IterationStats()
+    logger_module._print_error_once.cache_clear()
 
-    processor.process_outputs([_terminal_output("id-11", {"v": 1})], time.time() + 10, last)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        processor.process_outputs([_terminal_output("id-11", {"v": 1})], time.time() + 10, last)
 
     assert len(last.finished_requests) == 1
     assert _collect(queue).finished
+    assert [
+        message.split(" failed ", 1)[0].split("patch_servingbench_diag: ", 1)[1] for message in _diag_reports(caplog)
+    ] == [
+        "OutputProcessor.process_outputs",
+        "OutputProcessor._update_stats_from_finished",
+    ]
 
 
 def test_original_exceptions_still_propagate():
@@ -1258,7 +1276,7 @@ def test_a_call_shape_the_wrap_does_not_know_is_reported_once_and_passed_through
     def original(self, scheduler_output, runner_output):
         calls.append((scheduler_output, runner_output))
 
-    wrapped = diag._wrap_update_from_output(original)
+    wrapped = diag._guarded(diag._accumulate_step, original)
     scheduler_output, runner_output = object(), object()
     logger_module._print_error_once.cache_clear()
     with caplog.at_level(logging.WARNING, logger="vllm"):
@@ -1372,13 +1390,23 @@ def test_the_timed_wraps_report_a_failure_and_still_return_the_result(caplog):
 
 def test_terminal_injection_copies_the_connector_params_instead_of_changing_them():
     connector_params = {"remote_block_ids": [7, 8]}
-    carrier = {"v": 1}
+    request = SimpleNamespace()
 
-    terminal_params = diag._attach_diag(connector_params, carrier)
+    def free_request(self, request):
+        return connector_params
 
-    assert terminal_params == {**connector_params, DIAG_KEY: carrier}
+    terminal_params = diag._wrap_free_request(free_request)(None, request)
+
+    assert terminal_params.pop(DIAG_KEY) == diag._build_diag(request)
+    assert terminal_params == {"remote_block_ids": [7, 8]}
     assert connector_params == {"remote_block_ids": [7, 8]}
-    assert diag._attach_diag(None, carrier) == {DIAG_KEY: carrier}
+    # Without connector params the carrier gets a dict of its own.
+    assert set(diag._wrap_free_request(lambda self, request: None)(None, request)) == {DIAG_KEY}
+    # vLLM's (kv_transfer_params, ec_transfer_params) keeps its shape.
+    assert diag._wrap_free_request(lambda self, request: (connector_params, "ec"))(None, request) == (
+        {**connector_params, DIAG_KEY: diag._build_diag(request)},
+        "ec",
+    )
 
 
 def test_connector_params_of_a_finished_request_are_not_changed_in_place():
@@ -1452,7 +1480,7 @@ def test_a_failure_on_one_output_does_not_leave_the_carrier_on_the_others():
     processor.add_request(_engine_request("id-15"), "prompt", queue=queue)
     terminal = _terminal_output("id-15", {"v": 1})
 
-    diag._unwrap(processor, [_UnreadableOutput(), terminal], 100.0)
+    diag._unwrap(processor, ([_UnreadableOutput(), terminal], 100.0), {})
 
     assert terminal.kv_transfer_params is None
     assert processor.request_states["id-15"]._ascend_diag == {"v": 1}
@@ -1465,6 +1493,29 @@ def test_an_output_without_a_dict_keeps_its_kv_transfer_params():
     output = EngineCoreOutput(request_id="id-16", new_token_ids=[1], kv_transfer_params=None)
     output.kv_transfer_params = ["the connector's own value"]
 
-    diag._unwrap(processor, [output], 100.0)
+    diag._unwrap(processor, ([output], 100.0), {})
 
     assert output.kv_transfer_params == ["the connector's own value"]
+
+
+# ---------------------------------------------------------------------------
+# max_itl: a frame without output has no interval
+# ---------------------------------------------------------------------------
+
+
+def test_an_empty_terminal_frame_is_not_an_inter_token_interval():
+    # EngineCore can end a request with a frame that carries no token, for example a
+    # FinishReason.ERROR raised between two steps. The wait for that frame is not an
+    # inter-token latency, so it does not reach max_itl.
+    processor = OutputProcessor(None, collect_stats=True)
+    queue = _queue("id-17")
+    processor.add_request(_engine_request("id-17"), "prompt", queue=queue)
+    t0 = time.time() + 10
+    processor.process_outputs([EngineCoreOutput("id-17", [1])], t0, IterationStats())
+    processor.process_outputs([EngineCoreOutput("id-17", [2])], t0 + 0.5, IterationStats())
+    last = IterationStats()
+
+    processor.process_outputs([EngineCoreOutput("id-17", [], finish_reason=FinishReason.ERROR)], t0 + 30, last)
+
+    assert last.finished_requests[0].finish_reason == FinishReason.ERROR
+    assert last._ascend_finished[0]["max_itl"] == pytest.approx(0.5)

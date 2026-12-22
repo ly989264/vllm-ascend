@@ -47,19 +47,30 @@ _KV_SEGMENT = {
     (KV_FETCH_IN_PROGRESS, KV_FETCH_COMPLETED_WAITING): 1,  # start_load_kv
     (KV_FETCH_COMPLETED_WAITING, None): 2,  # kv_ready_wait
 }
+_FAILED = "patch_servingbench_diag: %s failed (%s); its diagnostics are skipped for this call."
 
 
 def _report(where: str, exc: Exception) -> None:
-    logger.error_once(
-        "patch_servingbench_diag: %s failed (%s); its diagnostics are skipped for this call.",
-        where,
-        type(exc).__name__,
-    )
+    logger.error_once(_FAILED, where, type(exc).__name__)
 
 
 def _arg(args: tuple, kwargs: dict, index: int, name: str) -> Any:
-    """The argument upstream passes at position ``index``, or by keyword under ``name``."""
     return args[index] if len(args) > index else kwargs[name]
+
+
+def _guarded(step: Any, original: Any, *, after: bool = False) -> Any:
+    # A wrap that runs ``step(self, args, kwargs)`` before or after the original; a failing step is reported once.
+    @functools.wraps(original)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if after:
+            result = original(self, *args, **kwargs)
+        try:
+            step(self, args, kwargs)
+        except Exception as exc:
+            _report(wrapper.__qualname__, exc)
+        return result if after else original(self, *args, **kwargs)
+
+    return wrapper
 
 
 # The requests the ``schedule()`` call in progress timed for hash, lookup or alloc,
@@ -71,10 +82,7 @@ _IN_LOOKUP: contextvars.ContextVar[bool] = contextvars.ContextVar("ascend_diag_i
 
 
 def _make_timed(segment: int, on_self: bool = False, reentrant: bool = False) -> Any:
-    """Time a hash/lookup/alloc method of ``Request`` (the request is ``self`` when
-    ``on_self`` is set) or of ``KVCacheManager`` (its first argument). ``reentrant``:
-    the outer of the two lookups times it; the nested one is passed through untimed.
-    """
+    # ``on_self``: the request is ``self``. ``reentrant``: only the outer of two nested lookups is timed.
 
     def make(original: Any) -> Any:
         @functools.wraps(original)
@@ -107,15 +115,7 @@ def _make_timed(segment: int, on_self: bool = False, reentrant: bool = False) ->
 
 
 def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: list[Any]) -> None:
-    """Fold this call's segments into the buckets of every request it timed or scheduled,
-    so the cost does not grow with the number of requests the scheduler holds.
-
-    ``_ascend_sched`` is ``[first-step group, later-steps group]``, a group being
-    ``[outer, hash, lookup, alloc]`` in microseconds. The first-step group takes the
-    call that first schedules the request and every earlier call that timed it, every
-    later call goes to the other. A timed request carries the outer duration of every
-    call that timed it, whether or not that call scheduled it.
-    """
+    # ``_ascend_sched`` is ``[first-step group, later-steps group]``, a group being ``[outer, hash, lookup, alloc]``.
     scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
     involved = {request.request_id: request for request in timed}
     for req_id in scheduled:
@@ -125,6 +125,7 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
         groups = getattr(request, "_ascend_sched", None)
         if groups is None:
             groups = request._ascend_sched = [None, None]
+        # The first-step group takes the call that first schedules the request and every earlier call that timed it.
         first = not getattr(request, "_ascend_sched_scheduled", False)
         if req_id in scheduled:
             request._ascend_sched_scheduled = True
@@ -137,12 +138,7 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
 
 
 def _wrap_scheduler_init(original: Any) -> Any:
-    """After ``Scheduler.__init__``, bind a timing version of ``schedule()`` on the instance.
-
-    The instance binding covers every scheduler class, including those with their own
-    ``schedule()``; a ``super().schedule()`` inside them resolves through the class MRO
-    and is not timed twice.
-    """
+    # The instance binding covers every scheduler class; a ``super().schedule()`` inside them is not timed twice.
 
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -170,11 +166,9 @@ def _wrap_scheduler_init(original: Any) -> Any:
     return wrapper
 
 
-def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
-    """Add this step's five stage durations to every request in the batch; each request
-    records the whole step. Runs before the upstream ``update_from_output``, which frees
-    the requests that finish in this step.
-    """
+def _accumulate_step(scheduler: Any, args: tuple, kwargs: dict) -> None:
+    # Runs before the upstream ``update_from_output``, which frees the requests that finish in this step.
+    model_runner_output = _arg(args, kwargs, 1, "model_runner_output")
     step_us = getattr(model_runner_output, "ascend_step_us", None)
     if not isinstance(step_us, (list, tuple)) or len(step_us) != len(_STAGES):
         step_us = None
@@ -197,12 +191,10 @@ def _accumulate_step(scheduler: Any, model_runner_output: Any) -> None:
                     rest[stage] = value if rest[stage] is None else rest[stage] + value
 
 
-def _settle_kv_fetch(request: Any, stage: str | None) -> None:
-    """Close the wait that ends when ``request`` moves to ``stage``.
-
-    ``_ascend_kv`` is ``[stage, entered at ns, queue_time, start_load_kv, kv_ready_wait]``;
-    the three durations are microseconds, or None until the transition that ends them.
-    """
+def _settle_kv_fetch(self: Any, args: tuple, kwargs: dict) -> None:
+    # ``_ascend_kv`` is ``[stage, entered at ns, queue_time, start_load_kv, kv_ready_wait]``, durations in microseconds.
+    request = _arg(args, kwargs, 0, "request")
+    stage = _arg(args, kwargs, 1, "stage")
     state = getattr(request, "_ascend_kv", None)
     now_ns = time.monotonic_ns()
     if state is None:
@@ -226,7 +218,6 @@ _CLAMP_WARNING = (
 
 
 def _sched_group(group: list[int] | None) -> list[int | None]:
-    """One scheduling group as the carrier holds it: ``[hash, lookup, alloc, other]``."""
     if group is None:
         return [None] * 4
     outer, block_hash, lookup, alloc = group
@@ -238,7 +229,6 @@ def _sched_group(group: list[int] | None) -> list[int | None]:
 
 
 def _build_diag(request: Any) -> dict[str, Any]:
-    """Snapshot of a request's diagnostics, taken before the request is freed."""
     first = getattr(request, "_ascend_first", None)
     rest = getattr(request, "_ascend_rest", None)
     sched = getattr(request, "_ascend_sched", None) or (None, None)
@@ -256,11 +246,6 @@ def _build_diag(request: Any) -> dict[str, Any]:
     }
 
 
-def _attach_diag(kv_transfer_params: Any, diag: dict[str, Any]) -> dict[str, Any]:
-    """A shallow copy that carries the carrier; the connector's own dict is left as it is."""
-    return {**(kv_transfer_params or {}), _DIAG_KEY: diag}
-
-
 # ``type`` of the TypedDicts that make up ``vllm.inputs.EngineInput``.
 _ENGINE_INPUT_TYPES = ("token", "embeds", "multimodal", "enc_dec")
 
@@ -273,8 +258,6 @@ _HANDOFF: contextvars.ContextVar[tuple[object, float | None] | None] = contextva
 
 
 def _make_render_async(original: Any, prompt_key: str, engine_inputs: Any) -> Any:
-    """Time a renderer entry and write ``tokenizer_time`` into every engine input it renders."""
-
     @functools.wraps(original)
     async def render(self: Any, *args: Any, **kwargs: Any) -> Any:
         start = time.monotonic()
@@ -297,15 +280,10 @@ def _make_render_async(original: Any, prompt_key: str, engine_inputs: Any) -> An
 
 
 def _make_async_llm_add_request(original: Any) -> Any:
-    """Hand the ``tokenizer_time`` of the engine input to the ``OutputProcessor.add_request``
-    calls the original makes; the handoff ends when the call returns or raises.
-    """
-
     @functools.wraps(original)
     async def add_request(self: Any, request_id: Any, prompt: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            # A rendered engine input carries the value, or 0.0 without the key (the D-side
-            # reuse path forwards token ids without going through a renderer entry).
+            # A rendered engine input carries the value, or 0.0 without the key (D-side reuse skips the renderer).
             rendered = isinstance(prompt, dict) and prompt.get("type") in _ENGINE_INPUT_TYPES
             value = prompt.get("tokenizer_time", 0.0) if rendered else None
         except Exception as exc:
@@ -321,10 +299,6 @@ def _make_async_llm_add_request(original: Any) -> Any:
 
 
 def _wrap_add_request(original: Any) -> Any:
-    """Around ``OutputProcessor.add_request``: keep the frontend-side values of the request
-    on its ``RequestState``, in its ``_ascend_frontend`` dictionary.
-    """
-
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         submit_end_ts = time.monotonic()
@@ -344,10 +318,12 @@ def _wrap_add_request(original: Any) -> Any:
     return wrapper
 
 
-def _record_finished(req_state: Any, iteration_stats: Any) -> None:
-    """One entry per finished request in ``IterationStats._ascend_finished``, keyed by the
-    index of its ``FinishedRequestStats``, so the children of an n > 1 request keep one each.
-    """
+def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
+    # Keyed by the index of the request's ``FinishedRequestStats``, so the children of an n > 1 request keep one each.
+    iteration_stats = _arg(args, kwargs, 2, "iteration_stats")
+    if iteration_stats is None:  # vLLM passes None when it does not collect stats
+        return
+    req_state = _arg(args, kwargs, 0, "req_state")
     sidecar = getattr(req_state, "_ascend_frontend", None) or {}
     stats = req_state.stats
     finished = getattr(iteration_stats, "_ascend_finished", None)
@@ -367,30 +343,10 @@ def _record_finished(req_state: Any, iteration_stats: Any) -> None:
     }
 
 
-def _wrap_stats_from_finished(original: Any) -> Any:
-    """After ``_update_stats_from_finished``: record the finished request. vLLM passes
-    ``iteration_stats=None`` when it does not collect stats (``--disable-log-stats``).
-    """
-
-    @functools.wraps(original)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original(self, *args, **kwargs)
-        try:
-            iteration_stats = _arg(args, kwargs, 2, "iteration_stats")
-            if iteration_stats is not None:
-                _record_finished(_arg(args, kwargs, 0, "req_state"), iteration_stats)
-        except Exception as exc:
-            _report("OutputProcessor._update_stats_from_finished", exc)
-        return result
-
-    return wrapper
-
-
-def _unwrap(self: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> None:
-    """Pop the carrier of every output, then keep on the ``RequestState`` what the finished
-    request needs.
-    """
-    for output in engine_core_outputs:
+def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
+    # Pops the carrier of every output, then keeps on the ``RequestState`` what the finished request needs.
+    engine_core_timestamp = _arg(args, kwargs, 1, "engine_core_timestamp")
+    for output in _arg(args, kwargs, 0, "engine_core_outputs"):
         try:
             params = output.kv_transfer_params
             diag = None
@@ -408,9 +364,9 @@ def _unwrap(self: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> 
                 sidecar["num_local_cached_tokens"] = output.prefill_stats.num_local_cached_tokens
                 sidecar["num_external_cached_tokens"] = output.prefill_stats.num_external_cached_tokens
             stats = req_state.stats
-            # The interval IterationStats.update_from_output records for this step; read
-            # before that call overwrites last_token_ts.
-            if stats is not None and engine_core_timestamp is not None and not req_state.is_prefilling:
+            # Read before IterationStats.update_from_output overwrites last_token_ts. An empty frame has no interval.
+            has_output = bool(output.new_token_ids or getattr(output, "pooling_output", None) is not None)
+            if has_output and stats is not None and engine_core_timestamp is not None and not req_state.is_prefilling:
                 itl = engine_core_timestamp - stats.last_token_ts
                 if sidecar.get("max_itl") is None or itl > sidecar["max_itl"]:
                     sidecar["max_itl"] = itl
@@ -418,25 +374,7 @@ def _unwrap(self: Any, engine_core_outputs: Any, engine_core_timestamp: Any) -> 
             _report("OutputProcessor.process_outputs", exc)
 
 
-def _wrap_process_outputs(original: Any) -> Any:
-    """Before ``process_outputs``: pop the carrier, before anything else reads the output."""
-
-    @functools.wraps(original)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            _unwrap(self, _arg(args, kwargs, 0, "engine_core_outputs"), _arg(args, kwargs, 1, "engine_core_timestamp"))
-        except Exception as exc:
-            _report("OutputProcessor.process_outputs", exc)
-        return original(self, *args, **kwargs)
-
-    return wrapper
-
-
 def _wrap_free_request(original: Any) -> Any:
-    """Around ``Scheduler._free_request``: snapshot the diagnostics before the request is
-    released, then put them into the returned ``kv_transfer_params``.
-    """
-
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         diag = None
@@ -447,44 +385,13 @@ def _wrap_free_request(original: Any) -> Any:
         result = original(self, *args, **kwargs)
         try:
             if diag is not None:
-                # vLLM returns (kv_transfer_params, ec_transfer_params).
+                # vLLM returns (kv_transfer_params, ec_transfer_params); the copy leaves the connector's dict as it is.
                 if isinstance(result, tuple):
-                    result = (_attach_diag(result[0], diag), *result[1:])
+                    result = ({**(result[0] or {}), _DIAG_KEY: diag}, *result[1:])
                 else:
-                    result = _attach_diag(result, diag)
+                    result = {**(result or {}), _DIAG_KEY: diag}
         except Exception as exc:
             _report("Scheduler._free_request", exc)
-        return result
-
-    return wrapper
-
-
-def _wrap_update_from_output(original: Any) -> Any:
-    """Before ``update_from_output``: accumulate the step while the requests that finish
-    in it are still held by the scheduler.
-    """
-
-    @functools.wraps(original)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            _accumulate_step(self, _arg(args, kwargs, 1, "model_runner_output"))
-        except Exception as exc:
-            _report("Scheduler.update_from_output", exc)
-        return original(self, *args, **kwargs)
-
-    return wrapper
-
-
-def _wrap_set_kv_fetch_stage(original: Any) -> Any:
-    """After ``_set_kv_fetch_stage``: close the KV fetch wait that ends at this transition."""
-
-    @functools.wraps(original)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original(self, *args, **kwargs)
-        try:
-            _settle_kv_fetch(_arg(args, kwargs, 0, "request"), _arg(args, kwargs, 1, "stage"))
-        except Exception as exc:
-            _report("Scheduler._set_kv_fetch_stage", exc)
         return result
 
     return wrapper
@@ -500,12 +407,11 @@ _SCHEDULER = next(
 _CHAT = functools.partial(_make_render_async, prompt_key="conversations", engine_inputs=lambda result: result[1])
 _CMPL = functools.partial(_make_render_async, prompt_key="prompts", engine_inputs=lambda result: result)
 
-# (sub-item, class, method, wrapper factory). A factory of None is the ``schedule()`` timing
-# version: the ``Scheduler.__init__`` wrap binds it on the instance, not on the class.
+# (sub-item, class, method, wrapper factory). None: ``schedule()``, timed through the ``Scheduler.__init__`` wrap.
 MOUNTS = (
     ("B", OutputProcessor, "add_request", _wrap_add_request),
-    ("B", OutputProcessor, "_update_stats_from_finished", _wrap_stats_from_finished),
-    ("C", OutputProcessor, "_update_stats_from_finished", _wrap_stats_from_finished),
+    ("B", OutputProcessor, "_update_stats_from_finished", functools.partial(_guarded, _record_finished, after=True)),
+    ("C", OutputProcessor, "_update_stats_from_finished", functools.partial(_guarded, _record_finished, after=True)),
     ("D", BaseRenderer, "render_chat_async", _CHAT),
     ("D", BaseRenderer, "render_cmpl_async", _CMPL),
     ("D", AsyncLLM, "add_request", _make_async_llm_add_request),
@@ -516,17 +422,14 @@ MOUNTS = (
     ("F", KVCacheManager, "allocate_slots", _make_timed(2)),
     ("F", _SCHEDULER, "__init__", _wrap_scheduler_init),
     ("F", _SCHEDULER, "schedule", None),
-    ("F", _SCHEDULER, "update_from_output", _wrap_update_from_output),
-    ("G", _SCHEDULER, "_set_kv_fetch_stage", _wrap_set_kv_fetch_stage),
+    ("F", _SCHEDULER, "update_from_output", functools.partial(_guarded, _accumulate_step)),
+    ("G", _SCHEDULER, "_set_kv_fetch_stage", functools.partial(_guarded, _settle_kv_fetch, after=True)),
     ("H", _SCHEDULER, "_free_request", _wrap_free_request),
-    ("H", OutputProcessor, "process_outputs", _wrap_process_outputs),
+    ("H", OutputProcessor, "process_outputs", functools.partial(_guarded, _unwrap)),
 )
 
 
 def _mount_all() -> None:
-    """Mount every wrap once and log one summary line, which the upgrade gate and the field
-    scripts look for by its ``ascend_diag_selfcheck`` prefix.
-    """
     factories: dict[tuple[Any, str], Any] = {}
     for _, cls, method, make in MOUNTS:
         if make is not None:
@@ -546,15 +449,11 @@ def _mount_all() -> None:
             missing.append(f"{cls.__name__}.{method}")
             _report(f"mount {cls.__name__}.{method}", exc)
     mounted = len(factories) - len(missing)
+    counts = f"mounted={mounted} expected={len(factories)}"
     if missing:
-        logger.error(
-            "ascend_diag_selfcheck item=patch.mounts result=missing mounted=%d expected=%d missing=%s",
-            mounted,
-            len(factories),
-            ",".join(missing),
-        )
+        logger.error("ascend_diag_selfcheck item=patch.mounts result=missing %s missing=%s", counts, ",".join(missing))
     else:
-        logger.info("ascend_diag_selfcheck item=patch.mounts result=ok mounted=%d expected=%d", mounted, len(factories))
+        logger.info("ascend_diag_selfcheck item=patch.mounts result=ok %s", counts)
 
 
 _mount_all()
