@@ -10,11 +10,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Mounts the platform-scope hooks of the on-demand trace.
+"""Mounts the ``platform`` scope hooks of the on-demand trace.
 
-The timeline points are the typed hooks in ``vllm_ascend/trace/hooks.py``;
-this module only mounts the ``platform`` scope. The platform package imports
-it when ``VLLM_ASCEND_TRACE`` is ``1``.
+The timeline points are the typed hooks in ``vllm_ascend.trace.hooks``. The
+platform package imports this module when ``VLLM_ASCEND_TRACE`` is ``1``.
 """
 
 from vllm_ascend.trace import apply_trace_patches

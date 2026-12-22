@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Per-step device timing of the five execution stages of ``NPUModelRunner``.
 
-On the TP rank 0 worker of the last pipeline stage every real step records a chain of NPU events on the
-compute stream, one at each stage boundary: ``ascend_step_us`` holds prepare_inputs, forward, lm_head, sampling
-and draft (MTP only) in the order of ``STAGE_NAMES``. A stage is ``None`` when its boundary was not recorded or
-its end event had not completed when the step was read; the read never waits for the device. A step reports at
-most one draft duration: its own when complete, otherwise the one the step before left unfinished (I1.1, N-2).
-Nothing here raises into inference: an unexpected error switches the ring off for the rest of the process with
-one warning, and later steps report ``None``. Events are reused, and a mandatory stage that stays ``None`` for
-``_EMPTY_READS_BEFORE_WARNING`` consecutive steps is reported once under ``ascend_diag_selfcheck``.
+On the TP rank 0 worker of the last pipeline stage every real step records a chain of NPU events on the compute
+stream, one at each stage boundary; ``ascend_step_us`` holds the five stages of ``STAGE_NAMES`` (draft with MTP
+only). A stage is ``None`` when its boundary was not recorded or its end event had not completed when the step
+was read; the read never waits. A step reports at most one draft duration, its own when complete or else the
+one the step before left unfinished (I1.1, N-2). Nothing here raises into inference: an unexpected error
+switches the ring off for the rest of the process with one warning, and later steps report ``None``. A
+mandatory stage untimed for ``_EMPTY_READS_BEFORE_WARNING`` steps is reported once under ``ascend_diag_selfcheck``.
 """
 
 from __future__ import annotations

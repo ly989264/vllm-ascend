@@ -10,7 +10,9 @@ line-classification functions run unchanged.
 import asyncio
 import contextlib
 import importlib.util
+import inspect
 import logging
+import subprocess
 import sys
 import threading
 import time
@@ -18,17 +20,16 @@ import types
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import regex as re
 
 import vllm_ascend.trace as trace
 import vllm_ascend.trace.patcher as patcher
-import vllm_ascend.trace.prof_wrapper as prof_wrapper
 import vllm_ascend.trace.utils as trace_utils
 from vllm_ascend.trace import hooks
-from vllm_ascend.trace.patcher import _WRAPPED_ATTR, apply_trace_patches
-from vllm_ascend.trace.prof_wrapper import typed_agenerator_wrapper, typed_prof_wrapper
+from vllm_ascend.trace.patcher import _WRAPPED_ATTR, apply_trace_patches, wrap_call, wrap_generator
 from vllm_ascend.trace.utils import TraceWriter, normalize_request_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -62,8 +63,8 @@ def _warnings_of(logger_name):
 @pytest.fixture
 def fixed_ip(monkeypatch):
     """A known role prefix, whether or not the host has a route to read its IP from."""
-    monkeypatch.setattr(trace_utils, "ip_str", "10.0.0.1")
-    monkeypatch.setattr(hooks, "ip_str", "10.0.0.1")
+    monkeypatch.setattr(trace_utils, "ip_str", lambda: "10.0.0.1")
+    monkeypatch.setattr(hooks, "ip_str", lambda: "10.0.0.1")
 
 
 @pytest.fixture
@@ -262,19 +263,37 @@ def test_typed_wrapper_binds_arguments_by_name_and_isolates_hook_errors(monkeypa
         seen.append(("exit", result))
         raise ValueError("hook failed")
 
-    # A failing hook is reported once per process; this test starts clean.
-    monkeypatch.setattr(prof_wrapper, "_reported", set())
-    wrapped = typed_prof_wrapper(_Model.forward, on_enter, on_exit)
+    # A failing hook is reported once per process and target; this test starts clean.
+    monkeypatch.setattr(hooks, "_reported", set())
+    wrapped = wrap_call(_Model.forward, on_enter, on_exit, "Model.forward")
     model = _Model()
-    with _warnings_of("vllm_ascend.trace.prof_wrapper") as warnings:
+    with _warnings_of("vllm_ascend.trace.hooks") as warnings:
         assert wrapped(model, 3, hidden=7) == "3:7"
         assert wrapped(model, 3, hidden=8) == "3:8"
         assert wrapped(model, 2) == "2:None"
 
     assert seen[:3] == [("enter", 3, 7), ("exit", "3:7"), ("enter", 3, 8)]
     assert [record.getMessage() for record in warnings] == [
-        "Trace hook on_exit failed and is skipped when it fails (hook failed)"
+        "Trace hook on_exit of Model.forward failed and is skipped when it fails again (hook failed)"
     ]
+
+
+def test_a_wrapped_call_binds_no_signature_and_names_the_arguments_it_was_passed(monkeypatch):
+    """F-43: the arguments of a call are named from the parameter list, which is read once when the function
+    is wrapped; a call binds no signature, which the frequent hooks paid for on every call."""
+
+    def bind(self, *args, **kwargs):
+        raise AssertionError("inspect.Signature.bind ran on a call")
+
+    def forward(self, tokens, hidden=None, *more, **options):
+        return tokens
+
+    monkeypatch.setattr(inspect.Signature, "bind", bind)
+    seen = []
+    wrapped = wrap_call(forward, lambda self_, arguments: seen.append(arguments), None, "forward")
+
+    assert wrapped(None, 3, hidden=7, extra=1) == 3
+    assert seen == [{"self": None, "tokens": 3, "hidden": 7, "extra": 1}]
 
 
 def test_typed_wrapper_awaits_coroutine_functions():
@@ -283,7 +302,7 @@ def test_typed_wrapper_awaits_coroutine_functions():
     def on_exit(self, arguments, result):
         seen.append(result)
 
-    wrapped = typed_prof_wrapper(_Model.forward_async, None, on_exit)
+    wrapped = wrap_call(_Model.forward_async, None, on_exit, "Model.forward_async")
 
     assert asyncio.run(wrapped(_Model(), tokens=5)) == "5:None"
     assert seen == ["5:None"]
@@ -320,10 +339,9 @@ def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(
     def failing_on_item(self, arguments, position, item):
         raise ValueError("hook failed")
 
-    # A failing hook is reported once per process; this test starts clean.
-    monkeypatch.setattr(prof_wrapper, "_reported", set())
+    monkeypatch.setattr(hooks, "_reported", set())
     stream = _Stream(["role", "data: token", "data: [DONE]\n\n"])
-    wrapped = typed_agenerator_wrapper(_Stream.stream, on_item)
+    wrapped = wrap_generator(_Stream.stream, on_item, "Stream.stream")
 
     # The request id is read by name, whether it was passed by position or by keyword.
     assert _collect(wrapped(stream, None, None, "chatcmpl-req-1")) == stream.chunks
@@ -337,16 +355,16 @@ def test_typed_agenerator_wrapper_counts_items_and_binds_the_request_id_by_name(
         ("chatcmpl-req-2", 3),
     ]
 
-    with _warnings_of("vllm_ascend.trace.prof_wrapper") as warnings:
-        assert _collect(typed_agenerator_wrapper(_Stream.stream, failing_on_item)(stream, None, None, "r"))
+    with _warnings_of("vllm_ascend.trace.hooks") as warnings:
+        assert _collect(wrap_generator(_Stream.stream, failing_on_item, "Stream.stream")(stream, None, None, "r"))
     assert [record.getMessage() for record in warnings] == [
-        "Trace hook failing_on_item failed and is skipped when it fails (hook failed)"
+        "Trace hook failing_on_item of Stream.stream failed and is skipped when it fails again (hook failed)"
     ]
 
 
 def test_closing_the_wrapped_stream_closes_the_stream_of_the_serving_layer():
     stream = _Stream(["a", "b", "c"])
-    generator = typed_agenerator_wrapper(_Stream.stream, None)(stream, None, None, "r")
+    generator = wrap_generator(_Stream.stream, None, "Stream.stream")(stream, None, None, "r")
 
     async def read_one_chunk_and_stop():
         assert await generator.__anext__() == "a"
@@ -641,6 +659,133 @@ def test_platform_trace_leaves_request_status_and_scheduler_running_as_vllm_defi
     assert any("<<<Action: try to schedule in waiting queue; " in line for line in lines)
 
 
+def test_a_failing_hook_is_reported_once_per_target_not_once_per_function(monkeypatch):
+    """F-44: one hook function serves several targets (``on_schedule_enter``
+    the scheduler and the recompute scheduler). A failure on one of them must
+    not hide the failure on the other."""
+    monkeypatch.setattr(hooks, "_reported", set())
+
+    def failing(self, arguments):
+        raise ValueError("hook failed")
+
+    with _warnings_of("vllm_ascend.trace.hooks") as warnings:
+        hooks.safe_hook("Scheduler.schedule", failing, None, {})
+        hooks.safe_hook("Scheduler.schedule", failing, None, {})
+        hooks.safe_hook("RecomputeScheduler.schedule", failing, None, {})
+
+    assert [record.getMessage() for record in warnings] == [
+        "Trace hook failing of Scheduler.schedule failed and is skipped when it fails again (hook failed)",
+        "Trace hook failing of RecomputeScheduler.schedule failed and is skipped when it fails again (hook failed)",
+    ]
+
+
+class _Queue:
+    """A queue of the engine core that notes what it is asked to put and returns a fixed value on get."""
+
+    def __init__(self, value=None):
+        self.value = value
+        self.items = []
+
+    def put_nowait(self, item, *args, **kwargs):
+        self.items.append(item)
+
+    def get(self, *args, **kwargs):
+        return self.value
+
+
+def test_queue_wrappers_keep_working_when_their_hook_fails(monkeypatch):
+    """F-41: the hooks installed on the engine core's queues run outside the
+    wrapper that isolates the typed hooks. A failure of theirs is reported
+    once and the queue call goes on, like for any other trace hook."""
+    from vllm.v1.engine import EngineCoreRequestType
+
+    monkeypatch.setattr(hooks, "_reported", set())
+    monkeypatch.setenv("ROLE", "prefill")
+    monkeypatch.setattr(hooks, "log_action", Mock(side_effect=ValueError("log down")))
+    request = _engine_request("req-0123abcd")
+    core = SimpleNamespace(input_queue=_Queue(), output_queue=_Queue((0, SimpleNamespace(outputs=[request]))))
+
+    with _warnings_of("vllm_ascend.trace.hooks") as warnings:
+        hooks.on_engine_core_inputs(core, {})
+        hooks.on_engine_core_inputs(core, {})
+        core.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
+        core.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
+        hooks.on_engine_core_outputs(core, {})
+        core.output_queue.get()
+        core.output_queue.get()
+
+    # The queue calls themselves are unaffected, each wrapper is installed once, and each failure is reported once.
+    assert core.input_queue.items == [(EngineCoreRequestType.ADD, request)] * 2
+    assert [record.getMessage() for record in warnings] == [
+        "Trace hook _log_request_taken_in of EngineCoreProc.input_queue.put_nowait failed and is skipped when it "
+        "fails again (log down)",
+        "Trace hook _log_outputs_taken_out of EngineCoreProc.output_queue.get failed and is skipped when it fails "
+        "again (log down)",
+    ]
+
+
+def test_queue_wrappers_log_the_requests_and_outputs_they_see(monkeypatch):
+    from vllm.v1.engine import EngineCoreRequestType
+
+    actions = []
+    monkeypatch.setattr(hooks, "log_action", lambda action, request_id, role=None: actions.append((action, request_id)))
+    monkeypatch.setenv("ROLE", "decode")
+    request = _engine_request("req-0123abcd")
+    core = SimpleNamespace(input_queue=_Queue(), output_queue=_Queue((0, SimpleNamespace(outputs=[request]))))
+
+    hooks.on_engine_core_inputs(core, {})
+    core.input_queue.put_nowait((EngineCoreRequestType.ADD, request))
+    core.input_queue.put_nowait((EngineCoreRequestType.ABORT, request))
+    hooks.on_engine_core_outputs(core, {})
+    core.output_queue.get()
+
+    # A decode engine core dispatches the request it takes in; its outputs are no prefill outputs.
+    assert actions == [("Start to dispatch decode request", "req-0123abcd")]
+
+
+def test_the_local_ip_is_read_on_first_use_not_at_import(monkeypatch, trace_dir):
+    """A process that writes no record opens no socket for its IP, and the IP is read once."""
+    monkeypatch.setattr(trace_utils, "_ip", None)
+    opened = []
+
+    class _Socket:
+        def __init__(self, family, kind):
+            opened.append((family, kind))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def connect(self, address):
+            opened.append(address)
+
+        def getsockname(self):
+            return ("10.1.2.3", 0)
+
+    monkeypatch.setattr(trace_utils.socket, "socket", _Socket)
+    assert trace_utils.ip_str() == "10.1.2.3"
+    assert opened == [(trace_utils.socket.AF_INET, trace_utils.socket.SOCK_DGRAM), ("10.255.255.255", 1)]
+    assert trace_utils.ip_str() == "10.1.2.3" and len(opened) == 2
+
+    # A fresh import reads no IP: the attribute is still unset until a record needs it.
+    fresh = subprocess.run(
+        [sys.executable, "-c", "import vllm_ascend.trace.utils as u; print(u._ip)"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert fresh.returncode == 0 and fresh.stdout.splitlines()[-1] == "None"
+
+
+def test_the_scheduler_boundary_note_names_dyntra_lb_scheduler():
+    """F-40: ``DyntraLBScheduler`` has a ``schedule()`` of its own that the trace does not wrap; the docs say so."""
+    readme = (REPO_ROOT / "vllm_ascend" / "trace" / "README.md").read_text(encoding="utf-8")
+    assert "DyntraLBScheduler" in readme and "schedule()" in readme
+    assert "DyntraLBScheduler" in inspect.getsource(hooks)
+
+
 def test_every_action_the_hooks_emit_is_a_column_of_the_timeline_report():
     import ast
 
@@ -648,10 +793,17 @@ def test_every_action_the_hooks_emit_is_a_column_of_the_timeline_report():
     hook_tree = ast.parse((REPO_ROOT / "vllm_ascend" / "trace" / "hooks.py").read_text())
     logged = set()
     for call in ast.walk(hook_tree):
-        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "log_action":
+        if not isinstance(call, ast.Call) or getattr(call.func, "id", None) not in (
+            "log_action",
+            "_log_prefill_outputs",
+        ):
+            continue
+        # log_action(action, ...) names its action first; _log_prefill_outputs(result, *actions) after the result.
+        arguments = call.args[:1] if call.func.id == "log_action" else call.args[1:]
+        for argument in arguments:
             logged.update(
                 node.value
-                for node in ast.walk(call.args[0])
+                for node in ast.walk(argument)
                 if isinstance(node, ast.Constant) and isinstance(node.value, str)
             )
     columns = set(parser._get_action_map())
