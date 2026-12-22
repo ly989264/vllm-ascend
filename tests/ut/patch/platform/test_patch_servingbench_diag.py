@@ -61,7 +61,7 @@ from vllm.v1.metrics.stats import (
     PrefillStats,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 import vllm_ascend.patch.platform.patch_servingbench_diag as diag
@@ -264,7 +264,11 @@ class _SlowTokenizer:
 def test_mount_inventory_matches_contract():
     targets = {(cls, method) for _, cls, method, _ in diag.MOUNTS}
 
-    assert {group for group, _, _, _ in diag.MOUNTS} == {"B", "C", "D", "F", "G", "H"}
+    groups = {group for group, _, _, _ in diag.MOUNTS}
+
+    # At most 8 groups of sub-items and 16 method targets.
+    assert len(groups) == 6 <= 8
+    assert groups == {"B", "C", "D", "F", "G", "H"}
     assert len(targets) == 15 <= 16
     for _, cls, method, make_wrapper in diag.MOUNTS:
         # ``schedule`` is timed through an instance binding, never the class.
@@ -1116,8 +1120,14 @@ def test_engine_core_wraps_fail_open(monkeypatch):
     _warm_up(scheduler)
     request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
     scheduler.add_request(request)
-    monkeypatch.setattr(diag, "_accumulate_step", _boom)
     monkeypatch.setattr(diag, "_fold_schedule", _boom)
+    # A wrap holds its step from the mount: the wrap of update_from_output is mounted again
+    # around the upstream method with a step that fails.
+    monkeypatch.setattr(
+        diag._SCHEDULER,
+        "update_from_output",
+        diag._guarded(_boom, diag._SCHEDULER.update_from_output.__wrapped__),
+    )
 
     terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],))
 
@@ -1131,18 +1141,30 @@ def test_engine_core_wraps_fail_open(monkeypatch):
     assert _run_request(scheduler, other, ([1, 2, 3, 4, 5],)).kv_transfer_params is None
 
 
-def test_frontend_wraps_fail_open(monkeypatch):
-    monkeypatch.setattr(diag, "_record_finished", _boom)
-    monkeypatch.setattr(diag, "_unwrap", _boom)
+def test_frontend_wraps_fail_open(monkeypatch, caplog):
+    # A wrap holds its step from the mount: the two frontend wraps are mounted again around
+    # the upstream methods with a step that fails.
+    for name, after in (("process_outputs", False), ("_update_stats_from_finished", True)):
+        monkeypatch.setattr(
+            OutputProcessor, name, diag._guarded(_boom, getattr(OutputProcessor, name).__wrapped__, after=after)
+        )
     processor = OutputProcessor(None, collect_stats=True)
     queue = _queue("id-11")
     processor.add_request(_engine_request("id-11"), "prompt", queue=queue)
     last = IterationStats()
+    logger_module._print_error_once.cache_clear()
 
-    processor.process_outputs([_terminal_output("id-11", {"v": 1})], time.time() + 10, last)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        processor.process_outputs([_terminal_output("id-11", {"v": 1})], time.time() + 10, last)
 
     assert len(last.finished_requests) == 1
     assert _collect(queue).finished
+    assert [
+        message.split(" failed ", 1)[0].split("patch_servingbench_diag: ", 1)[1] for message in _diag_reports(caplog)
+    ] == [
+        "OutputProcessor.process_outputs",
+        "OutputProcessor._update_stats_from_finished",
+    ]
 
 
 def test_original_exceptions_still_propagate():
@@ -1185,318 +1207,315 @@ def test_default_scheduler_classes_are_covered_in_a_fresh_process(async_scheduli
 
 
 # ---------------------------------------------------------------------------
-# Start-up self-checks: the fixed parameter tables, the mount inventory, the first steps
+# Start-up: one summary line, and an upstream shape the wraps do not know never raises
 # ---------------------------------------------------------------------------
 
 
-def test_the_fixed_parameter_tables_match_vllm_v0_35_0():
-    # The three wraps whose hooks read fixed positions, one also by keyword, are
-    # checked against the upstream method before mounting; on this vLLM every table matches.
-    for (cls, method), names in diag._FIXED_PARAMETERS.items():
-        diag._require_fixed_parameters(cls, method, names)
-    assert sorted(f"{cls.__name__}.{method}" for cls, method in diag._FIXED_PARAMETERS) == [
-        "OutputProcessor._update_stats_from_finished",
-        "Scheduler._set_kv_fetch_stage",
-        "Scheduler.update_from_output",
+def _diag_reports(caplog):
+    return [record.getMessage() for record in caplog.records if "patch_servingbench_diag:" in record.getMessage()]
+
+
+def _mount_lines(caplog):
+    return [
+        (record.levelno, record.getMessage()) for record in caplog.records if "item=patch.mounts" in record.getMessage()
     ]
-    # The other twelve method targets are not in this table; three of them are in
-    # _POSITIONAL_PARAMETERS.
-    assert len({(cls, method) for _, cls, method, _ in diag.MOUNTS}) - len(diag._FIXED_PARAMETERS) == 12
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [
-        lambda original: (
-            lambda self, req_state, finish_reason, iteration_stats, extra=None: original(
-                self, req_state, finish_reason, iteration_stats
-            )
-        ),
-        lambda original: (
-            lambda self, state, finish_reason, iteration_stats: original(self, state, finish_reason, iteration_stats)
-        ),
-        lambda original: (
-            lambda self, req_state, finish_reason, iteration_stats=None: original(
-                self, req_state, finish_reason, iteration_stats
-            )
-        ),
-    ],
-    ids=["added parameter", "renamed parameter", "default added"],
-)
-def test_a_changed_upstream_parameter_table_stops_the_start_up(monkeypatch, changed):
-    upstream = OutputProcessor._update_stats_from_finished.__wrapped__
-    monkeypatch.setattr(OutputProcessor, "_update_stats_from_finished", changed(upstream))
+def test_the_mount_inventory_logs_one_ok_line(caplog):
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        diag._mount_all()
 
-    with pytest.raises(
-        RuntimeError, match=r"OutputProcessor\._update_stats_from_finished has the parameters .*wrap is written for"
-    ):
-        diag._require_fixed_parameters(
-            OutputProcessor, "_update_stats_from_finished", ("req_state", "finish_reason", "iteration_stats")
+    # 14 class attributes carry the mark; ``schedule`` is bound on instances and is not counted.
+    assert _mount_lines(caplog) == [
+        (logging.INFO, "ascend_diag_selfcheck item=patch.mounts result=ok mounted=14 expected=14")
+    ]
+
+
+def test_a_wrap_that_cannot_be_mounted_is_named_in_the_summary_line(monkeypatch, caplog):
+    class _WithoutTheMethod:
+        pass
+
+    # A target upstream no longer has: that wrap is reported, every other wrap is mounted as usual.
+    rows = (*diag.MOUNTS, ("B", _WithoutTheMethod, "add_request", diag._wrap_add_request))
+    monkeypatch.setattr(diag, "MOUNTS", rows)
+    logger_module._print_error_once.cache_clear()
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        diag._mount_all()
+
+    assert _mount_lines(caplog) == [
+        (
+            logging.ERROR,
+            "ascend_diag_selfcheck item=patch.mounts result=missing mounted=14 expected=15 "
+            "missing=_WithoutTheMethod.add_request",
         )
-
-    # A wrap of another patch in between, made with functools.wraps, still reports the upstream table.
-    import functools
-
-    @functools.wraps(upstream)
-    def wrapped_by_another_patch(self, req_state, finish_reason, iteration_stats):
-        return upstream(self, req_state, finish_reason, iteration_stats)
-
-    monkeypatch.setattr(OutputProcessor, "_update_stats_from_finished", wrapped_by_another_patch)
-    diag._require_fixed_parameters(
-        OutputProcessor, "_update_stats_from_finished", ("req_state", "finish_reason", "iteration_stats")
-    )
+    ]
+    assert len(_diag_reports(caplog)) == 1
 
 
-def test_importing_the_patch_with_a_changed_table_stops_before_any_mount(monkeypatch):
-    import importlib
-
+def test_importing_the_patch_with_a_changed_upstream_signature_mounts_every_wrap(monkeypatch):
+    # Upstream renamed a parameter of update_from_output. The import neither raises
+    # nor holds back the other wraps; the one on the changed method is mounted too.
     upstream = diag._SCHEDULER.__dict__["update_from_output"].__wrapped__
-    monkeypatch.setattr(
-        diag._SCHEDULER,
-        "update_from_output",
-        lambda self, scheduler_output, model_runner_output, extra=None: None,
-    )
+    monkeypatch.setattr(diag._SCHEDULER, "update_from_output", lambda self, scheduler_output, runner_output: None)
     try:
-        with pytest.raises(
-            RuntimeError,
-            match=r"Scheduler\.update_from_output has the parameters "
-            r"\(scheduler_output, model_runner_output, extra=None\) in this vLLM "
-            r"\([0-9][^)]*\), but its wrap is written for "
-            r"\('scheduler_output', 'model_runner_output'\)",
-        ):
-            importlib.reload(diag)
-        # The wraps of the earlier import stay in place: the failed import stopped before its own.
+        importlib.reload(diag)
+        assert getattr(diag._SCHEDULER.update_from_output, diag._WRAP_MARK, False)
         assert getattr(OutputProcessor.add_request, diag._WRAP_MARK, False)
     finally:
         monkeypatch.setattr(diag._SCHEDULER, "update_from_output", upstream)
         importlib.reload(diag)
-    assert getattr(diag._SCHEDULER.update_from_output, diag._WRAP_MARK, False)
     assert diag._SCHEDULER.update_from_output.__wrapped__ is upstream
 
 
-def test_the_positional_reads_match_vllm_v0_35_0(monkeypatch):
-    # Three more hooks read by position. Their upstream methods have
-    # optional parameters the hooks never read, so only the positions they
-    # read are compared; on this vLLM every one of them matches.
-    for (cls, method), names in diag._POSITIONAL_PARAMETERS.items():
-        diag._require_positional_parameters(cls, method, names)
-    assert sorted(f"{cls.__name__}.{method}" for cls, method in diag._POSITIONAL_PARAMETERS) == [
-        "OutputProcessor.process_outputs",
-        "Request.update_block_hashes",
-        "Scheduler._free_request",
+def test_a_call_shape_the_wrap_does_not_know_is_reported_once_and_passed_through(caplog):
+    # The wrap of update_from_output reads the model runner output at position 1 or by
+    # its keyword. A call that passes neither still reaches the original with its
+    # arguments unchanged; the diagnostics of that call are skipped and reported once.
+    calls = []
+
+    def original(self, scheduler_output, runner_output):
+        calls.append((scheduler_output, runner_output))
+
+    wrapped = diag._guarded(diag._accumulate_step, original)
+    scheduler_output, runner_output = object(), object()
+    logger_module._print_error_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        wrapped(None, scheduler_output, runner_output=runner_output)
+        wrapped(None, scheduler_output=scheduler_output, runner_output=runner_output)
+
+    assert calls == [(scheduler_output, runner_output)] * 2
+    assert [message.split(" failed ", 1)[1] for message in _diag_reports(caplog)] == [
+        "(KeyError); its diagnostics are skipped for this call."
     ]
-
-    # The six hooks of the two tables are all mounted wraps. The check is not
-    # exhaustive: seven other wraps read a leading argument by position and are
-    # not listed (ruling in issue 42, comment 7903152008).
-    mounted = {(cls, method) for _, cls, method, _ in diag.MOUNTS}
-    read_by_position = {*diag._FIXED_PARAMETERS, *diag._POSITIONAL_PARAMETERS}
-    assert sorted(f"{cls.__name__}.{method}" for cls, method in read_by_position) == [
-        "OutputProcessor._update_stats_from_finished",
-        "OutputProcessor.process_outputs",
-        "Request.update_block_hashes",
-        "Scheduler._free_request",
-        "Scheduler._set_kv_fetch_stage",
-        "Scheduler.update_from_output",
-    ]
-    assert read_by_position <= mounted
-
-    # The wrap of ``update_block_hashes`` reads ``self`` only: its table is empty, and a
-    # parameter upstream adds there is passed through, not a mismatch.
-    assert diag._POSITIONAL_PARAMETERS[(Request, "update_block_hashes")] == ()
-    monkeypatch.setattr(Request, "update_block_hashes", lambda self, block_size=None: None)
-    diag._require_positional_parameters(Request, "update_block_hashes", ())
-
-
-def _process_outputs_reordered(
-    self, engine_core_outputs, iteration_stats=None, engine_core_timestamp=None, weight_version=None
-):
-    return None
-
-
-def _process_outputs_appended(
-    self, engine_core_outputs, engine_core_timestamp=None, iteration_stats=None, weight_version=None, extra=None
-):
-    return None
-
-
-def _free_request_reordered(self, delay_free_blocks=False, request=None):
-    return None
-
-
-def _free_request_appended(self, request, delay_free_blocks=False, extra=None):
-    return None
 
 
 @pytest.mark.parametrize(
-    "cls, method, names, reordered, appended, expected",
+    "call",
     [
-        (
-            OutputProcessor,
-            "process_outputs",
-            ("engine_core_outputs", "engine_core_timestamp"),
-            _process_outputs_reordered,
-            _process_outputs_appended,
-            r"OutputProcessor\.process_outputs has the parameters \(engine_core_outputs, iteration_stats=None, "
-            r"engine_core_timestamp=None, weight_version=None\) in this vLLM \([0-9][^)]*\), but its wrap reads "
-            r"\('engine_core_outputs', 'engine_core_timestamp'\) by position",
+        lambda processor, state, stats: processor._update_stats_from_finished(state, FinishReason.LENGTH, stats),
+        lambda processor, state, stats: processor._update_stats_from_finished(
+            state, FinishReason.LENGTH, iteration_stats=stats
         ),
-        (
-            diag._SCHEDULER,
-            "_free_request",
-            ("request",),
-            _free_request_reordered,
-            _free_request_appended,
-            r"Scheduler\._free_request has the parameters \(delay_free_blocks=False, request=None\) in this vLLM "
-            r"\([0-9][^)]*\), but its wrap reads \('request',\) by position",
-        ),
-    ],
-    ids=["process_outputs", "_free_request"],
-)
-def test_a_changed_upstream_positional_read_stops_the_start_up(
-    monkeypatch, cls, method, names, reordered, appended, expected
-):
-    # A parameter moved away from a position the hook reads stops the start-up.
-    monkeypatch.setattr(cls, method, reordered)
-    with pytest.raises(RuntimeError, match=expected):
-        diag._require_positional_parameters(cls, method, names)
-
-    # A parameter added after the positions the hook reads does not: the wrap still reads the same objects.
-    monkeypatch.setattr(cls, method, appended)
-    diag._require_positional_parameters(cls, method, names)
-
-
-@pytest.mark.parametrize(
-    "call, recorded",
-    [
-        (
-            lambda processor, state, stats: processor._update_stats_from_finished(state, FinishReason.LENGTH, stats),
-            True,
-        ),
-        (
-            lambda processor, state, stats: processor._update_stats_from_finished(
-                state, FinishReason.LENGTH, iteration_stats=stats
-            ),
-            True,
-        ),
-        (
-            lambda processor, state, stats: processor._update_stats_from_finished(
-                req_state=state, finish_reason=FinishReason.LENGTH, iteration_stats=stats
-            ),
-            False,
+        lambda processor, state, stats: processor._update_stats_from_finished(
+            req_state=state, finish_reason=FinishReason.LENGTH, iteration_stats=stats
         ),
     ],
     ids=["all positional", "third by keyword", "all by keyword"],
 )
-def test_finished_request_wrap_under_the_three_call_forms(caplog, call, recorded):
-    # vLLM v0.35.0 passes the three arguments by position. The third one by keyword still
-    # reaches the entry; with every argument by keyword the wrap finds no request, reports
-    # it once and skips this diagnosis. This is the behaviour of today, pinned as it is.
+def test_finished_request_entry_is_found_under_positional_and_keyword_calls(caplog, call):
+    # vLLM v0.35.0 passes the three arguments by position. The entry is recorded, and
+    # nothing is reported, when the wrap receives them by keyword as well.
     processor = OutputProcessor(None, collect_stats=True)
     queue = _queue("id-14")
     processor.add_request(_engine_request("id-14"), "prompt", queue=queue)
     state = processor.request_states["id-14"]
     stats = IterationStats()
-    # error_once logs each message once per process: start with an empty cache.
     logger_module._print_error_once.cache_clear()
 
     with caplog.at_level(logging.WARNING, logger="vllm"):
         call(processor, state, stats)
 
-    assert len(stats.finished_requests) == 1  # the upstream ran in every form
-    reports = [record.getMessage() for record in caplog.records if "patch_servingbench_diag" in record.getMessage()]
-    if recorded:
-        assert list(stats._ascend_finished) == [0]
-        assert reports == []
-    else:
-        assert not hasattr(stats, "_ascend_finished")
-        assert reports == [
-            "patch_servingbench_diag: OutputProcessor._update_stats_from_finished failed (IndexError); "
-            "its diagnostics are skipped for this call."
-        ]
+    assert len(stats.finished_requests) == 1
+    assert list(stats._ascend_finished) == [0]
+    assert _diag_reports(caplog) == []
 
 
-def test_the_mount_inventory_logs_one_ok_line(caplog):
-    with caplog.at_level(logging.INFO, logger="vllm"):
-        diag._selfcheck_mounts()
-
-    records = [record.getMessage() for record in caplog.records if "item=patch.mounts" in record.getMessage()]
-    # 14 class attributes carry the mark; ``schedule`` is bound on instances and is not counted.
-    assert records == ["ascend_diag_selfcheck item=patch.mounts result=ok mounted=14 expected=14"]
+# ---------------------------------------------------------------------------
+# F-01, F-04, F-09 and the clock of tokenizer_time
+# ---------------------------------------------------------------------------
 
 
-def test_the_mount_inventory_names_the_missing_wraps(monkeypatch, caplog):
-    class _Unwrapped:
-        def add_request(self, request, prompt, parent_req=None, request_index=0, queue=None):
-            return None
+class _SlottedManager:
+    """A ``KVCacheManager`` as it would be with ``__slots__``: its instances have no ``__dict__``."""
 
-    # What MOUNTS looks like when BaseRenderer could not be imported, plus one row that is not mounted.
-    rows = tuple(
-        (group, None if cls is diag.BaseRenderer else cls, method, make_wrapper)
-        for group, cls, method, make_wrapper in diag.MOUNTS
-    ) + (("B", _Unwrapped, "add_request", diag._ADD_REQUEST),)
-    monkeypatch.setattr(diag, "MOUNTS", rows)
-    with caplog.at_level(logging.INFO, logger="vllm"):
-        diag._selfcheck_mounts()
+    __slots__ = ()
 
-    records = [record for record in caplog.records if "item=patch.mounts" in record.getMessage()]
-    assert len(records) == 1 and records[0].levelno == logging.ERROR
-    assert records[0].getMessage() == (
-        "ascend_diag_selfcheck item=patch.mounts result=missing mounted=12 expected=15 "
-        "missing=BaseRenderer.render_chat_async,BaseRenderer.render_cmpl_async,_Unwrapped.add_request"
+    def get_computed_blocks(self, request, max_cache_hit_length=None):
+        time.sleep(0.02)
+        return ("blocks", 3, 0)
+
+    def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+        return (*self.get_computed_blocks(request, max_cache_hit_length), False)
+
+    def allocate_slots(self, request, num_new_tokens):
+        return "slots"
+
+
+def test_hash_lookup_and_alloc_timing_need_no_instance_dictionary():
+    # The mark that keeps the nested lookup from being timed twice is a context
+    # variable, not an attribute of the manager; the request is found by position or
+    # by keyword.
+    manager = _SlottedManager()
+    request = SimpleNamespace()
+    for method, make in (
+        ("get_computed_blocks", diag._make_timed(1, reentrant=True)),
+        ("get_computed_blocks_for_connector", diag._make_timed(1, reentrant=True)),
+        ("allocate_slots", diag._make_timed(2)),
+    ):
+        setattr(_SlottedManager, method, make(getattr(_SlottedManager, method)))
+    timed = []
+    token = diag._TIMED.set(timed)
+    try:
+        assert manager.get_computed_blocks_for_connector(request) == ("blocks", 3, 0, False)
+        assert manager.allocate_slots(request=request, num_new_tokens=3) == "slots"
+    finally:
+        diag._TIMED.reset(token)
+
+    block_hash, lookup, alloc = request._ascend_sched_pending
+    assert block_hash == 0
+    # The connector entry delegates to get_computed_blocks: 20 ms once, not twice.
+    assert 10_000 < lookup < 35_000
+    assert alloc >= 0
+    assert timed == [request, request]
+
+
+def test_the_timed_wraps_report_a_failure_and_still_return_the_result(caplog):
+    # No request at all: the duration is not credited, the failure is reported once,
+    # and the original's result comes back.
+    calls = []
+
+    def allocate_slots(self, request, num_new_tokens):
+        calls.append((request, num_new_tokens))
+        return "slots"
+
+    wrapped = diag._make_timed(2)(allocate_slots)
+    logger_module._print_error_once.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        assert wrapped(_SlottedManager(), object(), 3) == "slots"
+        assert wrapped(_SlottedManager(), object(), 3) == "slots"
+
+    assert len(calls) == 2
+    assert len(_diag_reports(caplog)) == 1
+
+
+def test_terminal_injection_copies_the_connector_params_instead_of_changing_them():
+    connector_params = {"remote_block_ids": [7, 8]}
+    request = SimpleNamespace()
+
+    def free_request(self, request):
+        return connector_params
+
+    terminal_params = diag._wrap_free_request(free_request)(None, request)
+
+    assert terminal_params.pop(DIAG_KEY) == diag._build_diag(request)
+    assert terminal_params == {"remote_block_ids": [7, 8]}
+    assert connector_params == {"remote_block_ids": [7, 8]}
+    # Without connector params the carrier gets a dict of its own.
+    assert set(diag._wrap_free_request(lambda self, request: None)(None, request)) == {DIAG_KEY}
+    # vLLM's (kv_transfer_params, ec_transfer_params) keeps its shape.
+    assert diag._wrap_free_request(lambda self, request: (connector_params, "ec"))(None, request) == (
+        {**connector_params, DIAG_KEY: diag._build_diag(request)},
+        "ec",
     )
 
 
-def _run_first_steps(scheduler, count, additional_config):
-    """Finish ``count`` one-step requests whose first step carries no timing."""
-    scheduler.vllm_config.additional_config = additional_config
-    for request_id in range(1, count + 1):
-        scheduler.add_request(create_request(request_id=request_id, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE))
-        _step(scheduler, None)
+def test_connector_params_of_a_finished_request_are_not_changed_in_place():
+    remote_params = {"remote_block_ids": [7, 8], "do_remote_prefill": True}
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (0, False)
+    connector.request_finished_all_groups.return_value = (False, dict(remote_params))
+    connector.request_finished.return_value = (False, dict(remote_params))
+    scheduler = _make_scheduler(diag._SCHEDULER, connector=connector)
+    request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
+    scheduler.add_request(request)
+
+    terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],))
+
+    assert DIAG_KEY in terminal.kv_transfer_params
+    assert terminal.kv_transfer_params["remote_block_ids"] == [7, 8]
+    assert connector.request_finished_all_groups.return_value[1] == remote_params
+    assert connector.request_finished.return_value[1] == remote_params
 
 
-def _first_step_warnings(caplog):
-    return [record.getMessage() for record in caplog.records if "item=patch.first_steps" in record.getMessage()]
-
-
-def test_engine_warns_once_when_its_first_steps_carry_no_timing(caplog):
+def test_a_first_step_of_zero_microseconds_is_a_timed_step(caplog):
+    # Zero is a measured duration, not a missing one.
     scheduler = _make_scheduler(diag._SCHEDULER)
-
+    carriers = []
     with caplog.at_level(logging.WARNING, logger="vllm"):
-        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS + 3, {})
+        for request_id in range(1, 7):
+            request = create_request(request_id=request_id, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE)
+            scheduler.add_request(request)
+            carriers.append(_run_request(scheduler, request, ([0, 0, 0, 0, 0],)).kv_transfer_params[DIAG_KEY])
 
-    assert _first_step_warnings(caplog) == [diag._EMPTY_FIRST_WARNING % diag._EMPTY_FIRST_STEPS]
-
-
-def test_engine_does_not_warn_when_a_step_is_timed_or_the_timing_is_off(caplog):
-    scheduler = _make_scheduler(diag._SCHEDULER)
-    with caplog.at_level(logging.WARNING, logger="vllm"):
-        # A timed first step among the first steps ends the check for this engine.
-        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS - 1, {})
-        scheduler.add_request(create_request(request_id=99, num_tokens=8, max_tokens=1, block_size=BLOCK_SIZE))
-        _step(scheduler, [1, 2, 3, 4, None])
-        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS, {})
-        # The switch is read with the lax bool rules of AscendConfig; off means no warning.
-        _run_first_steps(scheduler, diag._EMPTY_FIRST_STEPS, {"enable_step_stage_timing": "false"})
-
-    assert _first_step_warnings(caplog) == []
-    assert scheduler._ascend_empty_first == -1
+    assert [carrier["first"] for carrier in carriers] == [[0] * 5] * 6
+    assert [record.getMessage() for record in caplog.records if "ascend_diag_selfcheck" in record.getMessage()] == []
 
 
-def test_first_step_check_reads_the_switch_from_the_scheduler_config(caplog):
-    # A scheduler stand-in without a config, or with a value the start-up rejects: timing expected.
-    stand_in = SimpleNamespace()
-    empty = dict.fromkeys(STAGES)
-    with caplog.at_level(logging.WARNING, logger="vllm"):
-        diag._note_first_step(stand_in, empty)
-        diag._note_first_step(stand_in, empty)
-        invalid = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"enable_step_stage_timing": "maybe"}))
-        for _ in range(diag._EMPTY_FIRST_STEPS):
-            diag._note_first_step(invalid, empty)
-        off = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"enable_step_stage_timing": 0}))
-        for _ in range(diag._EMPTY_FIRST_STEPS):
-            diag._note_first_step(off, empty)
-    assert stand_in._ascend_empty_first == 2 and not hasattr(off, "_ascend_empty_first")
-    assert _first_step_warnings(caplog) == [diag._EMPTY_FIRST_WARNING % diag._EMPTY_FIRST_STEPS]
-    # A failure inside the check never reaches the request.
-    diag._note_first_step(object(), empty)
+def test_tokenizer_time_is_taken_from_the_clock_of_submit_end_ts(monkeypatch):
+    # The two are compared downstream. A tokenizer_time taken from another clock than
+    # the monotonic one of submit_end_ts can make that difference negative.
+    monkeypatch.setattr(time, "perf_counter", lambda: 1_000_000.0)
+    renderer = _Renderer.__new__(_Renderer)
+
+    async def tokenize(prompts, params):
+        await asyncio.sleep(0.001)
+        return [{"prompt_token_ids": [1, 2], **prompt} for prompt in prompts]
+
+    renderer.tokenize_prompts_async = tokenize
+
+    async def process_for_engine(prompt, arrival_time, **kwargs):
+        return {"type": "token", "arrival_time": arrival_time}
+
+    renderer.process_for_engine_async = process_for_engine
+
+    completions = asyncio.run(renderer.render_cmpl_async([{"prompt": "hello"}], TokenizeParams(max_total_tokens=None)))
+
+    assert 0 < completions[0]["tokenizer_time"] < 1
+
+
+# ---------------------------------------------------------------------------
+# process_outputs: one pass over the outputs
+# ---------------------------------------------------------------------------
+
+
+class _UnreadableOutput:
+    @property
+    def kv_transfer_params(self):
+        raise RuntimeError("unreadable output")
+
+
+def test_a_failure_on_one_output_does_not_leave_the_carrier_on_the_others():
+    processor = OutputProcessor(None, collect_stats=True)
+    queue = _queue("id-15")
+    processor.add_request(_engine_request("id-15"), "prompt", queue=queue)
+    terminal = _terminal_output("id-15", {"v": 1})
+
+    diag._unwrap(processor, ([_UnreadableOutput(), terminal], 100.0), {})
+
+    assert terminal.kv_transfer_params is None
+    assert processor.request_states["id-15"]._ascend_diag == {"v": 1}
+
+
+def test_an_output_without_a_dict_keeps_its_kv_transfer_params():
+    processor = OutputProcessor(None, collect_stats=True)
+    queue = _queue("id-16")
+    processor.add_request(_engine_request("id-16"), "prompt", queue=queue)
+    output = EngineCoreOutput(request_id="id-16", new_token_ids=[1], kv_transfer_params=None)
+    output.kv_transfer_params = ["the connector's own value"]
+
+    diag._unwrap(processor, ([output], 100.0), {})
+
+    assert output.kv_transfer_params == ["the connector's own value"]
+
+
+# ---------------------------------------------------------------------------
+# max_itl: a frame without output has no interval
+# ---------------------------------------------------------------------------
+
+
+def test_an_empty_terminal_frame_is_not_an_inter_token_interval():
+    # EngineCore can end a request with a frame that carries no token, for example a
+    # FinishReason.ERROR raised between two steps. The wait for that frame is not an
+    # inter-token latency, so it does not reach max_itl.
+    processor = OutputProcessor(None, collect_stats=True)
+    queue = _queue("id-17")
+    processor.add_request(_engine_request("id-17"), "prompt", queue=queue)
+    t0 = time.time() + 10
+    processor.process_outputs([EngineCoreOutput("id-17", [1])], t0, IterationStats())
+    processor.process_outputs([EngineCoreOutput("id-17", [2])], t0 + 0.5, IterationStats())
+    last = IterationStats()
+
+    processor.process_outputs([EngineCoreOutput("id-17", [], finish_reason=FinishReason.ERROR)], t0 + 30, last)
+
+    assert last.finished_requests[0].finish_reason == FinishReason.ERROR
+    assert last._ascend_finished[0]["max_itl"] == pytest.approx(0.5)

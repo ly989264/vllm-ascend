@@ -1487,19 +1487,19 @@
 #    How:
 #       State lives only on Request, RequestState and IterationStats
 #       instances. In EngineCore, wraps 7-14 accumulate per step and wrap 15
-#       writes one "_ascend_diag" dict into kv_transfer_params of the terminal
-#       EngineCoreOutput. In the frontend, wrap 3 pops that key at its entry,
-#       before anything else reads the output, so clients never see it.
+#       adds one "_ascend_diag" dict to a copy of the kv_transfer_params of the
+#       terminal EngineCoreOutput. In the frontend, wrap 3 pops that key at its
+#       entry, before anything else reads the output, so clients never see it.
 #       Wraps 4 and 5 write tokenizer_time into the rendered engine input,
 #       wrap 6 hands it to wrap 1 within the same AsyncLLM.add_request call,
 #       wrap 1 keeps the frontend-side values on the request state, and wrap 2
 #       copies everything into IterationStats for each finished request. A
 #       failure inside any wrap leaves the request untouched.
-#       At import, six of the wraps that read arguments by position (2, 3, 7,
-#       13, 14, 15) check those parameters against the installed vLLM and refuse
-#       to mount on a mismatch; the mounted class attributes are counted; once
-#       the first steps ran, five empty stage values raise one warning. Each
-#       finding is one log line with the "ascend_diag_selfcheck" prefix.
+#       At import, the wraps are mounted once and the mounted class attributes
+#       are counted in one log line with the "ascend_diag_selfcheck" prefix. A wrap
+#       that fails, or a call whose arguments it does not find, is reported once
+#       and skips the diagnostics of that call; nothing is raised at import or at
+#       run time.
 #    Related PR (if no, explain why):
 #       A2a five fields (wraps 1 and 2): PR-A2a, a proposal to pass five
 #       read-only fields through FinishedRequestStats; not submitted upstream.
