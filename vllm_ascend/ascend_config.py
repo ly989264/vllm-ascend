@@ -903,10 +903,8 @@ class AscendConfig:
     # addition to with_modules. Off by default because of its time overhead;
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
-    # Whether NPUModelRunner records the device time of its five execution
-    # stages per step (prepare_inputs, forward, lm_head, sampling, draft) and
-    # returns it to the engine. Off: no event is created or read and a step
-    # carries no stage timing.
+    # Whether NPUModelRunner times its five execution stages per step (prepare_inputs, forward, lm_head,
+    # sampling, draft) and returns the durations to the engine; off: no event is created or read.
     enable_step_stage_timing: bool = True
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1

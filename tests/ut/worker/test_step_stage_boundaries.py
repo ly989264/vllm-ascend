@@ -106,7 +106,7 @@ def test_batch_sharded_sampling_leaves_lm_head_and_sampling_untimed(upstream_mod
 
     assert output.get_output().ascend_step_us == pytest.approx([100, 5000, None, None, None], abs=1)
     # The 650 us of sampling belong to no stage: the boundary before them is missing.
-    assert runner._step_timing().tripped is None and runner._step_timing().enabled is True
+    assert runner._step_ring.tripped is None and runner._step_ring.enabled is True
 
 
 def test_full_graph_captures_the_model_forward_and_replays_hidden_states():
@@ -149,11 +149,14 @@ def test_replayed_step_records_its_boundaries_outside_the_graph():
     ``NPUModelRunner.sample`` — all after the replay returned, never inside
     the captured region."""
     execute = inspect.getsource(NPUModelRunner.execute_model)
-    assert execute.index("timing.mark(PREPARE_START)") < execute.index("super().execute_model(")
-    assert execute.index("super().execute_model(") < execute.index("timing.mark(FORWARD_END)")
+    assert execute.index("timing.mark(step_timing.PREPARE_START)") < execute.index("super().execute_model(")
+    assert execute.index("super().execute_model(") < execute.index("timing.mark(step_timing.FORWARD_END)")
     sample = inspect.getsource(NPUModelRunner.sample)
-    assert "bind_logits_boundary(self.model_state, timing)" in sample
-    assert "timing.mark(SAMPLING_END)" in sample
+    assert "timing.mark(step_timing.SAMPLING_END)" in sample
+    # The logits boundary is wrapped once, when the ring is built, not with every step.
+    assert "step_timing.bind_logits_boundary(self.model_state, ring)" in inspect.getsource(
+        NPUModelRunner._create_step_timing
+    )
 
 
 def test_a_replayed_step_is_timed_on_every_stage():
