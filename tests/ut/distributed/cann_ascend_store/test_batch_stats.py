@@ -79,7 +79,9 @@ def test_stats_carry_the_lookup_and_load_keys_and_merge_with_plain_stats():
     assert lookup["total_ms"] == 35.0 and lookup["max_ms"] == 30.0 and lookup["lookup_max_ms"] == 20.0
     assert load["count"] == 2 and load["requests"] == 4
     assert load["total_ms"] == 500.0 and load["max_ms"] == 400.0
-    assert batch.MAX_SAMPLES == 256 and len(lookup["samples"]) == 2
+    # The payload carries the figures of every observation and no samples.
+    assert batch.MAX_SAMPLES == 256 and "samples" not in lookup
+    assert len(_pool_stats().data[LOOKUP]["samples"]) == 2
 
     plain = AscendStoreKVConnectorStats()
     plain.record_operation("load_get", 0.01, 3)

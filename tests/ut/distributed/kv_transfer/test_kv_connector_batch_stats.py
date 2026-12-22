@@ -84,8 +84,10 @@ def test_sample_cap_cuts_the_sample_list_but_no_count_or_sum():
         stats.record_bucket_transfer(150.0 + index / 1000, MIB + index, failed=index % 3 == 0)
     summary = stats.to_dict()[SLOW]
 
-    assert len(summary["samples"]) == batch.MAX_SAMPLES  # the newest ones
-    assert summary["samples"][0] == [150.0 + (count - batch.MAX_SAMPLES) / 1000, MIB + count - batch.MAX_SAMPLES, 0]
+    # The raw stat keeps the newest samples; its figures and the payload cover every observation.
+    samples = stats.data[SLOW]["samples"]
+    assert len(samples) == batch.MAX_SAMPLES and "samples" not in summary
+    assert samples[0] == [150.0 + (count - batch.MAX_SAMPLES) / 1000, MIB + count - batch.MAX_SAMPLES, 0]
     assert summary["buckets"] == count and summary["count"] == count
     assert summary["total_ms"] == pytest.approx(sum(150.0 + index / 1000 for index in range(count)), abs=0.01)
     assert summary["slow_bytes"] == count * MIB + sum(range(count))
@@ -99,7 +101,7 @@ def test_sample_cap_cuts_the_sample_list_but_no_count_or_sum():
         pool.record_pool_load_step(4.0 + index / 1000, 1 + index % 2)
     lookup, load = pool.to_dict()[LOOKUP], pool.to_dict()[LOAD]
 
-    assert len(lookup["samples"]) == batch.MAX_SAMPLES == len(load["samples"])
+    assert len(pool.data[LOOKUP]["samples"]) == batch.MAX_SAMPLES == len(pool.data[LOAD]["samples"])
     assert lookup["count"] == count
     assert lookup["lookups"] == sum(1 + index % 4 for index in range(count))
     assert lookup["total_ms"] == pytest.approx(sum(2.0 + index / 1000 for index in range(count)), abs=0.01)
@@ -116,9 +118,9 @@ def test_totals_add_up_across_merges_and_logger_intervals():
             stats.record_bucket_transfer(150.0, MIB, failed=False)
         return stats
 
-    merged = worker(300).aggregate(worker(300)).to_dict()[SLOW]
-    assert merged["count"] == 600 and len(merged["samples"]) == batch.MAX_SAMPLES
-    assert merged["total_ms"] == pytest.approx(600 * 150.0)
+    stats = worker(300).aggregate(worker(300))
+    assert stats.to_dict()[SLOW]["count"] == 600 and len(stats.data[SLOW]["samples"]) == batch.MAX_SAMPLES
+    assert stats.to_dict()[SLOW]["total_ms"] == pytest.approx(600 * 150.0)
 
     # The default logger rebuilds stats from summarized payloads, whose numbers are the totals.
     payload = worker(300).to_dict()
@@ -156,8 +158,59 @@ def test_slow_batch_summary_counts_max_and_percentile():
     assert summary["max_ms"] == 300.0 and summary["slow_p90_ms"] == 300.0
     assert summary["slow_bytes"] == 12 * MIB
     assert summary["slow_failed"] == 1
-    # The raw observations travel along, so a later merge stays exact.
-    assert summary["samples"] == [[20.0, MIB, 0], [150.0, 4 * MIB, 0], [90.0, 2 * MIB, 0], [300.0, 8 * MIB, 1]]
+    # The raw observations stay in the process that recorded them (see the next test).
+    assert "samples" not in summary
+    assert _mooncake_with_buckets().data[SLOW]["samples"] == [
+        [20.0, MIB, 0],
+        [150.0, 4 * MIB, 0],
+        [90.0, 2 * MIB, 0],
+        [300.0, 8 * MIB, 1],
+    ]
+
+
+def test_payload_carries_figures_without_samples_and_summaries_merge_by_them():
+    """The scheduler sends ``to_dict()`` with every step: it carries the figures
+    of every observation and no samples. The logger process merges such
+    summaries by their figures; their percentiles keep the larger value,
+    because the samples they come from did not travel (F-34)."""
+    stats = _mooncake_with_buckets()
+    assert set(stats.to_dict()[SLOW]) == {
+        "buckets",
+        "bucket_max_ms",
+        "count",
+        "total_ms",
+        "max_ms",
+        "p90_ms",
+        "slow_p90_ms",
+        "slow_bytes",
+        "slow_failed",
+        "threshold_ms",
+    }
+
+    def payload(durations):
+        stats = MooncakeKVConnectorStats()
+        for elapsed_ms in durations:
+            stats.record_bucket_transfer(float(elapsed_ms), MIB, failed=False)
+        return MooncakeConnectorV2.build_kv_connector_stats(stats.to_dict())
+
+    long_tailed = payload([100, 100, 100, 100, 500])
+    summary = payload([1, 1, 1, 1, 1]).aggregate(long_tailed).to_dict()[SLOW]
+    assert summary["buckets"] == 10 and summary["count"] == 1  # the 500 ms bucket is the slow one
+    assert summary["total_ms"] == 500.0 and summary["max_ms"] == 500.0
+    assert summary["slow_bytes"] == MIB  # the slow bucket alone
+    # The percentile of the union is unknown without the samples: the larger one is kept.
+    assert summary["p90_ms"] == 500.0 and summary["slow_p90_ms"] == 500.0
+    assert "samples" not in summary
+
+    # Two raw sides merge inside the engine core; their figures are written back, so a later observation adds to them.
+    first, second = MooncakeKVConnectorStats(), MooncakeKVConnectorStats()
+    first.record_bucket_transfer(150.0, MIB, failed=False)
+    second.record_bucket_transfer(250.0, MIB, failed=False)
+    first.aggregate(second)
+    first.record_bucket_transfer(50.0, MIB, failed=False)  # not slow: it counts as a bucket only
+    summary = first.to_dict()[SLOW]
+    assert summary["count"] == 2 and summary["total_ms"] == 400.0 and summary["max_ms"] == 250.0
+    assert summary["buckets"] == 3
 
 
 def test_slow_p90_is_that_of_the_slow_buckets_and_p90_that_of_every_kept_bucket():

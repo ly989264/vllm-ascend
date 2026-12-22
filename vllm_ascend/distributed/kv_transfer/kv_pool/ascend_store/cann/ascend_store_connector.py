@@ -78,8 +78,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
-    # Neither side is switched on until ``__init__`` does it for a synchronous
-    # pool; a shell built without ``__init__`` records no batch.
+    # Neither side is switched on until ``__init__`` does it for a synchronous pool.
     _pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
 
     @classmethod
@@ -135,9 +134,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # their time per batch is reported through the connector stats, as the
         # AscendStore connector reports it.
         pool = self.connector_scheduler if role == KVConnectorRole.SCHEDULER else self.connector_worker
-        self._sync_pool = not pool.load_async
         self._pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
-        if self._sync_pool:
+        if not pool.load_async:
             if role == KVConnectorRole.SCHEDULER:
                 if self.kv_role != "kv_consumer" or pool.consumer_is_to_load:
                     self._pool_batch_stats.time_lookups()
