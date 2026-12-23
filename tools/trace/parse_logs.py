@@ -526,7 +526,8 @@ def _decode_engine_step_sheet(pd, decode_engine_step_lines, engine_step_path, wr
         decode_data = []
         decode_engine_step_headers = engine_step_headers + mtp_model_main_model_headers
         for line in decode_engine_step_lines:
-            values = line.split("|")
+            # the record keeps its line terminator; no cell may carry it
+            values = line.strip().split("|")
             values[-1] = values[-1].split("=")[-1]
             row = dict(zip(decode_engine_step_headers, values))
             decode_data.append(row)
@@ -559,7 +560,8 @@ def _engine_step_sheet(pd, engine_step_lines, engine_step_path, writer, engine_s
     if len(engine_step_lines) != 0:
         engine_data = []
         for line in engine_step_lines:
-            values = line.split("|")
+            # the record keeps its line terminator; no cell may carry it
+            values = line.strip().split("|")
             values[-1] = values[-1].split("=")[-1]
             row = dict(zip(engine_step_headers, values))
             engine_data.append(row)

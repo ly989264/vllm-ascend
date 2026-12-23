@@ -149,9 +149,10 @@ def _time_analysis_model(pd, df_ta):
     if "RequestID" not in df_ta.columns:
         print("[time_analysis] WARN: column(s) not found: RequestID; sheet skipped.")
         return None
-    # The first row only holds the Chinese column labels.
+    # The first row only holds the Chinese column labels. Drop it and close the gap in the index:
+    # the averages are appended with loc[len(result)], which must not hit the label of a kept row.
     request_ids = df_ta["RequestID"]
-    df_ta = df_ta[request_ids.notna() & (request_ids.astype(str).str.strip() != "")]
+    df_ta = df_ta[request_ids.notna() & (request_ids.astype(str).str.strip() != "")].reset_index(drop=True)
     if df_ta.empty:
         print("[time_analysis] WARN: no data rows; only the averages are written.")
 
