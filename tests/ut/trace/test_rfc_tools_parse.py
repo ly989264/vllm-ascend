@@ -235,6 +235,13 @@ def parse_logs():
     sys.modules.pop(module.__name__, None)
 
 
+@pytest.fixture
+def process_model():
+    module = _load_tool(PROCESS_MODEL)
+    yield module
+    sys.modules.pop(module.__name__, None)
+
+
 def _records(parse_logs, root):
     return parse_logs.collect_trace_records(str(root))
 
@@ -788,6 +795,39 @@ def test_c6_parse_logs_cli_without_directory_prints_usage():
     assert "Traceback" not in result.stderr
 
 
+def test_c6_process_model_cli_shows_usage_without_pandas():
+    result = _run(PROCESS_MODEL, "--help")
+
+    assert result.returncode == 0
+    assert "input_dir" in result.stdout
+    assert "output_dir" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_c6_process_model_cli_defaults_to_the_script_directory(process_model):
+    assert process_model.default_paths() == tuple(
+        str(TRACE_TOOLS / name)
+        for name in ("engine_step.xlsx", "time_analysis.xlsx", "trace_model.xlsx", "trace_model_avg.xlsx")
+    )
+
+
+def test_c6_process_model_cli_reports_missing_workbooks(tmp_path):
+    result = _run(PROCESS_MODEL, tmp_path / "missing")
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    output = result.stdout + result.stderr
+    assert str(tmp_path / "missing" / "engine_step.xlsx") in output
+    assert str(tmp_path / "missing" / "time_analysis.xlsx") in output
+
+
+def test_c6_process_model_cli_rejects_too_many_arguments(tmp_path):
+    result = _run(PROCESS_MODEL, tmp_path, tmp_path, tmp_path)
+
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+
+
 def test_c6_parse_logs_cli_without_pandas_prints_a_clear_message(tmp_path):
     if _xlsx_stack_available():
         pytest.skip("pandas/openpyxl are installed: the missing-dependency message is not reachable")
@@ -849,3 +889,169 @@ def test_c6_parse_logs_cli_writes_backward_compatible_workbook(tmp_path, parse_l
     assert engine_step.loc[0, "engine_core_str"] == f"7-{T0 + 0.010}"
     decode_step = pd.read_excel(steps, sheet_name="decode_engine_step")
     assert decode_step.loc[0, "execute_main_model_cost_time"] == pytest.approx(175.0)
+
+
+def test_c6_end_to_end_tokenizer_durations_are_real_numbers(tmp_path):
+    """parse_logs.py -> process_trace_model.py keeps the tokenizer durations that were logged.
+
+    ``tokenizer排队耗时(ms)`` = (``Get prefill engine request and start pickle`` - ``PD api server get
+    request``) * 1000 and ``tokenizer耗时(ms)`` = (``Finish process request in prefill engine`` - ``Get
+    prefill engine request and start pickle``) * 1000; the log set places these records 20 ms and 50 ms
+    apart (see the module docstring for the other columns). The log set has no ``profile:`` record, so
+    no ``engine_step.xlsx`` is written and the modelling step must still succeed.
+    """
+    _require_xlsx_stack()
+    import pandas as pd
+
+    files = {}
+    _request(files, "chatcmpl-e2e", T0)
+    _write_logs(tmp_path / "logs", files)
+
+    parsed = _run(PARSE_LOGS, tmp_path / "logs")
+    assert parsed.returncode == 0, parsed.stderr
+    assert (tmp_path / "logs" / "time_analysis.xlsx").is_file()
+    assert not (tmp_path / "logs" / "engine_step.xlsx").exists()
+
+    modelled = _run(PROCESS_MODEL, tmp_path / "logs", tmp_path / "model")
+    assert modelled.returncode == 0, modelled.stderr
+
+    book = pd.ExcelFile(tmp_path / "model" / "trace_model.xlsx")
+    assert book.sheet_names == ["time_analysis"]
+    sheet = pd.read_excel(book, sheet_name="time_analysis")
+    request = sheet[sheet["request p_node"] == PREFILL_IP]
+    assert len(request) == 1
+    expected = {
+        "tokenizer排队耗时(ms)": 20.0,
+        "tokenizer耗时(ms)": 50.0,
+        "waiting队列耗时(ms)": 5.0,
+        "schedule耗时(ms)": 10.0,
+        "pull kv耗时(ms)": 390.0,
+        "pull kv排队耗时(ms)": 10.0,
+    }
+    for column, value in expected.items():
+        assert request.iloc[0][column] == pytest.approx(value), column
+    average = sheet[sheet["request p_node"] == "平均值"]
+    assert average.iloc[0]["tokenizer排队耗时(ms)"] == pytest.approx(20.0)
+    averages = pd.read_excel(tmp_path / "model" / "trace_model_avg.xlsx")
+    assert averages.set_index("来源").loc["time_analysis", "tokenizer耗时(ms)"] == pytest.approx(50.0)
+
+
+def _time_analysis_frame(pd, **overrides):
+    """Minimal ``time_analysis`` sheet: Chinese label row + one record with all time columns filled."""
+    columns = [
+        ARRIVAL_P,
+        RENDER_START,
+        RENDER_END,
+        ADD_WAITING_QUEUE,
+        ENGINE_START_P,
+        "try to schedule in waiting queue",
+        "success add to seq groups",
+        ENGINE_START_D,
+        "Add need pulling sequence",
+        "Start pull kv",
+        "Finish pull kv",
+    ]
+    label_row = {"RequestID": "", "P_NODE": "", "D_NODE": "", **{column: column for column in columns}}
+    record = {
+        "RequestID": "chatcmpl-a",
+        "P_NODE": PREFILL_IP,
+        "D_NODE": DECODE_IP,
+        ARRIVAL_P: T0,
+        RENDER_START: T0 + 0.020,
+        RENDER_END: T0 + 0.070,
+        ADD_WAITING_QUEUE: T0 + 0.085,
+        ENGINE_START_P: T0 + 0.080,
+        "try to schedule in waiting queue": T0 + 0.100,
+        "success add to seq groups": T0 + 0.110,
+        ENGINE_START_D: T0 + 0.090,
+        "Add need pulling sequence": T0 + 0.400,
+        "Start pull kv": T0 + 0.410,
+        "Finish pull kv": T0 + 0.800,
+        **overrides,
+    }
+    return pd.DataFrame([label_row, record])
+
+
+def _engine_step_frame(pd):
+    return pd.DataFrame(
+        [
+            {
+                "node": f"decode_{DECODE_IP}",
+                "engine_step start": T0 + 0.005,
+                "engine_step end": T0 + 0.105,
+                "execute time(ms)": 100.0,
+                "running_reqs_num_after_step": 1,
+                "total_tokens": 128,
+                "waiting_reqs_num_after_step": 0,
+                "execute_model_start_time": T0 + 0.010,
+                "execute_model_end_time": T0 + 0.100,
+                "execute_model_cost_time(ms)": 90.0,
+            }
+        ]
+    )
+
+
+def _write_workbook(path, pd, sheets, empty_sheets=()):
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        for name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=name, index=False)
+        for name in empty_sheets:
+            writer.book.create_sheet(name)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["empty_sheet", "header_only_sheet", "missing_decode_sheet", "missing_column", "nan_only_column"],
+)
+def test_c6_process_model_handles_degraded_workbooks(tmp_path, scenario):
+    _require_xlsx_stack()
+    import pandas as pd
+
+    time_sheets = {"time_analysis": _time_analysis_frame(pd)}
+    if scenario == "empty_sheet":
+        time_sheets = {}
+    elif scenario == "header_only_sheet":
+        time_sheets["time_analysis"] = time_sheets["time_analysis"].iloc[:1]
+    elif scenario == "missing_column":
+        time_sheets["time_analysis"] = time_sheets["time_analysis"].drop(columns=["Finish pull kv"])
+    elif scenario == "nan_only_column":
+        time_sheets["time_analysis"] = _time_analysis_frame(pd, **{"Start pull kv": None})
+    step_sheets = {"engine_step": _engine_step_frame(pd)}
+    if scenario != "missing_decode_sheet":
+        step_sheets["decode_engine_step"] = _engine_step_frame(pd)
+    empty_sheets = ("time_analysis",) if scenario == "empty_sheet" else ()
+    _write_workbook(tmp_path / "time_analysis.xlsx", pd, time_sheets, empty_sheets=empty_sheets)
+    _write_workbook(tmp_path / "engine_step.xlsx", pd, step_sheets)
+
+    result = _run(PROCESS_MODEL, tmp_path, tmp_path / "out")
+
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    output = result.stdout + result.stderr
+    if scenario == "missing_decode_sheet":
+        expected_sheets = ["engine_step", "time_analysis"]
+    elif scenario in ("empty_sheet", "header_only_sheet"):
+        expected_sheets = ["engine_step", "decode_engine_step"]
+    else:
+        expected_sheets = ["engine_step", "decode_engine_step", "time_analysis"]
+    book = pd.ExcelFile(tmp_path / "out" / "trace_model.xlsx")
+    assert book.sheet_names == expected_sheets
+    if scenario == "empty_sheet":
+        assert "time_analysis" in output
+        return
+    sheet = pd.read_excel(book, sheet_name="time_analysis")
+    if scenario == "header_only_sheet":
+        assert sheet["request p_node"].tolist() == ["平均值"]
+        assert "no data rows" in output
+        return
+    assert sheet["request p_node"].tolist() == [PREFILL_IP, "平均值"]
+    assert sheet.loc[0, "tokenizer排队耗时(ms)"] == pytest.approx(20.0)
+    assert sheet.loc[0, "tokenizer耗时(ms)"] == pytest.approx(50.0)
+    if scenario == "missing_column":
+        assert pd.isna(sheet.loc[0, "pull kv耗时(ms)"])
+        assert "Finish pull kv" in output
+    elif scenario == "nan_only_column":
+        assert pd.isna(sheet.loc[0, "pull kv耗时(ms)"])
+        assert pd.isna(sheet.iloc[-1]["pull kv耗时(ms)"])
+    elif scenario == "missing_decode_sheet":
+        assert "decode_engine_step" in output
