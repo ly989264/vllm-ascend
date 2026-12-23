@@ -5,6 +5,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 
 import importlib
+import inspect
 import logging
 import os
 from collections.abc import Callable
@@ -39,7 +40,7 @@ def iter_namelist_paths() -> list[Path]:
         else:
             logger.warning(
                 "VLLM_ASCEND_TRACE is enabled but PROFILING_NAMELIST does not "
-                "exist: %s. Falling back to packaged vLLM 0.23 namelist.",
+                "exist: %s. Falling back to the packaged trace namelist.",
                 custom_path,
             )
 
@@ -90,16 +91,19 @@ def _wrap_target(
         target_obj = getattr(original_module, class_name)
         target_label = f"{module_name}:{class_name}"
 
-    original_function = getattr(target_obj, function_name)
+    # ``inspect.getattr_static`` resolves the attribute along the MRO without running the
+    # descriptor protocol, so an inherited @staticmethod / @classmethod keeps (and gets back)
+    # its descriptor: writing the bare wrapped function into the subclass would turn instance
+    # calls into ``wrapped(self, ...)``. Dynamic module attributes (patch_trace exposes one)
+    # need the plain ``getattr`` fallback.
+    try:
+        descriptor = inspect.getattr_static(target_obj, function_name)
+    except AttributeError:
+        descriptor = getattr(target_obj, function_name)
+    original_function = descriptor.__func__ if isinstance(descriptor, staticmethod | classmethod) else descriptor
     if getattr(original_function, _WRAPPED_ATTR, False):
         logger.info("Trace target already wrapped: %s.%s", target_label, function_name)
         return False
-
-    # Keep staticmethod/classmethod descriptors: wrap their underlying function and wrap the result
-    # again, so calls through the class or through an instance keep binding the same arguments.
-    descriptor = vars(target_obj).get(function_name)
-    if isinstance(descriptor, staticmethod | classmethod):
-        original_function = descriptor.__func__
 
     wrapped_function = wrapper_method(original_function, params)
     setattr(wrapped_function, _WRAPPED_ATTR, True)

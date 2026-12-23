@@ -96,7 +96,10 @@ def _profiler_records(caplog):
 
 
 def _open_fd_count():
-    return len(os.listdir("/proc/self/fd"))
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):  # Linux and macOS
+        if os.path.isdir(fd_dir):
+            return len(os.listdir(fd_dir))
+    pytest.skip("counting file descriptors needs /proc/self/fd or /dev/fd")
 
 
 def _close_writers(timeout=None):
@@ -230,7 +233,7 @@ def target_module(monkeypatch):
 # --------------------------------------------------------------------------- A1: 表一 #2 / #14 log sink
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counting file descriptors needs /proc")
+@pytest.mark.skipif(not (os.path.isdir("/proc/self/fd") or os.path.isdir("/dev/fd")), reason="nowhere to count fds")
 def test_a1_short_lived_threads_share_one_file_and_leak_no_descriptors(trace_dir):
     """One never-closed FileHandler used to be created per (pid, tid)."""
     fd_before = _open_fd_count()
@@ -289,6 +292,55 @@ def test_a1_queue_is_bounded_and_drops_are_reported_once(trace_dir, monkeypatch,
     assert writer.dropped == 1000 - written
     warnings = _trace_warnings(caplog)
     assert len(warnings) == 1 and "full" in warnings[0].getMessage()
+
+
+def test_a1_close_reaches_the_writer_even_when_the_queue_is_full(trace_dir, monkeypatch):
+    """close() used to give up when the queue was full: the sentinel never reached the writer
+    thread, the file descriptor stayed open and a new writer for the same file was started."""
+    monkeypatch.setattr(utils, "_QUEUE_SIZE", 4, raising=False)
+    real_write_line = utils._write_line
+    release = threading.Event()
+    entered = threading.Event()
+
+    def blocked_write_line(fd, data):
+        entered.set()
+        release.wait(timeout=10)
+        real_write_line(fd, data)
+
+    monkeypatch.setattr(utils, "_write_line", blocked_write_line, raising=False)
+    for index in range(10):
+        utils.log_action("blocked action", f"chatcmpl-job-{index:03d}")
+    writer = utils._WRITERS[str(trace_dir)]
+    # the writer holds one record inside blocked_write_line; keep queueing until the bounded
+    # queue is full, so the sentinel has nowhere to go without making room
+    assert entered.wait(timeout=5)
+    deadline = time.monotonic() + 5.0
+    while not writer._queue.full() and time.monotonic() < deadline:
+        utils.log_action("fill action", "chatcmpl-job-fill")
+    assert writer._queue.full()
+
+    writer.close(timeout=1.0)
+
+    # one queued line was dropped to make room for the sentinel
+    assert None in list(writer._queue.queue)
+    release.set()
+    writer._thread.join(timeout=5.0)
+    assert not writer._thread.is_alive()
+    assert writer.closed
+    assert writer._fd is None  # the thread closed the file when it saw the sentinel
+
+
+def test_a1_closed_writers_are_replaced_by_fresh_ones(trace_dir):
+    """After close_trace_writers() the registry is empty and the next line opens the file again."""
+    utils.log_action("before close", "chatcmpl-job-00000001")
+    utils.close_trace_writers()
+    assert not utils._WRITERS
+    utils.log_action("after close", "chatcmpl-job-00000002")
+    _close_writers()
+
+    text = _read_process_log(trace_dir)
+    assert "<<<Action: before close;" in text
+    assert "<<<Action: after close;" in text
 
 
 def test_a1_unwritable_directory_is_fail_open(trace_dir, monkeypatch, caplog):
@@ -731,6 +783,119 @@ def test_a3_async_generator_keeps_receiving_what_the_consumer_sends():
     assert asyncio.run(converse()) == ["ready", "got ping"]
 
 
+def test_a3_sync_generator_forwards_throw_into_the_body(probe):
+    """A consumer's ``throw()`` reaches the body's ``except`` clauses; the wrapper must not
+    replace it with GeneratorExit from its own close()."""
+
+    def guarded_stream():
+        probe.values.append("entered")
+        try:
+            yield 1
+            yield 2
+        except _BodyFailure:
+            probe.values.append("cleaned")
+            raise
+        finally:
+            probe.values.append("closed")
+
+    wrapped = prof_wrapper.marker_prof_wrapper(guarded_stream, {"exit_operation": _record_call("exit")})
+    generator = wrapped()
+    assert next(generator) == 1
+    with pytest.raises(_BodyFailure):
+        generator.throw(_BodyFailure("consumer failed"))
+
+    assert probe.values == ["entered", "cleaned", "closed"]
+    assert [event[0] for event in probe.events] == ["exit"]
+
+
+def test_a3_sync_generator_keeps_streaming_after_throw():
+    def resilient_stream():
+        try:
+            yield 1
+        except _BodyFailure:
+            yield "recovered"
+        yield 3
+
+    wrapped = prof_wrapper.marker_prof_wrapper(resilient_stream, {"exit_operation": "pass"})
+    generator = wrapped()
+
+    assert next(generator) == 1
+    assert generator.throw(_BodyFailure("first")) == "recovered"
+    assert next(generator) == 3
+    with pytest.raises(StopIteration):
+        next(generator)
+
+
+def test_a3_async_generator_forwards_athrow_into_the_body(probe):
+    async def guarded_stream():
+        probe.values.append("entered")
+        try:
+            yield 1
+        except _BodyFailure:
+            probe.values.append("cleaned")
+            raise
+
+    wrapped = prof_wrapper.marker_prof_wrapper(guarded_stream, {"exit_operation": "pass"})
+
+    async def throw_into(stream):
+        await stream.asend(None)
+        await stream.athrow(_BodyFailure("consumer failed"))
+
+    with pytest.raises(_BodyFailure):
+        asyncio.run(throw_into(wrapped()))
+
+    assert probe.values == ["entered", "cleaned"]
+
+
+def test_a3_async_generator_keeps_streaming_after_athrow():
+    async def resilient_stream():
+        try:
+            yield 1
+        except _BodyFailure:
+            yield "recovered"
+        yield 3
+
+    wrapped = prof_wrapper.marker_prof_wrapper(resilient_stream, {"exit_operation": "pass"})
+
+    async def converse():
+        stream = wrapped()
+        items = [await stream.asend(None)]
+        items.append(await stream.athrow(_BodyFailure("again")))
+        items.append(await stream.asend(None))
+        return items
+
+    assert asyncio.run(converse()) == [1, "recovered", 3]
+
+
+def test_a3_async_generator_athrow_lands_where_the_body_is_suspended():
+    """Every athrow is raised exactly where the wrapped body is suspended, like PEP 525
+    prescribes for a bare generator (the wrapper never substitutes its own state)."""
+
+    async def stubborn_stream():
+        try:
+            yield 1
+        except _BodyFailure:
+            yield "recovered-1"
+        try:
+            yield 2
+        except _BodyFailure:
+            yield "recovered-2"
+        yield 3
+
+    wrapped = prof_wrapper.marker_prof_wrapper(stubborn_stream, {"exit_operation": "pass"})
+
+    async def converse():
+        stream = wrapped()
+        items = [await stream.asend(None)]
+        items.append(await stream.athrow(_BodyFailure("one")))  # the body is at its recovery yield
+        items.append(await stream.asend(None))
+        items.append(await stream.athrow(_BodyFailure("two")))
+        items.append(await stream.asend(None))
+        return items
+
+    assert asyncio.run(converse()) == [1, "recovered-1", 2, "recovered-2", 3]
+
+
 def test_a3_decorated_generator_returning_a_plain_value_is_not_drained(probe):
     """A decorator may turn a generator function into a plain callable; the wrapper must follow."""
 
@@ -834,6 +999,64 @@ def test_a3_real_vllm_classmethod_can_be_traced(monkeypatch, probe):
         ("entry", Request, (engine_core_request, None), {}, None),
         ("exit", Request, (engine_core_request, None), {}, request),
     ]
+
+
+def test_a3_inherited_staticmethod_keeps_working_through_the_subclass(target_module, probe):
+    """A subclass that only inherits a ``@staticmethod`` gets its own descriptor: writing the
+    bare wrapped function back used to turn instance calls into ``wrapped(self, ...)``."""
+
+    class SubTargets(_Targets):
+        pass
+
+    target_module.SubTargets = SubTargets
+    params = {"entry_operation": _record_call("entry"), "exit_operation": _record_call("exit")}
+    try:
+        assert patcher._wrap_target(
+            "rfc_trace_test_target", "SubTargets", "double", prof_wrapper.timer_prof_wrapper, params
+        )
+        assert isinstance(vars(SubTargets)["double"], staticmethod)
+
+        # three call paths: through the subclass, through an instance, through the (unhooked) parent
+        assert SubTargets.double(21) == 42
+        assert SubTargets().double(3) == 6
+        assert _Targets.double(7) == 14
+        assert probe.events == [
+            ("entry", None, (21,), {}, None),
+            ("exit", None, (21,), {}, 42),
+            ("entry", None, (3,), {}, None),
+            ("exit", None, (3,), {}, 6),
+        ]
+    finally:
+        delattr(SubTargets, "double")  # the parent's own descriptor was never modified
+        del target_module.SubTargets
+
+
+def test_a3_inherited_classmethod_keeps_binding_the_subclass(target_module, probe):
+    """An inherited ``@classmethod`` must keep binding the SUBCLASS when it is hooked through
+    the subclass (it used to keep the parent class or take the instance as ``cls``)."""
+
+    class SubTargets(_Targets):
+        pass
+
+    target_module.SubTargets = SubTargets
+    params = {"entry_operation": _record_call("entry"), "exit_operation": _record_call("exit")}
+    try:
+        assert patcher._wrap_target(
+            "rfc_trace_test_target", "SubTargets", "class_name", prof_wrapper.marker_prof_wrapper, params
+        )
+        assert isinstance(vars(SubTargets)["class_name"], classmethod)
+
+        assert SubTargets.class_name("!") == "SubTargets!"
+        assert SubTargets().class_name() == "SubTargets"
+        assert probe.events == [
+            ("entry", SubTargets, ("!",), {}, None),
+            ("exit", SubTargets, ("!",), {}, "SubTargets!"),
+            ("entry", SubTargets, (), {}, None),
+            ("exit", SubTargets, (), {}, "SubTargets"),
+        ]
+    finally:
+        delattr(SubTargets, "class_name")
+        del target_module.SubTargets
 
 
 # --------------------------------------------------------------------------- A4: 表一 #11 request object
@@ -958,7 +1181,15 @@ def test_a5_action_line_role_can_be_split_on_its_last_underscore(trace_dir, monk
 @pytest.mark.parametrize(
     "name, parameters",
     [
-        ("log_action", [("action", inspect.Parameter.empty), ("request_id", inspect.Parameter.empty), ("role", None)]),
+        (
+            "log_action",
+            [
+                ("action", inspect.Parameter.empty),
+                ("request_id", inspect.Parameter.empty),
+                ("role", None),
+                ("timestamp", None),
+            ],
+        ),
         ("log_raw", [("message", inspect.Parameter.empty)]),
         ("safe_print", [("directory", inspect.Parameter.empty), ("message", inspect.Parameter.empty)]),
         ("get_ip", []),

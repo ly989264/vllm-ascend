@@ -73,7 +73,7 @@ class _ActionLog:
         self.actions = []
         self.fail = fail
 
-    def __call__(self, action, request_id, role=None):
+    def __call__(self, action, request_id, role=None, timestamp=None):
         if self.fail:
             raise OSError("disk full")
         self.actions.append((action, request_id))
@@ -117,8 +117,13 @@ def _base_scheduler_target(function_name):
 
 def _wrapped(target, original):
     """Wrap ``original`` exactly like the patcher does, with the snippets of a namelist target."""
-    params = {"entry_operation": target.get("entry_operation"), "exit_operation": target.get("exit_operation")}
+    params = _target_params(target)
     return marker_prof_wrapper(original, params)
+
+
+def _target_params(target):
+    """The parameters the patcher passes for a namelist target."""
+    return {"entry_operation": target.get("entry_operation"), "exit_operation": target.get("exit_operation")}
 
 
 def _namespace(obj, args=(), kwargs=None, result=None):
@@ -712,6 +717,217 @@ def test_profile_lines_of_one_step_share_the_key_across_msgpack(monkeypatch):
     assert _last_field(mtp[0]) == _last_field(profile[0])
 
 
+# --------------------------------------------------------------------------- review: AsyncScheduler
+# #12 / P1-3: the default --async-scheduling path and the balance super() path
+
+
+def test_async_scheduler_and_layerwise_variant_inherit_the_wrapped_schedule(monkeypatch):
+    """The upstream schedule() entry covers every scheduler that does not override it; the
+    default --async-scheduling path (AsyncScheduler) used to run no schedule hook at all."""
+    monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
+    patcher._APPLIED_SCOPES.discard("platform")
+    patcher.apply_trace_patches("platform")
+
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    assert getattr(AsyncScheduler.schedule, WRAPPED_ATTR, False)
+
+    async_scheduler_attrs = dict(vars(AsyncScheduler))
+    try:
+        from vllm_ascend.patch.platform.patch_layerwise_offload_scheduler import LayerwiseOffloadAsyncScheduler
+
+        assert getattr(LayerwiseOffloadAsyncScheduler.schedule, WRAPPED_ATTR, False)
+        assert LayerwiseOffloadAsyncScheduler.__dict__["__init__"] is not AsyncScheduler.__dict__["__init__"]
+    finally:
+        for name in set(vars(AsyncScheduler)) - set(async_scheduler_attrs):
+            delattr(AsyncScheduler, name)
+        for name, value in async_scheduler_attrs.items():
+            setattr(AsyncScheduler, name, value)
+
+
+def _balance_like_scheduler(balance_cls):
+    """A subclass whose schedule() delegates to the wrapped base-class entry when balance is
+    disabled (what BalanceScheduler.schedule does on its ``not self._balance_enabled`` path)."""
+
+    class BalanceLike(balance_cls):
+        def schedule(self, throttle_prefills=False):
+            if not getattr(self, "balance_enabled", False):
+                return super().schedule(throttle_prefills)
+            return _prefill_step()
+
+    return BalanceLike
+
+
+def _drive_balance_like(monkeypatch, balance_enabled):
+    import vllm.v1.core.sched.scheduler as scheduler_module
+
+    balance_cls = scheduler_module.Scheduler  # BalanceScheduler after the platform patch rebind
+    patch = _platform_patch()
+    upstream_cls = patch._upstream_scheduler()
+    schedule_target = _base_scheduler_target("schedule")
+    actions = []
+
+    monkeypatch.setenv("ROLE", "decode")
+    monkeypatch.setattr(trace_utils, "log_action", lambda action, request_id, role=None: actions.append(action))
+    monkeypatch.setattr(trace_utils, "log_raw", lambda message: None)
+
+    def upstream_body(self, throttle_prefills=False):
+        return _prefill_step()
+
+    def balance_body(self, throttle_prefills=False):
+        return _prefill_step()
+
+    monkeypatch.setattr(upstream_cls, "schedule", upstream_body)
+    monkeypatch.setattr(balance_cls, "schedule", balance_body)
+    monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
+    patcher._APPLIED_SCOPES.discard("platform")
+    patcher.apply_trace_patches("platform")
+
+    balance_like = _balance_like_scheduler(balance_cls)
+    # what the namelist does for the rebound Scheduler module attribute: the subclass override
+    # gets the same anchored operations, so super().schedule() runs the inner wrapped entry
+    balance_like.schedule = marker_prof_wrapper(
+        balance_like.__dict__["schedule"],
+        {"entry_operation": schedule_target["entry_operation"], "exit_operation": schedule_target["exit_operation"]},
+    )
+    scheduler = object.__new__(balance_like)  # the real __init__ needs a vllm_config; the hooks do not
+    scheduler.running = []
+    scheduler.waiting = [SimpleNamespace(request_id=f"chatcmpl-wait-{index}") for index in range(2)]
+    scheduler.kv_cache_manager = SimpleNamespace(block_pool=SimpleNamespace(get_num_free_blocks=lambda: 0))
+    scheduler.kv_cache_config = SimpleNamespace(num_blocks=0)
+    scheduler.balance_enabled = balance_enabled
+
+    balance_like.schedule(scheduler)
+    balance_like.schedule(scheduler)  # the re-entry guard must be cleared again after every call
+
+    return actions, scheduler
+
+
+def test_balance_super_path_records_every_step_once(monkeypatch):
+    """BalanceScheduler.schedule() calls super().schedule() when balance is disabled: the
+    wrapped base-class entry must not record the step a second time."""
+    actions, scheduler = _drive_balance_like(monkeypatch, balance_enabled=False)
+
+    assert actions.count("try to schedule in waiting queue") == 4  # two waiting requests, twice
+    assert actions.count("Start to send output") == 2  # once per scheduled step of _decode_step
+    assert getattr(scheduler, "_vllm_ascend_trace_in_schedule", False) is False  # the guard is cleared
+
+
+def test_balance_enabled_path_records_every_step_once(monkeypatch):
+    """With balance enabled the subclass algorithm runs without super(): one record per step."""
+    actions, scheduler = _drive_balance_like(monkeypatch, balance_enabled=True)
+
+    assert actions.count("try to schedule in waiting queue") == 4
+    assert actions.count("Start to send output") == 2
+    assert getattr(scheduler, "_vllm_ascend_trace_in_schedule", False) is False
+
+
+# --------------------------------------------------------------------------- review: MTP propose
+# P1-5: dummy / profile runs produce no record and no step key; both MTP speculators hooked
+
+
+def _propose_target(module_suffix):
+    return _target("worker", module_suffix, "propose")
+
+
+def test_propose_hooks_filter_dummy_runs_by_keyword_and_position(monkeypatch, action_log):
+    monkeypatch.setenv("ROLE", "prefill")
+    _step_key().reset_step_keys()
+    batch = SimpleNamespace(req_ids=["chatcmpl-abc"], num_tokens=3)
+    positional = (
+        batch,
+        {},
+        {},
+        object(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+    )  # 13 positional arguments: dummy_run is the 13th
+
+    def body(self, input_batch, *args, **kwargs):
+        return None
+
+    for module_suffix in ("speculator:AscendTargetDependentARSpeculator", "speculator:AscendMultiModuleMTPSpeculator"):
+        target = _propose_target(module_suffix)
+        wrapped = marker_prof_wrapper(body, _target_params(target))
+        wrapped(None, *positional)
+        wrapped(None, batch, dummy_run=True)
+        wrapped(None, batch, is_profile=True)
+
+    assert action_log.actions == []  # no _dummy_req_* record reaches the report
+
+
+def test_propose_hooks_record_real_runs_with_the_step_key(monkeypatch, action_log):
+    monkeypatch.setenv("ROLE", "decode")
+    monkeypatch.setattr(trace_utils, "ip_str", "10.0.0.9")
+    lines = []
+    monkeypatch.setattr(trace_utils, "log_raw", lines.append)
+    _step_key().reset_step_keys()
+    worker_step_key = _step_key().worker_step_key(_decode_step())
+    batch = SimpleNamespace(req_ids=["chatcmpl-abc"], num_tokens=3)
+
+    def body(self, input_batch, *args, **kwargs):
+        return None
+
+    target = _propose_target("speculator:AscendTargetDependentARSpeculator")
+    wrapped = marker_prof_wrapper(body, _target_params(target))
+    wrapped(None, batch, dummy_run=False)
+
+    (line,) = [line for line in lines if line.startswith("profile_mtpmodel:")]
+    assert _last_field(line) == worker_step_key
+
+
+def test_propose_hooks_skip_the_step_key_for_dummy_runs(monkeypatch):
+    monkeypatch.setenv("ROLE", "decode")
+    monkeypatch.setattr(trace_utils, "ip_str", "10.0.0.9")
+    lines = []
+    monkeypatch.setattr(trace_utils, "log_raw", lines.append)
+    monkeypatch.setattr(trace_utils, "log_action", _ActionLog())
+    _step_key().reset_step_keys()
+    batch = SimpleNamespace(req_ids=["chatcmpl-abc"], num_tokens=3)
+
+    def body(self, input_batch, *args, **kwargs):
+        return None
+
+    target = _propose_target("speculator:AscendTargetDependentARSpeculator")
+    wrapped = marker_prof_wrapper(body, _target_params(target))
+    wrapped(None, batch, dummy_run=True)
+
+    assert [line for line in lines if "profile_mtpmodel:" in line] == []
+
+
+def test_execute_model_entry_detects_positional_dummy_run(monkeypatch):
+    """NPUModelRunner.execute_model receives dummy_run as its 3rd positional parameter; the
+    step key must not be consumed for a positional dummy run either."""
+    monkeypatch.setenv("ROLE", "decode")
+    seen = {}
+    monkeypatch.setattr(trace_utils, "log_raw", lambda message: None)
+
+    def fake_worker_step_key(scheduler_output):
+        seen["calls"] = seen.get("calls", 0) + 1
+        return "key"
+
+    import vllm_ascend.trace.step_key as step_key_module
+
+    monkeypatch.setattr(step_key_module, "worker_step_key", fake_worker_step_key)
+    target = _target("worker", "model_runner:NPUModelRunner", "execute_model")
+
+    def body(self, scheduler_output, intermediate_tensors=None, dummy_run=False, *args, **kwargs):
+        return None
+
+    wrapped = marker_prof_wrapper(body, {"entry_operation": target["entry_operation"]})
+    wrapped(None, _prefill_step(), None, True)  # 3rd positional argument: dummy_run
+    wrapped(None, _prefill_step(), None, False, None, True)  # 5th positional argument: is_profile
+
+    assert seen.get("calls", 0) == 0  # no dummy or profile run consumed a step key
+
+
 # --------------------------------------------------------------------------- 表一 #12
 
 
@@ -736,6 +952,7 @@ def test_scheduler_hooks_fire_exactly_once_for_every_scheduler_class(monkeypatch
     patcher._APPLIED_SCOPES.discard("platform")
     patcher.apply_trace_patches("platform")
 
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.core.sched.scheduler import Scheduler as DefaultScheduler
 
     from vllm_ascend.core import (
@@ -744,6 +961,16 @@ def test_scheduler_hooks_fire_exactly_once_for_every_scheduler_class(monkeypatch
         recompute_scheduler,
         short_request_first_scheduler,
     )
+
+    # importing the layerwise module installs its own hook on AsyncScheduler: restore it after
+    async_scheduler_attrs = dict(vars(AsyncScheduler))
+    try:
+        from vllm_ascend.patch.platform.patch_layerwise_offload_scheduler import LayerwiseOffloadAsyncScheduler
+    finally:
+        for name in set(vars(AsyncScheduler)) - set(async_scheduler_attrs):
+            delattr(AsyncScheduler, name)
+        for name, value in async_scheduler_attrs.items():
+            setattr(AsyncScheduler, name, value)
 
     scheduler_classes = [
         DefaultScheduler,
@@ -756,6 +983,8 @@ def test_scheduler_hooks_fire_exactly_once_for_every_scheduler_class(monkeypatch
         batch_job_aware_scheduler.BatchJobAwareScheduler,
         batch_job_aware_scheduler.BatchJobAwareAsyncScheduler,
         short_request_first_scheduler.ShortRequestFirstAsyncScheduler,
+        AsyncScheduler,
+        LayerwiseOffloadAsyncScheduler,
     ]
     for cls in scheduler_classes:
         for method in ("schedule", "update_from_output", "add_request", "_update_from_kv_xfer_finished"):
@@ -763,15 +992,25 @@ def test_scheduler_hooks_fire_exactly_once_for_every_scheduler_class(monkeypatch
 
 
 def _wrapped_providers(cls, method):
-    """Number of wrapped ``method`` definitions a call on ``cls`` runs through, following ``super()`` calls."""
+    """Number of wrapped ``method`` definitions a call on ``cls`` runs through, following ``super()`` calls.
+
+    The ``schedule`` entries share a re-entry guard (``_vllm_ascend_trace_in_schedule`` on the
+    scheduler): a chain of wrapped providers -- BalanceScheduler with balance disabled calls
+    ``super().schedule()``, which the upstream entry hooks again -- still records every step
+    exactly once, so such a chain counts as one provider.
+    """
     mro = cls.__mro__
     count, start = 0, 0
+    guarded = method == "schedule"
     while True:
         index = next((i for i in range(start, len(mro)) if method in mro[i].__dict__), None)
         if index is None:
             return count
         func = mro[index].__dict__[method]
-        count += bool(getattr(func, WRAPPED_ATTR, False))
+        if getattr(func, WRAPPED_ATTR, False):
+            count += 1
+            if guarded:
+                return count
         if not _calls_super(func, method):
             return count
         start = index + 1
@@ -833,12 +1072,15 @@ def test_render_hooks_log_tokenizer_actions_with_engine_request_id(monkeypatch):
         _target("platform", "chat_completion.serving:OpenAIServingChat", "render_chat_request"), render
     )
 
-    async def run():
-        await _create_chat_completion_hook()(None, request, raw_request)
-        return await render_hook(None, request)
+    async def create(self, request, raw_request=None):
+        # serving.py:329: the render is awaited inside create_chat_completion
+        return await render_hook(self, request)
 
-    # ``render_chat_request`` is awaited inside ``create_chat_completion`` (serving.py:329).
-    assert asyncio.run(run()) == "rendered"
+    create_hook = _wrapped(
+        _target("platform", "chat_completion.serving:OpenAIServingChat", "create_chat_completion"), create
+    )
+
+    assert asyncio.run(create_hook(None, request, raw_request)) == "rendered"
     assert events == ["render", "rendered"]
     assert log.actions == [
         ("PD api server get request", "chatcmpl-job-1"),
@@ -877,6 +1119,45 @@ def test_create_chat_completion_hook_logs_vllm_request_id_when_entry_had_none(mo
     create(None, request, raw_request)
 
     assert log.actions == [("Enter decode to generate", "chatcmpl-real")]
+
+
+def test_create_chat_completion_hook_resets_the_remembered_request(monkeypatch):
+    """The remembered request must not be kept (with its prompts) after the API call ended."""
+    monkeypatch.setenv("ROLE", "prefill")
+    monkeypatch.setattr(trace_utils, "log_action", _ActionLog())
+    request = _chat_request()
+    raw_request = _raw_request("job-1")
+
+    asyncio.run(_create_chat_completion_hook()(None, request, raw_request))
+
+    assert _platform_patch()._CURRENT_CHAT_TRACE_REQUEST.get() is None
+
+
+def test_create_chat_completion_fallback_record_keeps_the_entry_time(monkeypatch):
+    """The fallback arrival record stands for the arrival, so it carries the entry time of the
+    call, not the moment the (slow) API call returned."""
+    monkeypatch.setenv("ROLE", "decode")
+    logged = []
+
+    def log(action, request_id, role=None, timestamp=None):
+        logged.append((action, request_id, timestamp))
+
+    monkeypatch.setattr(trace_utils, "log_action", log)
+    now = [100.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    request = SimpleNamespace()
+    raw_request = _raw_request()
+    raw_request.state.request_metadata = RequestResponseMetadata(request_id="chatcmpl-real")
+
+    async def body(self, request, raw_request=None):
+        now[0] = 100.5  # the API call takes half a second
+        return SimpleNamespace()
+
+    create = _wrapped(_target("platform", "chat_completion.serving:OpenAIServingChat", "create_chat_completion"), body)
+
+    asyncio.run(create(None, request, raw_request))
+
+    assert logged == [("Enter decode to generate", "chatcmpl-real", 100.0)]
 
 
 def test_request_id_helpers_are_read_only_and_never_raise(monkeypatch):

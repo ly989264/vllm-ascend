@@ -187,6 +187,8 @@ class _Deployment:
         self.clock = clock
         self.prefill = _Node(root, "P", "prefill", PREFILL_IP, clock)
         self.decode = _Node(root, "D", "decode", DECODE_IP, clock)
+        self._step_states = {}  # every node is a process of its own: it keeps its step counters
+        self._step_node = None
 
     @contextmanager
     def on(self, node):
@@ -198,8 +200,29 @@ class _Deployment:
                 patched.setenv("ROLE", node.role)
             patched.setattr(trace_utils, "ip_str", node.ip)
             patched.setattr(trace_utils, "trace_output_directory", str(node.log_dir))
-            _reset_step_keys()  # a node is a process of its own: it counts its engine steps from zero
+            self._switch_step_keys(node)
             yield node
+
+    def _switch_step_keys(self, node):
+        """A node is a process of its own: it counts its engine steps from zero the first time
+        and keeps counting across requests (the step keys of two requests must differ)."""
+        step_key = importlib.import_module("vllm_ascend.trace.step_key")
+        if self._step_node is node:
+            return
+        if self._step_node is not None:
+            self._step_states[self._step_node] = (
+                {side: list(state) for side, state in step_key._STEP_STATE.items()},
+                step_key._WORKER_CURRENT_KEY[0],
+            )
+        saved = self._step_states.pop(node, None)
+        if saved is None:
+            step_key.reset_step_keys()
+        else:
+            states, current = saved
+            step_key._STEP_STATE.clear()
+            step_key._STEP_STATE.update({side: list(state) for side, state in states.items()})
+            step_key._WORKER_CURRENT_KEY[0] = current
+        self._step_node = node
 
 
 def _xlsx_stack_available():
@@ -678,6 +701,12 @@ def test_e2e_reused_request_id_is_one_row_per_attempt(deployment):
     assert attempts["Prefill start execute_model"].tolist() == pytest.approx(
         [T0 + AT_SCHEDULE_END, T0 + RETRY_GAP + AT_SCHEDULE_END]
     )
+
+    # a node keeps its step counters across requests: the two attempts get different step keys
+    steps = pd.ExcelFile(deployment.root / "engine_step.xlsx")
+    prefill_steps = pd.read_excel(steps, sheet_name="engine_step")
+    attempt_keys = prefill_steps["engine_core_str"].tolist()
+    assert len(attempt_keys) == 2 and attempt_keys[0] != attempt_keys[1], attempt_keys
 
     _run_tool(PROCESS_MODEL, deployment.root, deployment.root / "model")
     model = pd.read_excel(deployment.root / "model" / "trace_model.xlsx", sheet_name="time_analysis")

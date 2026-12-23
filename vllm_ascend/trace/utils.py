@@ -93,12 +93,30 @@ class _LogWriter:
                 )
 
     def close(self, timeout: float | None = None) -> None:
-        """Flush the queue, close the file and stop the thread. Never raises."""
+        """Flush the queue, close the file and stop the thread. Never raises.
+
+        A full queue must not keep the sentinel from reaching the writer thread: when the
+        queue stays full, one queued line is dropped to make room, so the file descriptor is
+        still closed and no second writer thread is started for the same file.
+        """
         self._closed = True
         timeout = _CLOSE_TIMEOUT if timeout is None else timeout
+        deadline = time.monotonic() + timeout
         with suppress(Exception):
-            self._queue.put(None, timeout=timeout)
-            self._thread.join(timeout=timeout)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    # every attempt gets a short slice, so a full queue still leaves time to
+                    # make room and try again before the deadline
+                    self._queue.put(None, timeout=min(0.1, remaining))
+                    break
+                except queue.Full:
+                    with suppress(Exception):
+                        self._queue.get_nowait()  # make room for the sentinel
+        with suppress(Exception):
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def abandon(self) -> None:
         """Detach a writer inherited from a parent process; its thread does not exist any more."""
@@ -198,8 +216,12 @@ def _forget_writers_after_fork() -> None:
 
 def close_trace_writers(timeout: float | None = None) -> None:
     """Flush and close every writer of this process; the next log call starts a new writer."""
-    writers = list(_WRITERS.values())
-    _WRITERS.clear()
+    # the registry is cleared under the lock, so a concurrent ``safe_print`` either still sees
+    # this process's writer (and its close) or starts a fresh one; it can never resurrect a
+    # writer that is already closing
+    with _WRITERS_LOCK:
+        writers = list(_WRITERS.values())
+        _WRITERS.clear()
     for writer in writers:
         with suppress(Exception):
             writer.close(timeout)
@@ -263,12 +285,18 @@ def normalize_request_id(request_id: Any, default: str = "unknown") -> str:
     return _request_id_from_attrs(request_id, fallback)
 
 
-def log_action(action: str, request_id: Any, role: str | None = None) -> None:
+def log_action(action: str, request_id: Any, role: str | None = None, timestamp: float | None = None) -> None:
+    """Append one Action record; ``timestamp`` overrides the moment the record stands for.
+
+    The fallback record of ``create_chat_completion`` is written when the API call returns,
+    but it stands for the call's arrival: the namelist snippet passes the entry time here.
+    """
     with suppress(Exception):
         request_id = normalize_request_id(request_id)
         safe_print(
             trace_output_directory,
-            f"<<<Action: {action}; Timestamp:{time.time()}; RequestID:{request_id}; Role:{role or get_role()}_{ip_str}",
+            f"<<<Action: {action}; Timestamp:{time.time() if timestamp is None else timestamp}; "
+            f"RequestID:{request_id}; Role:{role or get_role()}_{ip_str}",
         )
 
 

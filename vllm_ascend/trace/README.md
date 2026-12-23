@@ -40,8 +40,9 @@ export ROLE=prefill        # or decode
 
 If `ROLE` is not set, action records are written with the role `unknown`
 (`Role:unknown_<ip>`); no underscore is added to the role name, so the role
-and the IP stay separable. The engine-step records embed the `ROLE` value
-verbatim, so `ROLE` should always be set on both node types.
+and the IP stay separable. The `profile:`, `profile_mainmodel:` and
+`profile_mtpmodel:` records use `get_role()` (same normalization, `unknown`
+when unset), so `ROLE` should always be set on both node types.
 
 Optional but recommended:
 
@@ -210,10 +211,11 @@ A tracing failure never changes the inference behavior:
 ## Output
 
 Trace logs are written under `TRACE_OUTPUT_DIRECTORY`, one log file per
-process/thread:
+process, shared by every thread of the process (a forked child writes its own
+file under its own pid):
 
 ```text
-log_pid_<pid>_tid_<tid>.log
+log_pid_<pid>.log
 ```
 
 Action records keep the original report format:

@@ -157,12 +157,17 @@ def _request(
     decode_id=None,
     actions=None,
     decode_arrival_offset=None,
+    decode_clock_offset=0.0,
+    prefill_ip=None,
+    decode_ip=None,
 ):
     """Append the records of one request attempt to ``files``.
 
     The API-server records (``p_api`` / ``d_api``) carry ``api_id`` (default ``request_id``); the engine
     records carry ``prefill_id`` / ``decode_id`` (default ``request_id``). ``actions`` keeps only the
-    named actions and ``decode_arrival_offset`` moves the decode arrival record.
+    named actions and ``decode_arrival_offset`` moves the decode arrival record. ``decode_clock_offset``
+    shifts only the decode ``Timestamp:`` values (per-node monotonic clocks of #42 mode 2 leave the
+    asctime prefixes aligned), and ``prefill_ip`` / ``decode_ip`` write the attempt on other nodes.
     """
     ids = {
         "p_api": api_id or request_id,
@@ -172,17 +177,22 @@ def _request(
     }
     for group in groups:
         path, role, ip, records = LOG_GROUPS[group]
+        if group.startswith("p_") and prefill_ip is not None:
+            ip = prefill_ip
+        if group.startswith("d_") and decode_ip is not None:
+            ip = decode_ip
         for action, offset in records:
             if actions is not None and action not in actions:
                 continue
             if action == ARRIVAL_D and decode_arrival_offset is not None:
                 offset = decode_arrival_offset
             timestamp = start + offset
+            stamp = timestamp + (decode_clock_offset if group.startswith("d_") else 0.0)
             _add(
                 files,
                 path,
                 timestamp,
-                f"<<<Action: {action}; Timestamp:{timestamp}; RequestID:{ids[group]}; Role:{role}_{ip}",
+                f"<<<Action: {action}; Timestamp:{stamp}; RequestID:{ids[group]}; Role:{role}_{ip}",
             )
 
 
@@ -898,7 +908,8 @@ def test_c6_parse_logs_cli_writes_backward_compatible_workbook(tmp_path, parse_l
     decode_step = pd.read_excel(steps, sheet_name="decode_engine_step")
     # the timing joined on the step key is written as a number, without the line terminator of the record
     assert decode_step.loc[0, "execute_main_model_cost_time"] == pytest.approx(175.0)
-    assert pd.isna(decode_step.loc[0, "execute_mtp_model_cost_time"])  # no profile_mtpmodel: record
+    # no profile_mtpmodel: record: the six timing columns are always filled, unknown ones with 0.0
+    assert decode_step.loc[0, "execute_mtp_model_cost_time"] == 0.0
 
     # the one-sided row ("-" in its missing engine columns) must not break the modelling step
     modelled = _run(PROCESS_MODEL, tmp_path, tmp_path / "model")
@@ -1164,3 +1175,308 @@ def test_c6_process_model_handles_degraded_workbooks(tmp_path, scenario):
         assert pd.isna(sheet.iloc[-1]["pull kv耗时(ms)"])
     elif scenario == "missing_decode_sheet":
         assert "decode_engine_step" in output
+
+
+# ---------------------------------------------------------------------------------------------
+# C7 - review: per-side attempt splitting with cross-node clocks, ids and sheets
+# ---------------------------------------------------------------------------------------------
+
+
+def test_c7_cross_node_clock_offset_keeps_one_complete_row(tmp_path, parse_logs):
+    """#42 mode 2 writes per-node monotonic ``Timestamp:`` values: with a 4000 s offset between
+    the two nodes the request is still one complete row (the sides are paired through the
+    asctime prefixes; it used to be torn into prefill_only + decode_only)."""
+    files = {}
+    _request(
+        files,
+        "chatcmpl-clock",
+        T0,
+        prefill_id="chatcmpl-clock-1a2b3c4d",
+        decode_id="chatcmpl-clock-9f8e7d6c",
+        decode_clock_offset=4000.0,
+    )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-clock")
+
+    assert len(rows) == 1
+    assert rows[0]["STATUS"] == "complete"
+    assert rows[0]["P_NODE"] == PREFILL_IP
+    assert rows[0]["D_NODE"] == DECODE_IP
+    assert rows[0]["Start pull kv"] == pytest.approx(T0 + 4000.0 + 0.410)  # the decode side's own clock
+
+
+def test_c7_long_prefill_over_one_minute_stays_one_complete_row(tmp_path, parse_logs):
+    """A prefill that runs longer than the other-side arrival window is one complete row.
+
+    It used to be split as soon as the decode arrival was stamped more than 60 s after the
+    prefill arrival (single-machine clocks were compared against the window as well)."""
+    files = {}
+    long_seconds = 300.0
+    p_records = [
+        (ARRIVAL_P, 0.000),
+        (RENDER_START, 0.020),
+        (RENDER_END, 0.070),
+        (ENGINE_START_P, 0.080),
+        (ADD_WAITING_QUEUE, 0.085),
+        ("try to schedule in waiting queue", 0.100),
+        ("success add to seq groups", 0.110),
+        ("Prefill start execute_model", 0.120),
+        ("Prefill start execute main model", 0.125),
+        ("Prefill done execute main model", long_seconds + 0.125),
+        ("Prefill done execute_model", long_seconds + 0.310),
+        ("Start to send output in prefill stage", long_seconds + 0.320),
+        (PREFILL_DONE, long_seconds + 0.350),
+        ("Prefill free kv blocks", long_seconds + 0.900),
+    ]
+    d_records = [
+        (ARRIVAL_D, long_seconds + 0.005),
+        (ENGINE_START_D, long_seconds + 0.090),
+        ("Add need pulling sequence", long_seconds + 0.400),
+        ("Start pull kv", long_seconds + 0.410),
+        ("Finish pull kv", long_seconds + 0.800),
+        ("Start to send output", long_seconds + 0.820),
+        (DECODE_DONE, long_seconds + 1.100),
+    ]
+    for path, role, ip, records in (
+        ("prefill/log_pid_102_tid_1.log", "prefill", PREFILL_IP, p_records),
+        ("decode/log_pid_202_tid_1.log", "decode", DECODE_IP, d_records),
+    ):
+        for action, offset in records:
+            timestamp = T0 + offset
+            _add(
+                files,
+                path,
+                timestamp,
+                f"<<<Action: {action}; Timestamp:{timestamp}; RequestID:chatcmpl-long; Role:{role}_{ip}",
+            )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-long")
+
+    assert len(rows) == 1
+    assert rows[0]["STATUS"] == "complete"
+    assert rows[0]["Prefill done execute main model"] == pytest.approx(T0 + long_seconds + 0.125)
+    assert rows[0][DECODE_DONE] == pytest.approx(T0 + long_seconds + 1.100)
+
+
+def test_c7_quick_failover_retry_is_two_rows_with_their_own_nodes(tmp_path, parse_logs):
+    """表一 #3 retry: a request interrupted without any final record and retried 0.5 s later on
+    another prefill/decode node pair is two attempts (it used to be merged into one row that
+    kept the first attempt's nodes and polluted the tokenizer queue time to 520 ms)."""
+    files = {}
+    p_interrupted = (
+        ARRIVAL_P,
+        RENDER_START,
+        RENDER_END,
+        ENGINE_START_P,
+        ADD_WAITING_QUEUE,
+        "try to schedule in waiting queue",
+        "Prefill start execute_model",
+        "Prefill start execute main model",
+    )
+    d_interrupted = (ARRIVAL_D, ENGINE_START_D, "Add need pulling sequence", "Start pull kv")
+    # first attempt on P1/D1: interrupted before any final record
+    _request(
+        files,
+        "chatcmpl-failover",
+        T0,
+        groups=("p_api", "p_engine"),
+        actions=p_interrupted,
+        prefill_id="chatcmpl-failover-11111111",
+        prefill_ip="10.0.1.1",
+    )
+    _request(
+        files,
+        "chatcmpl-failover",
+        T0,
+        groups=("d_api", "d_engine"),
+        actions=d_interrupted,
+        decode_id="chatcmpl-failover-aaaa0000",
+        decode_ip="10.0.2.1",
+    )
+    # retry 0.5 s later on P2/D2 (less than the 1.0 s repeated-hook dedupe of the old parser)
+    _request(
+        files,
+        "chatcmpl-failover",
+        T0 + 0.5,
+        prefill_id="chatcmpl-failover-22222222",
+        decode_id="chatcmpl-failover-bbbb1111",
+        prefill_ip="10.0.1.2",
+        decode_ip="10.0.2.2",
+    )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-failover")
+
+    assert len(rows) == 2
+    assert [(row["P_NODE"], row["D_NODE"]) for row in rows] == [("10.0.1.1", "10.0.2.1"), ("10.0.1.2", "10.0.2.2")]
+    for row in rows:
+        assert row["STATUS"] == "complete"
+        # the queue delay of the retry is measured from its own arrival (20 ms, not 520 ms)
+        assert row[RENDER_START] - row[ARRIVAL_P] == pytest.approx(0.020)
+        assert row["Prefill start execute_model"] - row[ARRIVAL_P] == pytest.approx(0.120)
+
+
+def test_c7_late_prefill_free_kv_returns_to_its_own_attempt(tmp_path, parse_logs):
+    """A late ``Prefill free kv blocks`` record of a finished attempt is routed back to the
+    attempt its engine id was issued for (it used to be appended to the running retry, marking
+    it finished and stealing the retry's own free-kv timestamp)."""
+    files = {}
+    every_action = {action for group in LOG_GROUPS.values() for action, _ in group[3]}
+    _request(
+        files,
+        "chatcmpl-late",
+        T0,
+        prefill_id="chatcmpl-late-11111111",
+        decode_id="chatcmpl-late-aaaa0000",
+        actions=every_action - {"Prefill free kv blocks"},
+    )
+    _request(
+        files,
+        "chatcmpl-late",
+        T0 + 5.0,
+        prefill_id="chatcmpl-late-22222222",
+        decode_id="chatcmpl-late-bbbb1111",
+    )
+    # the free-kv record of the FIRST attempt arrives after the retry already started
+    _add(
+        files,
+        P_ENGINE_LOG,
+        T0 + 5.5,
+        f"<<<Action: Prefill free kv blocks; Timestamp:{T0 + 5.5}; RequestID:chatcmpl-late-11111111; "
+        f"Role:prefill_{PREFILL_IP}",
+    )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-late")
+
+    assert len(rows) == 2
+    assert rows[0]["Prefill free kv blocks"] == pytest.approx(T0 + 5.5)  # its own late record
+    assert rows[1]["Prefill free kv blocks"] == pytest.approx(T0 + 5.0 + 0.900)  # not stolen by attempt 1
+    for row in rows:
+        assert row["STATUS"] == "complete"
+
+
+def test_c7_stream_false_decode_retry_is_two_rows(tmp_path, parse_logs):
+    """A non-streaming decode request leaves no final record on the decode side and this
+    attempt was interrupted before its prefill response: a retry with the same id 0.5 s later
+    is still a new attempt (the old parser kept merging them: no final record anywhere and the
+    sub-second repeat fell under the 1.0 s hook dedupe)."""
+    files = {}
+    interrupted = {
+        ARRIVAL_P,
+        RENDER_START,
+        RENDER_END,
+        ENGINE_START_P,
+        ADD_WAITING_QUEUE,
+        "try to schedule in waiting queue",
+        "Prefill start execute_model",
+        "Prefill start execute main model",
+        "Prefill done execute main model",
+        ARRIVAL_D,
+        ENGINE_START_D,
+        "Add need pulling sequence",
+        "Start pull kv",
+        "Finish pull kv",
+    }
+    _request(files, "chatcmpl-sf", T0, actions=interrupted)
+    _request(files, "chatcmpl-sf", T0 + 0.5)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-sf")
+
+    assert len(rows) == 2
+    assert [row["STATUS"] for row in rows] == ["complete", "complete"]
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+    assert rows[1][ARRIVAL_P] == pytest.approx(T0 + 0.5)
+    assert rows[0][DECODE_DONE] == "-"  # interrupted / non-streaming first attempt
+    assert rows[1][DECODE_DONE] == pytest.approx(T0 + 0.5 + 1.100)
+
+
+def test_c7_child_row_prefers_its_own_engine_node(tmp_path, parse_logs):
+    """A sub-request (multi-prompt child) reports the node its own engine records came from;
+    the API-level records of the parent only fill the roles without a sub-request record."""
+    files = {}
+    _request(files, "chatcmpl-mp", T0, groups=API_GROUPS)
+    for index, ip in enumerate(("10.0.3.1", "10.0.3.2")):
+        _request(
+            files,
+            f"chatcmpl-mp_{index}",
+            T0,
+            groups=ENGINE_GROUPS,
+            prefill_ip=ip,
+            decode_ip=ip,
+        )
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert sorted(row["RequestID"] for row in rows) == ["chatcmpl-mp_0", "chatcmpl-mp_1"]
+    by_id = {row["RequestID"]: row for row in rows}
+    assert by_id["chatcmpl-mp_0"]["P_NODE"] == "10.0.3.1"
+    assert by_id["chatcmpl-mp_1"]["P_NODE"] == "10.0.3.2"
+    for row in rows:
+        assert row["STATUS"] == "complete"
+        # the API-level records of the parent are inherited
+        assert row[ARRIVAL_P] == pytest.approx(T0)
+        assert row[RENDER_START] == pytest.approx(T0 + 0.020)
+
+
+def test_c7_decode_step_without_engine_core_digits_keeps_its_row(tmp_path, parse_logs):
+    """A decode step whose ``engine_core_str`` is empty or carries no digit degrades to an
+    ``unknown`` prefix and zero timings: the die-load sheet used to die in ``pd.concat``."""
+    _require_xlsx_stack()
+    import pandas as pd
+
+    files = {}
+    _request(files, "chatcmpl-nodigit", T0)
+    fields = [
+        T0 + 0.005,
+        T0 + 0.105,
+        100.0,
+        1,
+        128,
+        0,
+        "[]",
+        "[]",
+        T0 + 0.010,
+        T0 + 0.100,
+        90.0,
+        0.1,
+        1000,
+        900,
+        890,
+        10,
+    ]
+    for core_str in ("no-digit-key", ""):
+        record = f"profile: decode_{DECODE_IP}|" + "|".join(str(field) for field in fields + [core_str])
+        _add(files, D_ENGINE_LOG, T0 + 0.3, record)
+    _write_logs(tmp_path, files)
+
+    result = _run(PARSE_LOGS, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Error" not in result.stdout, result.stdout
+    steps = pd.ExcelFile(tmp_path / "engine_step.xlsx")
+    assert "decode_die_load" in steps.sheet_names
+    decode_step = pd.read_excel(steps, sheet_name="decode_engine_step")
+    assert decode_step["execute_mtp_model_cost_time"].tolist() == [0.0, 0.0]
+    die_load = pd.read_excel(steps, sheet_name="decode_die_load")
+    assert len(die_load) == 2  # both records kept, under one "unknown" prefix group
+
+
+def test_c7_unwritable_report_makes_the_cli_fail(tmp_path, parse_logs, monkeypatch):
+    """A report that cannot be written makes ``parse_trace_logs`` return False (the CLI exits 1);
+    it used to print the traceback and still report success."""
+    _require_xlsx_stack()
+    files = {}
+    _request(files, "chatcmpl-broken", T0)
+    _write_logs(tmp_path, files)
+
+    def broken_final_df(pd, rows):
+        raise RuntimeError("no report today")
+
+    monkeypatch.setattr(parse_logs, "_get_final_df", broken_final_df)
+
+    assert parse_logs.parse_trace_logs(str(tmp_path)) is False

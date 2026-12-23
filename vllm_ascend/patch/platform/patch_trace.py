@@ -174,6 +174,15 @@ def chat_trace_request_id(request: Any, raw_request: Any = None) -> str | None:
     return request_id
 
 
+def reset_chat_trace_request() -> None:
+    """Forget the request remembered by ``chat_trace_request_id``.
+
+    ``create_chat_completion`` calls this when it returns, so the context never keeps a strong
+    reference to a finished request (and its prompts) until the next call replaces it.
+    """
+    _CURRENT_CHAT_TRACE_REQUEST.set(None)
+
+
 def request_id_from_response(raw_request: Any, result: Any) -> str | None:
     """Return the id vLLM published for a chat request once it has been created; never raises.
 

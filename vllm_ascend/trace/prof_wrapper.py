@@ -174,21 +174,14 @@ def _wrap_generator(original_method: Callable[..., Any], trace_point: _TracePoin
         start_time = trace_point.start()
         generator = original_method(*args, **kwargs)
         result = None
-        sent = None
         try:
-            while True:
-                try:
-                    item = generator.send(sent)  # ``send(None)`` starts the generator
-                except StopIteration as stop:
-                    result = stop.value
-                    break
-                sent = yield item
+            # ``yield from`` forwards everything the consumer does to the wrapped generator:
+            # send(), throw() (the body's ``except`` clauses see the consumer's exception) and
+            # close(), and it captures the value of the body's ``return`` statement.
+            result = yield from generator
         finally:
-            try:
-                generator.close()
-            finally:
-                trace_point.finish(namespace, result, start_time)
-                trace_point.exit.execute(namespace)
+            trace_point.finish(namespace, result, start_time)
+            trace_point.exit.execute(namespace)
         return result  # re-raised to the consumer as ``StopIteration(result)``
 
     return wrapper
@@ -203,13 +196,25 @@ def _wrap_async_generator(original_method: Callable[..., Any], trace_point: _Tra
         generator = original_method(*args, **kwargs)
         result = None
         sent = None
+        thrown = None
         try:
             while True:
                 try:
-                    item = await generator.asend(sent)  # ``asend(None)`` starts the generator
+                    if thrown is not None:
+                        # PEP 525 has no ``yield from``: the consumer's athrow() is forwarded
+                        # explicitly, so the body's ``except`` clauses see the real exception.
+                        item = await generator.athrow(thrown)
+                        thrown = None
+                    else:
+                        item = await generator.asend(sent)  # ``asend(None)`` starts the generator
                 except StopAsyncIteration:  # async generators cannot return a value
                     break
-                sent = yield item
+                try:
+                    sent = yield item
+                except GeneratorExit:
+                    raise  # close is forwarded to the wrapped generator by the finally block
+                except BaseException as exc:
+                    thrown = exc
         finally:
             try:
                 await generator.aclose()

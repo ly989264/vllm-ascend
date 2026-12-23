@@ -4,10 +4,12 @@
 # NOTE: This optional report parser writes .xlsx files through pandas/openpyxl.
 # Install those packages in the log-analysis environment before running it.
 
+import calendar
 import os
 import sys
 import traceback
 from collections import Counter, defaultdict
+from datetime import datetime
 from typing import NamedTuple
 
 import regex as re
@@ -17,6 +19,10 @@ STATUS_ORDER = ("complete", "prefill_only", "decode_only", "api_only", "unknown"
 
 # One trace record: "<asctime> - <<<Action: <action>; Timestamp:<seconds>; RequestID:<id>; Role:<role>_<ip>"
 _ACTION_LINE_RE = re.compile(r"<<<Action: (.*?); Timestamp:([\d.]+); RequestID:([^;]+)(?:; Role:(\S+))?")
+# The asctime prefix every logging setup writes before the record (``%(asctime)s``), e.g.
+# ``2026-12-23 10:00:00,123 - ...``. The ``Timestamp:`` field may hold per-node monotonic values
+# (mode 2 of #42), while this prefix is the node's wall clock and can align the two nodes.
+_WALL_CLOCK_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,6}))?")
 
 # vLLM V1 rewrites the id an engine received into "<external>-<8 hex>" (InputProcessor.assign_request_id).
 _INTERNAL_SUFFIX_RE = re.compile(r"^(?P<base>.+)-[0-9a-fA-F]{8}$")
@@ -63,12 +69,24 @@ _STAGE_START_ACTIONS = frozenset(
     }
 )
 
-# The other side (prefill / decode) receives the same request within this window; node clocks may differ.
+# The decode node receives the request while the prefill node is still working on it: a decode
+# attempt whose arrival (asctime prefix!) falls into the prefill attempt's wall-clock window plus
+# this slack belongs to it. The per-node ``Timestamp:`` values cannot be compared across nodes.
 _OTHER_SIDE_ARRIVAL_WINDOW_S = 60.0
 # A start record this close to the current request instance is a repeated hook, not a new attempt.
 _MIN_INSTANCE_GAP_S = 1.0
-# Without any start record, a stage that begins this long after the request finished is a new attempt.
+# Without any start record, a stage that begins this long after the side finished is a new attempt.
 _REUSE_GAP_S = 60.0
+
+# Evidence that a side finished its part of the request, used by the worker-log reuse rule only.
+_SIDE_DONE_ACTIONS = _FINAL_ACTIONS | frozenset(
+    {
+        "Prefill done execute_model",
+        "Prefill done execute main model",
+        "Prefill done execute mtp model",
+        "Finish pull kv",
+    }
+)
 
 # A "profile:" record is "<role>_<ip>" plus 17 '|'-separated fields; the last one is the engine step key.
 _ENGINE_STEP_FIELD_NUM = 18
@@ -85,10 +103,32 @@ _ACTION_ROLE_MAP: dict[str, dict[str, str]] = {
 
 class ActionEvent(NamedTuple):
     timestamp: float
-    request_id: str
+    request_id: str  # the id the record is aggregated under (engine suffix stripped for known ids)
     action: str
     role: str
     ip: str
+    raw_request_id: str = ""  # the id exactly as logged; engine records carry the "-<8 hex>" suffix
+    wall_ts: float | None = None  # epoch of the asctime prefix; None when the line has none
+
+
+def _wall_clock(line):
+    """Epoch of the line's asctime prefix, or None when the line does not carry one.
+
+    The nodes of a disaggregated request write their own clocks into ``Timestamp:`` (mode 2 of
+    #42 writes ``time.monotonic()`` values whose origins differ by hours), while the asctime
+    prefix comes from the wall clock of each node's logging setup and aligns the two sides.
+    """
+    match = _WALL_CLOCK_RE.match(line.lstrip())
+    if match is None:
+        return None
+    fraction = (match.group(5) or "").ljust(6, "0")
+    try:
+        moment = datetime.strptime(
+            f"{match.group(1)} {match.group(2)}:{match.group(3)}:{match.group(4)}.{fraction}", "%Y-%m-%d %H:%M:%S.%f"
+        )
+    except ValueError:
+        return None
+    return calendar.timegm(moment.timetuple()) + moment.microsecond / 1_000_000
 
 
 class TraceRecords(NamedTuple):
@@ -225,6 +265,7 @@ def _handle_trace_line(line, events, engine_step_lines, decode_engine_step_lines
         return
     # for time analysis
     if "<<<Action" in line:
+        wall_ts = _wall_clock(line)
         st_idx = line.find("<<<Action")
         match = _ACTION_LINE_RE.match(line[st_idx:].strip())  # skip prefix if any
         if match is None:
@@ -234,7 +275,7 @@ def _handle_trace_line(line, events, engine_step_lines, decode_engine_step_lines
         role, ip = _split_role(role_str)
         action = _map_action(action, role)
         if action is not None:
-            events.append(ActionEvent(timestamp, request_id, action, role, ip))
+            events.append(ActionEvent(timestamp, request_id, action, role, ip, request_id, wall_ts))
 
 
 def _report_malformed_lines(issues):
@@ -278,50 +319,194 @@ class _RequestInstance:
     def __init__(self, base_id):
         self.base_id = base_id
         self.events = []
-        self.arrivals = set()  # (request_id, role) of the arrival records seen so far
-        self.engine_starts = set()  # (request_id, action) of the engine start records seen so far
+        self.arrivals = set()  # arrival key of the arrival records seen so far on this side
+        self.engine_starts = set()  # (ip, raw id) of the engine start records seen so far
+        self.engine_ids = {}  # aggregated id -> raw id of the engine-side records of this attempt
+        self.ips = set()  # node ips that wrote the records of this attempt ("-" excluded)
+        self.wall_first = None
+        self.wall_last = None
+        self.arrival_wall = None
 
     def add(self, event):
         self.events.append(event)
         if event.action in _API_ARRIVAL_ACTIONS:
-            self.arrivals.add((event.request_id, event.role))
+            self.arrivals.add((event.ip, event.request_id))
         elif event.action in _ENGINE_START_ACTIONS:
-            self.engine_starts.add((event.request_id, event.action))
+            self.engine_starts.add((event.ip, event.raw_request_id, event.action))
+        if event.action not in _API_ACTIONS:
+            self.engine_ids.setdefault(event.request_id, event.raw_request_id)
+        if event.ip != "-":
+            self.ips.add(event.ip)
+        if event.wall_ts is not None:
+            self.wall_first = event.wall_ts if self.wall_first is None else min(self.wall_first, event.wall_ts)
+            self.wall_last = event.wall_ts if self.wall_last is None else max(self.wall_last, event.wall_ts)
+            if event.action in _API_ARRIVAL_ACTIONS and self.arrival_wall is None:
+                self.arrival_wall = event.wall_ts
 
-    def _is_finished_or_stale(self, event):
-        # Only the node that wrote the record can tell whether its part of the request already ended,
-        # so compare with the final records of the same role (the node clocks may differ).
-        finished = any(known.action in _FINAL_ACTIONS and known.role == event.role for known in self.events)
-        return finished or event.timestamp - self.events[0].timestamp > _MIN_INSTANCE_GAP_S
 
-    def starts_new_instance(self, event):
-        """True when `event` belongs to a new attempt that reused the request id (e.g. a retry)."""
+def _has_engine_progress(instance):
+    """Whether any record of the instance went beyond the API level on this side."""
+    return any(event.action not in _API_ACTIONS for event in instance.events)
+
+
+class _SideSplitter:
+    """Splits the records one role (one node type) wrote into the attempts of a request id.
+
+    All records of a side share one clock, so instance boundaries are decided per side: a retry
+    that lands on another node of the same role, or on the same node after the engine re-issued
+    the request id with a new suffix, or after the side already made progress, starts a new
+    attempt. ``cross_node=False`` keeps the legacy behaviour for logs whose role is neither
+    prefill nor decode (both nodes then share the bucket and their ips must not split them).
+    """
+
+    def __init__(self, base_id, cross_node):
+        self.base_id = base_id
+        self.cross_node = cross_node
+        self.instances = []
+        self.engine_index = {}  # (ip, raw engine id) -> the instance they were issued for
+
+    def split(self, events):
+        for event in self._side_order(events):
+            if self._route_back(event):
+                continue
+            if not self.instances or self._starts_new_instance(self.instances[-1], event):
+                self.instances.append(_RequestInstance(self.base_id))
+            instance = self.instances[-1]
+            instance.add(event)
+            if event.raw_request_id != event.request_id and event.action not in _API_ACTIONS:
+                self.engine_index.setdefault((event.ip, event.raw_request_id), instance)
+        return self.instances
+
+    @staticmethod
+    def _side_order(events):
+        """Chronological order of one side: by the asctime prefix when every record has one
+        (several nodes may share a role), else by the side's own ``Timestamp:`` clock."""
+        if events and all(event.wall_ts is not None for event in events):
+            return sorted(events, key=lambda event: event.wall_ts)
+        return sorted(events, key=lambda event: event.timestamp)
+
+    def _route_back(self, event):
+        """Late engine records (e.g. ``Prefill free kv blocks``) belong to the attempt their
+        engine id was issued for, not to the retry that is running by then."""
+        key = (event.ip, event.raw_request_id)
+        if event.raw_request_id == event.request_id or event.action in _API_ACTIONS:
+            return False
+        instance = self.engine_index.get(key)
+        if instance is None:
+            return False
+        instance.add(event)
+        return True
+
+    def _starts_new_instance(self, current, event):
         if event.action in _API_ARRIVAL_ACTIONS:
-            if (event.request_id, event.role) in self.arrivals:
-                return self._is_finished_or_stale(event)
-            # the other side (prefill / decode) receiving the same request, unless far later
-            return bool(self.events) and event.timestamp - self.events[0].timestamp > _OTHER_SIDE_ARRIVAL_WINDOW_S
-        if event.action in _ENGINE_START_ACTIONS and (event.request_id, event.action) in self.engine_starts:
-            return self._is_finished_or_stale(event)
-        previous = self.events[-1]
-        # no start record at all: a stage that begins long after the request finished is a new attempt
+            key = (event.ip, event.request_id) if self.cross_node else event.request_id
+            if key in current.arrivals:
+                return self._finished_or_stale(current, event) or _has_engine_progress(current)
+            return self._new_node(current, event)
+        if (
+            event.action in _ENGINE_START_ACTIONS
+            and (event.ip, event.raw_request_id, event.action) in current.engine_starts
+        ):
+            return self._finished_or_stale(current, event)
+        if event.action not in _API_ACTIONS:
+            # the engine re-issued the aggregated id with another "-<8 hex>" suffix: a new attempt
+            if current.engine_ids.get(event.request_id, event.raw_request_id) != event.raw_request_id:
+                return True
+            # the same request id on another node of this role is a retry; a first-time id (e.g.
+            # another multi-prompt child of this request, possibly on another node) is not
+            if self._new_node(current, event) and event.request_id in current.engine_ids:
+                return True
+        # no start record at all: a stage that begins long after the side finished is a new attempt
         return (
-            not self.arrivals
-            and not self.engine_starts
-            and previous.action in _FINAL_ACTIONS
+            not current.arrivals
+            and not current.engine_starts
+            and bool(current.events)
+            and current.events[-1].action in _SIDE_DONE_ACTIONS
             and event.action in _STAGE_START_ACTIONS
-            and event.timestamp - previous.timestamp > _REUSE_GAP_S
+            and event.timestamp - current.events[-1].timestamp > _REUSE_GAP_S
         )
+
+    def _new_node(self, current, event):
+        return self.cross_node and bool(current.ips) and event.ip not in current.ips and event.ip != "-"
+
+    @staticmethod
+    def _finished_or_stale(current, event):
+        # Only the node that wrote the record can tell whether its part of the request already
+        # ended, and every record of this bucket was written by the same node type.
+        finished = any(known.action in _FINAL_ACTIONS for known in current.events)
+        return finished or event.timestamp - current.events[0].timestamp > _MIN_INSTANCE_GAP_S
 
 
 def _split_instances(base_id, events):
-    """Split the time-ordered records of one API-level id into its request instances (attempts)."""
-    instances = []
+    """Split the records of one API-level id into its request instances (attempts).
+
+    The prefill and decode records are split per side first (their clocks differ), then every
+    decode attempt is paired with the prefill attempt it belongs to. Records of any other role
+    are split the legacy way, as one sequence.
+    """
+    sides = defaultdict(list)
     for event in events:
-        if not instances or instances[-1].starts_new_instance(event):
-            instances.append(_RequestInstance(base_id))
-        instances[-1].add(event)
-    return instances
+        sides[event.role if event.role in ("prefill", "decode") else ""].append(event)
+    prefill_attempts = _SideSplitter(base_id, cross_node=True).split(sides.pop("prefill", []))
+    decode_attempts = _SideSplitter(base_id, cross_node=True).split(sides.pop("decode", []))
+    other_attempts = _SideSplitter(base_id, cross_node=False).split(
+        [event for events in sides.values() for event in events]
+    )
+    return _pair_attempts(prefill_attempts, decode_attempts) + other_attempts
+
+
+def _pair_attempts(prefill_attempts, decode_attempts):
+    """Join every decode attempt with the prefill attempt it belongs to.
+
+    A decode attempt pairs with the prefill attempt whose asctime window (extended by the
+    other-side arrival slack) contains its arrival; attempts without any wall clock are paired
+    by attempt order. What is left over stays alone and becomes a prefill_only / decode_only
+    row.
+    """
+    if not prefill_attempts:
+        return list(decode_attempts)
+    if not decode_attempts:
+        return list(prefill_attempts)
+    wall_pairing = all(p.wall_first is not None for p in prefill_attempts) and all(
+        d.arrival_wall is not None for d in decode_attempts
+    )
+    if wall_pairing:
+        matched = {}
+        taken = set()
+        for decode_attempt in decode_attempts:
+            for prefill_attempt in prefill_attempts:
+                if id(prefill_attempt) in taken:
+                    continue
+                window = _OTHER_SIDE_ARRIVAL_WINDOW_S
+                if (
+                    prefill_attempt.wall_first - window
+                    <= decode_attempt.arrival_wall
+                    <= prefill_attempt.wall_last + window
+                ):
+                    matched[id(decode_attempt)] = prefill_attempt
+                    taken.add(id(prefill_attempt))
+                    break
+        paired = []
+        for prefill_attempt in prefill_attempts:
+            decode_attempt = next(
+                (d for d in decode_attempts if matched.get(id(d)) is prefill_attempt),
+                None,
+            )
+            paired.append(
+                _merge_pair(prefill_attempt, decode_attempt) if decode_attempt is not None else prefill_attempt
+            )
+        paired.extend(d for d in decode_attempts if id(d) not in matched)
+        return paired
+    paired = [_merge_pair(p, d) for p, d in zip(prefill_attempts, decode_attempts, strict=False)]
+    paired.extend(prefill_attempts[len(decode_attempts) :])
+    paired.extend(decode_attempts[len(prefill_attempts) :])
+    return paired
+
+
+def _merge_pair(prefill_attempt, decode_attempt):
+    merged = _RequestInstance(prefill_attempt.base_id)
+    merged.events = prefill_attempt.events + decode_attempt.events
+    return merged
 
 
 def _first_timestamps(events):
@@ -335,7 +520,8 @@ def _first_timestamps(events):
 def _node_ips(events):
     nodes = {}
     for event in sorted(events, key=lambda event: event.timestamp):
-        nodes.setdefault(event.role, event.ip)
+        if event.ip != "-":  # a record without an ip must not claim the node of a role
+            nodes.setdefault(event.role, event.ip)
     return nodes
 
 
@@ -371,7 +557,11 @@ def _instance_rows(instance):
     for request_id, own_events in identities:
         actions = {**shared_actions, **_first_timestamps(own_events)}
         row_events = base_events + own_events
-        nodes = _node_ips(row_events)
+        # a sub-request (multi-prompt / n > 1) prefers its own engine node; the API-level records
+        # of the parent only fill the roles the sub-request has no record of
+        nodes = _node_ips(own_events)
+        for role, ip in _node_ips(base_events).items():
+            nodes.setdefault(role, ip)
         engine_roles = {event.role for event in row_events if event.action not in _API_ACTIONS}
         row = {"RequestID": request_id, "P_NODE": nodes.get("prefill", "-"), "D_NODE": nodes.get("decode", "-")}
         row.update({action: actions.get(action, "-") for action in action_map})
@@ -404,12 +594,18 @@ def _build_request_rows(events):
         families[_family_base(event.request_id, api_level_ids)].append(event)
     ordered = []
     for base_id, family_events in families.items():
-        for instance in _split_instances(base_id, sorted(family_events, key=lambda event: event.timestamp)):
-            ordered.append((instance.events[0].timestamp, base_id, _instance_rows(instance)))
+        for instance in _split_instances(base_id, family_events):
+            ordered.append((_instance_sort_key(instance), base_id, _instance_rows(instance)))
     ordered.sort(key=lambda item: item[:2])
     rows = [row for _, _, instance_rows in ordered for row in instance_rows]
     _print_status_summary(rows)
     return rows
+
+
+def _instance_sort_key(instance):
+    if not instance.events:
+        return 0.0
+    return instance.wall_first if instance.wall_first is not None else instance.events[0].timestamp
 
 
 def collect_trace_records(root_dir):
@@ -478,7 +674,8 @@ def parse_trace_logs(root_dir):
             print(f"No engine step record found in any log files; {engine_step_path} was not written.")
     except Exception as e:
         print(f"Error occurred: {str(e)}")
-        print(traceback.print_exc())
+        traceback.print_exc()
+        return False
     return True
 
 
@@ -533,7 +730,11 @@ def _decode_engine_step_sheet(pd, decode_engine_step_lines, engine_step_path, wr
             decode_data.append(row)
 
         df_decode = pd.DataFrame(decode_data, columns=decode_engine_step_headers)
-        df_decode["prefix"] = df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False)
+        # an engine_core_str without digits (or empty) degrades to "unknown" instead of a NaN
+        # group key, which left the die-load sheet with nothing to concatenate
+        df_decode["prefix"] = (
+            df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False).fillna("unknown")
+        )
         df_decode.to_excel(writer, sheet_name="decode_engine_step", index=False)
 
         print(f"Successfully parsed decode engine step logs. Added 'decode_engine_step' sheet to {engine_step_path}.")
@@ -588,6 +789,8 @@ def _decode_die_load_sheet(pd, engine_step_path, writer, df_decode):
 
         # Reset index for alignment and add to list
         wide_blocks.append(filtered.reset_index(drop=True))
+    if not wide_blocks:
+        return
     final_df = pd.concat(wide_blocks, axis=1)
     final_df.to_excel(writer, sheet_name="decode_die_load", index=False)
     print(f"Successfully parsed decode die load. Added 'decode_die_load' sheet to {engine_step_path}.")
@@ -642,40 +845,26 @@ def _get_action_map() -> dict:
     }
 
 
+_DECODE_TIMING_KEYS = (
+    "main_model_start_time",
+    "main_model_end_time",
+    "execute_main_model_cost_time",
+    "mtp_model_start_time",
+    "mtp_model_end_time",
+    "execute_mtp_model_cost_time",
+)
+
+
 def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
     # Key must match _get_main_model_info / _get_mtp_model_info: last "|" field is
     # engine_core_str (f'{pid}-{execute_model_start_time}'). Regex search is unsafe
     # because reqs_ids / lists may contain digit-dash patterns.
     parts = line.rstrip().split("|")
     core_str = parts[-1].strip() if parts else ""
-    if core_str:
-        info = engine_core_info.get(
-            core_str,
-            {
-                "main_model_start_time": 0.0,
-                "main_model_end_time": 0.0,
-                "execute_main_model_cost_time": 0.0,
-                "mtp_model_start_time": 0.0,
-                "mtp_model_end_time": 0.0,
-                "execute_mtp_model_cost_time": 0.0,
-            },
-        )
-        line = (
-            line.strip()
-            + "|"
-            + "|".join(
-                str(info.get(key))
-                for key in (
-                    "main_model_start_time",
-                    "main_model_end_time",
-                    "execute_main_model_cost_time",
-                    "mtp_model_start_time",
-                    "mtp_model_end_time",
-                    "execute_mtp_model_cost_time",
-                )
-            )
-            + "\n"
-        )
+    # the six timing fields are appended for every record: an unknown engine core degrades to
+    # zeros instead of shifting the columns of the sheet
+    info = engine_core_info.get(core_str) if core_str else None
+    line = line.strip() + "|" + "|".join(str((info or {}).get(key, 0.0)) for key in _DECODE_TIMING_KEYS) + "\n"
     decode_engine_step_lines.append(line)
     return line
 
