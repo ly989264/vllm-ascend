@@ -1,0 +1,851 @@
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+"""Regression tests for the offline trace tools (``tools/trace/parse_logs.py`` / ``process_trace_model.py``).
+
+Every log set follows the runtime contract::
+
+    <asctime> - <<<Action: <action>; Timestamp:<seconds>; RequestID:<request_id>; Role:<role>_<ip>
+    <asctime> - profile: <role>_<ip>|<17 '|'-separated fields, last one = engine step key>
+
+Records that feed the ``time_analysis`` sheet of ``process_trace_model.py`` (each column = end - start):
+
+* ``tokenizer排队耗时(ms)``: end ``Get prefill engine request and start pickle``,
+  start ``PD api server get request``
+* ``tokenizer耗时(ms)``: end ``Finish process request in prefill engine``,
+  start ``Get prefill engine request and start pickle``
+* ``waiting队列耗时(ms)``: end ``Prefill add waiting queue``, start ``Start process request in prefill engine``
+* ``schedule耗时(ms)``: end ``success add to seq groups``, start ``try to schedule in waiting queue``
+* ``pull kv耗时(ms)``: end ``Finish pull kv``, start ``Start pull kv``
+* ``pull kv排队耗时(ms)``: end ``Start pull kv``, start ``Add need pulling sequence``
+
+The ``.xlsx`` round trips need ``pandas`` and ``openpyxl``; those tests skip with a clear reason when the
+packages are not installed (the parsing / aggregation logic itself is tested without them).
+"""
+
+import copy
+import importlib.util
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TRACE_TOOLS = REPO_ROOT / "tools" / "trace"
+PARSE_LOGS = TRACE_TOOLS / "parse_logs.py"
+PROCESS_MODEL = TRACE_TOOLS / "process_trace_model.py"
+
+PREFILL_IP = "10.0.0.1"
+DECODE_IP = "10.0.0.2"
+T0 = 1_769_000_000.0  # 2026-01-21 18:26:40 UTC; every timestamp of a log set is T0 plus a small offset
+
+ARRIVAL_P = "PD api server get request"
+ARRIVAL_D = "Enter decode to generate"
+RENDER_START = "Get prefill engine request and start pickle"
+RENDER_END = "Finish process request in prefill engine"
+ENGINE_START_P = "Start process request in prefill engine"
+ENGINE_START_D = "Start to dispatch decode request"
+ADD_WAITING_QUEUE = "Prefill add waiting queue"
+PREFILL_DONE = "Finish prefill pickle and start response"
+DECODE_DONE = "Finish decode pickle and start response"
+
+# (action, offset in seconds) of the records one healthy request leaves in each process log.
+P_API_RECORDS = [
+    (ARRIVAL_P, 0.000),
+    (RENDER_START, 0.020),
+    (RENDER_END, 0.070),
+]
+P_ENGINE_RECORDS = [
+    (ENGINE_START_P, 0.080),
+    (ADD_WAITING_QUEUE, 0.085),
+    ("try to schedule in waiting queue", 0.100),
+    ("Prefill get new_blocks", 0.105),
+    ("success add to seq groups", 0.110),
+    ("Prefill start execute_model", 0.120),
+    ("Prefill start execute main model", 0.125),
+    ("Prefill done execute main model", 0.300),
+    ("Prefill done execute_model", 0.310),
+    ("Start to send output in prefill stage", 0.320),
+    ("Client get prefill output", 0.330),
+    ("Pop output queues", 0.340),
+    (PREFILL_DONE, 0.350),
+    ("Prefill free kv blocks", 0.900),
+]
+D_API_RECORDS = [
+    (ARRIVAL_D, 0.005),
+    ("First decode output token", 0.900),
+    ("Second decode output token", 0.950),
+    ("Third decode output token", 1.000),
+    (DECODE_DONE, 1.100),
+]
+D_ENGINE_RECORDS = [
+    (ENGINE_START_D, 0.090),
+    ("try to schedule in waiting queue", 0.150),
+    ("Add need pulling sequence", 0.400),
+    ("Start pull kv", 0.410),
+    ("Finish pull kv", 0.800),
+    ("Start append running sequence for decode", 0.810),
+    ("Start to send output", 0.820),
+]
+
+# group -> (log file, role, ip, records). The "api" groups are written by the API server and carry the
+# id the client knows; the "engine" groups are written by the engine and carry the engine-side id.
+LOG_GROUPS = {
+    "p_api": ("prefill/log_pid_101_tid_1.log", "prefill", PREFILL_IP, P_API_RECORDS),
+    "p_engine": ("prefill/log_pid_102_tid_1.log", "prefill", PREFILL_IP, P_ENGINE_RECORDS),
+    "d_api": ("decode/log_pid_201_tid_1.log", "decode", DECODE_IP, D_API_RECORDS),
+    "d_engine": ("decode/log_pid_202_tid_1.log", "decode", DECODE_IP, D_ENGINE_RECORDS),
+}
+ALL_GROUPS = tuple(LOG_GROUPS)
+ENGINE_GROUPS = ("p_engine", "d_engine")
+API_GROUPS = ("p_api", "d_api")
+P_ENGINE_LOG = LOG_GROUPS["p_engine"][0]
+D_ENGINE_LOG = LOG_GROUPS["d_engine"][0]
+# Worker-level records only: no arrival and no engine start record at all.
+WORKER_RECORDS = (
+    "Prefill start execute main model",
+    "Prefill done execute main model",
+    "Start pull kv",
+    "Finish pull kv",
+    DECODE_DONE,
+)
+
+MISSING_XLSX_STACK = (
+    "pandas/openpyxl are not installed in this environment (installation is not allowed here); "
+    "the .xlsx round trip has to be verified in the integration environment"
+)
+
+
+def _asctime(timestamp):
+    moment = datetime.fromtimestamp(timestamp, tz=UTC)
+    return moment.strftime("%Y-%m-%d %H:%M:%S") + f",{moment.microsecond // 1000:03d}"
+
+
+def _add(files, path, timestamp, message):
+    files.setdefault(path, []).append((timestamp, f"{_asctime(timestamp)} - {message}\n"))
+
+
+def _request(
+    files,
+    request_id,
+    start,
+    *,
+    groups=ALL_GROUPS,
+    api_id=None,
+    prefill_id=None,
+    decode_id=None,
+    actions=None,
+    decode_arrival_offset=None,
+):
+    """Append the records of one request attempt to ``files``.
+
+    The API-server records (``p_api`` / ``d_api``) carry ``api_id`` (default ``request_id``); the engine
+    records carry ``prefill_id`` / ``decode_id`` (default ``request_id``). ``actions`` keeps only the
+    named actions and ``decode_arrival_offset`` moves the decode arrival record.
+    """
+    ids = {
+        "p_api": api_id or request_id,
+        "d_api": api_id or request_id,
+        "p_engine": prefill_id or request_id,
+        "d_engine": decode_id or request_id,
+    }
+    for group in groups:
+        path, role, ip, records = LOG_GROUPS[group]
+        for action, offset in records:
+            if actions is not None and action not in actions:
+                continue
+            if action == ARRIVAL_D and decode_arrival_offset is not None:
+                offset = decode_arrival_offset
+            timestamp = start + offset
+            _add(
+                files,
+                path,
+                timestamp,
+                f"<<<Action: {action}; Timestamp:{timestamp}; RequestID:{ids[group]}; Role:{role}_{ip}",
+            )
+
+
+def _child_request(files, child_id, api_id, start):
+    """Engine records of one child request; the API server only logs the parent ``api_id``."""
+    _request(files, child_id, start, groups=ENGINE_GROUPS, api_id=api_id)
+
+
+def _write_logs(root, files):
+    for path, lines in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(line for _, line in sorted(lines, key=lambda item: item[0])), newline="\n")
+
+
+def _profile_line(role, ip, start, core_key, *, decode=False):
+    """One ``profile:`` record: ``<role>_<ip>`` + 17 '|'-separated fields (the last one is the step key)."""
+    reqs_ids, bs_tokens = ("[]", "[]") if decode else ("['chatcmpl-x']", "[128]")
+    fields = [
+        start + 0.005,
+        start + 0.105,
+        100.0,
+        1,
+        128,
+        0,
+        reqs_ids,
+        bs_tokens,
+        start + 0.010,
+        start + 0.100,
+        90.0,
+        0.1,
+        1000,
+        900,
+        890,
+        10,
+        core_key,
+    ]
+    return f"profile: {role}_{ip}|" + "|".join(str(field) for field in fields)
+
+
+def _load_tool(path):
+    spec = importlib.util.spec_from_file_location(f"trace_tool_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def parse_logs():
+    module = _load_tool(PARSE_LOGS)
+    yield module
+    sys.modules.pop(module.__name__, None)
+
+
+def _records(parse_logs, root):
+    return parse_logs.collect_trace_records(str(root))
+
+
+def _first_timestamp(row):
+    return min(value for value in row.values() if isinstance(value, float))
+
+
+def _rows(records, request_id):
+    """Rows of one request id, oldest attempt first (a reused id yields one row per attempt)."""
+    return sorted((row for row in records.rows if row["RequestID"] == request_id), key=_first_timestamp)
+
+
+def _xlsx_stack_available():
+    try:
+        import openpyxl  # noqa: F401
+        import pandas  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _require_xlsx_stack():
+    pytest.importorskip("pandas", reason=MISSING_XLSX_STACK)
+    pytest.importorskip("openpyxl", reason=MISSING_XLSX_STACK)
+
+
+def _run(script, *args):
+    return subprocess.run(
+        [sys.executable, str(script), *(str(arg) for arg in args)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# C1 - 表一 #3: a reused X-Request-Id is one request instance per attempt
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gap", [5.0, 3 * 3600.0], ids=["5s-apart", "hours-apart"])
+def test_c1_reused_request_id_gives_one_row_per_attempt(tmp_path, parse_logs, gap):
+    files = {}
+    _request(files, "chatcmpl-reuse", T0)
+    _request(files, "chatcmpl-reuse", T0 + gap)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-reuse")
+
+    assert len(rows) == 2
+    for row, start in zip(rows, (T0, T0 + gap), strict=True):
+        assert row["STATUS"] == "complete"
+        assert row[ARRIVAL_P] == pytest.approx(start)
+        assert row[RENDER_START] == pytest.approx(start + 0.020)
+        assert row["Prefill start execute_model"] == pytest.approx(start + 0.120)
+        assert row[DECODE_DONE] == pytest.approx(start + 1.100)
+        # The arrival of one attempt is never subtracted from the execution of the next one.
+        assert row[RENDER_START] - row[ARRIVAL_P] == pytest.approx(0.020)
+        assert row["Prefill start execute_model"] - row[ARRIVAL_P] == pytest.approx(0.120)
+
+
+def test_c1_retry_after_failed_attempt_has_no_fabricated_queue_delay(tmp_path, parse_logs):
+    files = {}
+    # the first attempt fails before it reaches the engine; the client retries with the same id 5 s later
+    _request(files, "chatcmpl-retry", T0, groups=API_GROUPS, actions=(ARRIVAL_P, ARRIVAL_D))
+    _request(files, "chatcmpl-retry", T0 + 5.0)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-retry")
+
+    assert [row["STATUS"] for row in rows] == ["api_only", "complete"]
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+    assert rows[0]["Prefill start execute_model"] == "-"
+    assert rows[1][ARRIVAL_P] == pytest.approx(T0 + 5.0)
+    assert rows[1]["Prefill start execute_model"] == pytest.approx(T0 + 5.120)
+
+
+def test_c1_reuse_without_api_records_splits_on_repeated_engine_start(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-reuse", T0, groups=ENGINE_GROUPS)
+    _request(files, "chatcmpl-reuse", T0 + 5.0, groups=ENGINE_GROUPS)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-reuse")
+
+    assert len(rows) == 2
+    for row, start in zip(rows, (T0, T0 + 5.0), strict=True):
+        assert row[ENGINE_START_P] == pytest.approx(start + 0.080)
+        assert row[ENGINE_START_D] == pytest.approx(start + 0.090)
+        assert row["Prefill start execute_model"] == pytest.approx(start + 0.120)
+        assert row["STATUS"] == "complete"
+
+
+def test_c1_reuse_without_any_start_record_splits_after_finished_request(tmp_path, parse_logs):
+    files = {}
+    for start in (T0, T0 + 2 * 3600.0):
+        _request(files, "chatcmpl-reuse", start, actions=WORKER_RECORDS)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-reuse")
+
+    assert len(rows) == 2
+    for row, start in zip(rows, (T0, T0 + 2 * 3600.0), strict=True):
+        assert row["Prefill start execute main model"] == pytest.approx(start + 0.125)
+        assert row[DECODE_DONE] == pytest.approx(start + 1.100)
+
+
+def test_c1_single_request_with_both_arrivals_stays_one_row(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-single", T0)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-single"]
+    assert rows[0]["STATUS"] == "complete"
+    assert rows[0]["P_NODE"] == PREFILL_IP
+    assert rows[0]["D_NODE"] == DECODE_IP
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+    assert rows[0][ARRIVAL_D] == pytest.approx(T0 + 0.005)
+
+
+def test_c1_decode_arrival_stamped_before_prefill_arrival_stays_one_row(tmp_path, parse_logs):
+    """Node clocks are not synchronised: the decode arrival may be stamped before the prefill one."""
+    files = {}
+    _request(files, "chatcmpl-skew", T0, decode_arrival_offset=-2.0)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-skew"]
+    assert rows[0]["STATUS"] == "complete"
+    assert rows[0][ARRIVAL_D] == pytest.approx(T0 - 2.0)
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+
+
+@pytest.mark.parametrize(
+    "repeat_offset, group, actions",
+    [
+        (0.0, "p_engine", (ENGINE_START_P, ADD_WAITING_QUEUE)),  # a hook that fired twice at the same instant
+        (0.5, "d_engine", (ENGINE_START_D,)),  # repeated 0.5 s later, before the decode side finished
+    ],
+    ids=["same-instant", "before-decode-finished"],
+)
+def test_c1_records_repeated_within_one_attempt_are_not_split(tmp_path, parse_logs, repeat_offset, group, actions):
+    """A hook that fires twice within milliseconds (e.g. through a wrapped base class) is no new attempt."""
+    files = {}
+    _request(files, "chatcmpl-dup", T0)
+    _request(files, "chatcmpl-dup", T0 + repeat_offset, groups=(group,), actions=actions)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-dup"]
+    assert rows[0]["STATUS"] == "complete"
+
+
+# ---------------------------------------------------------------------------------------------
+# C2 - 表一 #4 (offline part): an 8-hex suffix is only stripped for a known API-level parent
+# ---------------------------------------------------------------------------------------------
+
+
+def test_c2_ids_ending_in_8_hex_digits_stay_separate_records(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-job-00000001", T0)
+    _request(files, "chatcmpl-job-00000002", T0 + 1.0)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert sorted(row["RequestID"] for row in rows) == ["chatcmpl-job-00000001", "chatcmpl-job-00000002"]
+    by_id = {row["RequestID"]: row for row in rows}
+    for request_id, start in (("chatcmpl-job-00000001", T0), ("chatcmpl-job-00000002", T0 + 1.0)):
+        assert by_id[request_id]["STATUS"] == "complete"
+        assert by_id[request_id]["Prefill start execute_model"] == pytest.approx(start + 0.120)
+        assert by_id[request_id]["Finish pull kv"] == pytest.approx(start + 0.800)
+
+
+def test_c2_engine_ids_with_random_suffix_join_their_api_level_id(tmp_path, parse_logs):
+    """vLLM 0.35.0 default: every engine rewrites the id it received into ``<id>-<8 random hex>``."""
+    files = {}
+    _request(
+        files,
+        "chatcmpl-job-00000001",
+        T0,
+        prefill_id="chatcmpl-job-00000001-1a2b3c4d",
+        decode_id="chatcmpl-job-00000001-0a1b2c3d",
+    )
+    _request(
+        files,
+        "chatcmpl-job-00000002",
+        T0 + 1.0,
+        prefill_id="chatcmpl-job-00000002-9f8e7d6c",
+        decode_id="chatcmpl-job-00000002-8e7d6f5a",
+    )
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert sorted(row["RequestID"] for row in rows) == ["chatcmpl-job-00000001", "chatcmpl-job-00000002"]
+    for row in rows:
+        assert row["STATUS"] == "complete"
+        assert row["Start pull kv"] == pytest.approx(row[ARRIVAL_P] + 0.410)
+
+
+def test_c2_old_style_log_links_engine_suffix_to_api_id(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-abc", T0, prefill_id="chatcmpl-abc-1a2b3c4d", decode_id="chatcmpl-abc-9f8e7d6c")
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-abc")
+
+    assert len(rows) == 1
+    assert rows[0]["STATUS"] == "complete"
+    assert rows[0]["P_NODE"] == PREFILL_IP
+    assert rows[0]["D_NODE"] == DECODE_IP
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+    assert rows[0][ADD_WAITING_QUEUE] == pytest.approx(T0 + 0.085)
+    assert rows[0]["Finish pull kv"] == pytest.approx(T0 + 0.800)
+
+
+def test_c2_suffix_without_api_level_parent_is_kept_whole(tmp_path, parse_logs):
+    """Only engine records: nothing proves that ``chatcmpl-abc`` is a real id, so nothing is truncated."""
+    files = {}
+    _request(files, "chatcmpl-abc-1a2b3c4d", T0, groups=ENGINE_GROUPS)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-abc-1a2b3c4d"]
+    assert rows[0]["STATUS"] == "complete"
+
+
+# ---------------------------------------------------------------------------------------------
+# C3 - 表一 #5: multi-prompt and n > 1 child requests
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "child_ids, expected_ids",
+    [
+        (("chatcmpl-family_0", "chatcmpl-family_1"), ("chatcmpl-family_0", "chatcmpl-family_1")),
+        (("0_chatcmpl-family", "1_chatcmpl-family"), ("0_chatcmpl-family", "1_chatcmpl-family")),
+        (
+            ("chatcmpl-family_0-1a2b3c4d", "chatcmpl-family_1-9f8e7d6c"),
+            ("chatcmpl-family_0", "chatcmpl-family_1"),
+        ),
+        (("0_chatcmpl-family-1a2b3c4d", "1_chatcmpl-family-9f8e7d6c"), ("0_chatcmpl-family", "1_chatcmpl-family")),
+    ],
+    ids=["suffix", "prefix", "suffix+hex", "prefix+hex"],
+)
+def test_c3_child_requests_inherit_api_records_and_get_one_complete_row_each(
+    tmp_path, parse_logs, child_ids, expected_ids
+):
+    files = {}
+    _request(files, "chatcmpl-family", T0, groups=API_GROUPS)
+    for child_id in child_ids:
+        _child_request(files, child_id, "chatcmpl-family", T0)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    # the row id is the id the engine logged (without the random "-<8 hex>" suffix)
+    assert [row["RequestID"] for row in rows] == list(expected_ids)
+    for row in rows:
+        assert row["STATUS"] == "complete"
+        assert row["P_NODE"] == PREFILL_IP
+        assert row["D_NODE"] == DECODE_IP
+        # engine records of the child itself
+        assert row[ADD_WAITING_QUEUE] == pytest.approx(T0 + 0.085)
+        assert row["Start pull kv"] == pytest.approx(T0 + 0.410)
+        # API-level records of the parent, inherited by every child
+        assert row[ARRIVAL_P] == pytest.approx(T0)
+        assert row[ARRIVAL_D] == pytest.approx(T0 + 0.005)
+        assert row[RENDER_START] == pytest.approx(T0 + 0.020)
+        assert row[RENDER_END] == pytest.approx(T0 + 0.070)
+        assert row["First decode output token"] == pytest.approx(T0 + 0.900)
+        assert row[DECODE_DONE] == pytest.approx(T0 + 1.100)
+
+
+def test_c3_reused_id_with_child_requests_keeps_attempts_apart(tmp_path, parse_logs):
+    files = {}
+    for start in (T0, T0 + 5.0):
+        _request(files, "chatcmpl-family", start, groups=API_GROUPS)
+        _child_request(files, "chatcmpl-family_0", "chatcmpl-family", start)
+        _child_request(files, "chatcmpl-family_1", "chatcmpl-family", start)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert len(rows) == 4
+    for row in rows:
+        assert row[RENDER_START] - row[ARRIVAL_P] == pytest.approx(0.020)
+        assert row["Prefill start execute_model"] - row[ARRIVAL_P] == pytest.approx(0.120)
+        assert row["STATUS"] == "complete"
+    assert sorted(round(row[ARRIVAL_P] - T0, 3) for row in rows) == [0.0, 0.0, 5.0, 5.0]
+
+
+def test_c3_family_without_child_engine_records_keeps_the_parent_row(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-family", T0, groups=API_GROUPS)
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-family"]
+    assert rows[0]["STATUS"] == "api_only"
+
+
+def test_c3_api_level_id_that_looks_like_a_child_is_not_a_child(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-parent", T0)
+    _request(files, "chatcmpl-parent_1", T0 + 1.0)  # a second client request whose own id ends in "_1"
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert sorted(row["RequestID"] for row in rows) == ["chatcmpl-parent", "chatcmpl-parent_1"]
+    assert {row["STATUS"] for row in rows} == {"complete"}
+
+
+# ---------------------------------------------------------------------------------------------
+# C4 - 表一 #6: no request is dropped, STATUS says what was recorded
+# ---------------------------------------------------------------------------------------------
+
+
+def test_c4_one_sided_and_api_only_requests_are_kept_with_status(tmp_path, parse_logs):
+    files = {}
+    _request(files, "chatcmpl-ok", T0)
+    _request(files, "chatcmpl-prefill-only", T0 + 1.0, groups=("p_api", "p_engine"))
+    _request(files, "chatcmpl-decode-only", T0 + 2.0, groups=("d_api", "d_engine"))
+    _request(files, "chatcmpl-rejected", T0 + 3.0, groups=API_GROUPS, actions=(ARRIVAL_P, ARRIVAL_D))
+    _write_logs(tmp_path, files)
+
+    rows = {row["RequestID"]: row for row in _records(parse_logs, tmp_path).rows}
+
+    assert sorted(rows) == ["chatcmpl-decode-only", "chatcmpl-ok", "chatcmpl-prefill-only", "chatcmpl-rejected"]
+    assert rows["chatcmpl-ok"]["STATUS"] == "complete"
+    assert rows["chatcmpl-ok"]["P_NODE"] == PREFILL_IP
+    assert rows["chatcmpl-ok"]["D_NODE"] == DECODE_IP
+
+    assert rows["chatcmpl-prefill-only"]["STATUS"] == "prefill_only"
+    assert rows["chatcmpl-prefill-only"]["P_NODE"] == PREFILL_IP
+    assert rows["chatcmpl-prefill-only"]["D_NODE"] == "-"
+    assert rows["chatcmpl-prefill-only"][PREFILL_DONE] == pytest.approx(T0 + 1.350)
+    assert rows["chatcmpl-prefill-only"]["Start pull kv"] == "-"
+
+    assert rows["chatcmpl-decode-only"]["STATUS"] == "decode_only"
+    assert rows["chatcmpl-decode-only"]["P_NODE"] == "-"
+    assert rows["chatcmpl-decode-only"]["D_NODE"] == DECODE_IP
+    assert rows["chatcmpl-decode-only"][ENGINE_START_D] == pytest.approx(T0 + 2.090)
+    assert rows["chatcmpl-decode-only"][RENDER_START] == "-"
+
+    assert rows["chatcmpl-rejected"]["STATUS"] == "api_only"
+    assert rows["chatcmpl-rejected"][ARRIVAL_P] == pytest.approx(T0 + 3.0)
+    assert rows["chatcmpl-rejected"][ARRIVAL_D] == pytest.approx(T0 + 3.005)
+    assert rows["chatcmpl-rejected"][ADD_WAITING_QUEUE] == "-"
+
+
+def test_c4_status_report_names_the_request_instead_of_none(tmp_path, parse_logs, capsys):
+    files = {}
+    _request(files, "chatcmpl-prefill-only", T0, groups=("p_api", "p_engine"))
+    _write_logs(tmp_path, files)
+
+    _records(parse_logs, tmp_path)
+
+    out = capsys.readouterr().out
+    assert "request_id: None" not in out
+    assert "request_id: chatcmpl-prefill-only" in out
+    assert "prefill_only" in out
+
+
+def test_c4_records_without_role_are_kept(tmp_path, parse_logs):
+    files = {}
+    for action, offset in P_API_RECORDS + P_ENGINE_RECORDS:
+        timestamp = T0 + offset
+        _add(
+            files,
+            "prefill/log_pid_101_tid_1.log",
+            timestamp,
+            f"<<<Action: {action}; Timestamp:{timestamp}; RequestID:chatcmpl-norole",
+        )
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-norole"]
+    assert rows[0]["STATUS"] == "unknown"
+    assert rows[0]["P_NODE"] == "-"
+    assert rows[0]["D_NODE"] == "-"
+    assert rows[0][PREFILL_DONE] == pytest.approx(T0 + 0.350)
+
+
+def test_c4_records_with_unknown_role_are_kept(tmp_path, parse_logs):
+    files = {}
+    for action, offset in P_ENGINE_RECORDS:
+        timestamp = T0 + offset
+        _add(
+            files,
+            P_ENGINE_LOG,
+            timestamp,
+            f"<<<Action: {action}; Timestamp:{timestamp}; RequestID:chatcmpl-noroleenv; Role:unknown_{PREFILL_IP}",
+        )
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-noroleenv"]
+    assert rows[0]["STATUS"] == "unknown"
+    assert rows[0]["P_NODE"] == "-"
+    assert rows[0]["D_NODE"] == "-"
+    assert rows[0][ADD_WAITING_QUEUE] == pytest.approx(T0 + 0.085)
+
+
+# ---------------------------------------------------------------------------------------------
+# C5 - 表一 #7 (offline part): role/ip split and per-line fault isolation
+# ---------------------------------------------------------------------------------------------
+
+
+def test_c5_unknown_role_line_does_not_abort_the_log_file(tmp_path, parse_logs):
+    files = {}
+    _add(
+        files,
+        P_ENGINE_LOG,
+        T0 - 1.0,
+        f"<<<Action: {ADD_WAITING_QUEUE}; Timestamp:{T0 - 1.0}; RequestID:chatcmpl-legacy;"
+        f" Role:unknown_role_{PREFILL_IP}",
+    )
+    _request(files, "chatcmpl-after-legacy", T0)
+    _request(files, "chatcmpl-second", T0 + 1.0)
+    _write_logs(tmp_path, files)
+
+    records = _records(parse_logs, tmp_path)
+
+    # The legacy line is parsed (role "unknown_role" is neither prefill nor decode) ...
+    legacy = _rows(records, "chatcmpl-legacy")
+    assert len(legacy) == 1
+    assert legacy[0][ADD_WAITING_QUEUE] == pytest.approx(T0 - 1.0)
+    assert legacy[0]["STATUS"] == "unknown"
+    # ... and every request logged after it in the same file is still there.
+    others = [row for row in records.rows if row["RequestID"] != "chatcmpl-legacy"]
+    assert sorted(row["RequestID"] for row in others) == ["chatcmpl-after-legacy", "chatcmpl-second"]
+    assert {row["STATUS"] for row in others} == {"complete"}
+
+
+def test_c5_role_without_ip_degrades_to_dash(tmp_path, parse_logs):
+    files = {}
+    _add(
+        files,
+        "decode/log_pid_201_tid_1.log",
+        T0,
+        f"<<<Action: {ARRIVAL_D}; Timestamp:{T0}; RequestID:chatcmpl-noip; Role:decode",
+    )
+    _write_logs(tmp_path, files)
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [(row["RequestID"], row["D_NODE"], row["STATUS"]) for row in rows] == [("chatcmpl-noip", "-", "api_only")]
+
+
+def test_c5_malformed_line_in_the_middle_does_not_lose_the_other_lines(tmp_path, parse_logs, capsys):
+    files = {}
+    _request(files, "chatcmpl-first", T0)
+    _request(files, "chatcmpl-second", T0 + 5.0)
+    # three malformed lines in the decode engine log, between the two requests (lines 8, 9 and 10)
+    _add(
+        files, D_ENGINE_LOG, T0 + 2.0, "profile_mainmodel: decode_10.0.0.2|not-a-number|1769000002.0|1.0|1-1769000002.0"
+    )
+    _add(
+        files,
+        D_ENGINE_LOG,
+        T0 + 2.5,
+        f"<<<Action: {ENGINE_START_D}; Timestamp:1.2.3.4; RequestID:chatcmpl-broken; Role:decode_{DECODE_IP}",
+    )
+    _add(files, D_ENGINE_LOG, T0 + 2.6, "profile: decode_10.0.0.2|only-two|fields")
+    _write_logs(tmp_path, files)
+
+    records = _records(parse_logs, tmp_path)
+
+    # the records before and after the malformed lines are all there
+    for request_id, start in (("chatcmpl-first", T0), ("chatcmpl-second", T0 + 5.0)):
+        rows = _rows(records, request_id)
+        assert len(rows) == 1
+        assert rows[0][ENGINE_START_D] == pytest.approx(start + 0.090)
+        assert rows[0]["STATUS"] == "complete"
+    assert [row["RequestID"] for row in records.rows] == ["chatcmpl-first", "chatcmpl-second"]
+    assert len(records.decode_engine_step_lines) == 0
+    # one warning for the file, with the line numbers of the malformed lines
+    out = capsys.readouterr().out
+    log_path = str(tmp_path / D_ENGINE_LOG)
+    warnings = [line for line in out.splitlines() if line.startswith(f"Warning: {log_path}")]
+    assert len(warnings) == 1
+    assert "3 malformed" in warnings[0]
+    for line_no in (8, 9, 10):
+        assert f"line {line_no}" in warnings[0]
+    assert "Error reading" not in out
+
+
+def test_c5_unreadable_log_file_does_not_stop_the_other_files(tmp_path, parse_logs, capsys):
+    files = {}
+    _request(files, "chatcmpl-first", T0)
+    _write_logs(tmp_path, files)
+    # a dangling symlink is listed as a file but cannot be opened
+    try:
+        os.symlink(str(tmp_path / "no-such-target"), tmp_path / "prefill" / "log_pid_103.log")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a dangling symlink here: {exc}")
+
+    rows = _records(parse_logs, tmp_path).rows
+
+    assert [row["RequestID"] for row in rows] == ["chatcmpl-first"]
+    assert "Error reading" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------------------------
+# C6 - compatibility with process_trace_model.py, #42 Mode 2 and the command line
+# ---------------------------------------------------------------------------------------------
+
+
+def test_c6_profile_stages_lines_are_ignored_silently(tmp_path, parse_logs, capsys):
+    files = {}
+    _request(files, "chatcmpl-stages", T0)
+    _add(files, P_ENGINE_LOG, T0 + 0.3, _profile_line("prefill", PREFILL_IP, T0, "7-1769000000.1"))
+    _add(files, D_ENGINE_LOG, T0 + 0.3, _profile_line("decode", DECODE_IP, T0, "7-1769000000.1", decode=True))
+    reference = copy.deepcopy(files)
+    for stage in ("prepare", "transfer"):
+        _add(files, P_ENGINE_LOG, T0 + 0.25, f"profile_stages: prefill_{PREFILL_IP}|{T0}|{T0 + 1}|{stage}|0.1|7")
+    _write_logs(tmp_path / "reference", reference)
+    _write_logs(tmp_path / "with_stages", files)
+
+    expected = _records(parse_logs, tmp_path / "reference")
+    actual = _records(parse_logs, tmp_path / "with_stages")
+
+    assert actual.rows == expected.rows
+    assert actual.engine_step_lines == expected.engine_step_lines
+    assert actual.decode_engine_step_lines == expected.decode_engine_step_lines
+    assert actual.malformed_lines == expected.malformed_lines == []
+    output = capsys.readouterr().out
+    assert "Error" not in output
+    assert "Warning" not in output
+
+
+def test_c6_parse_logs_cli_without_directory_prints_usage():
+    result = _run(PARSE_LOGS)
+
+    assert result.returncode == 0
+    assert "Please input log directory" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_c6_parse_logs_cli_without_pandas_prints_a_clear_message(tmp_path):
+    if _xlsx_stack_available():
+        pytest.skip("pandas/openpyxl are installed: the missing-dependency message is not reachable")
+    files = {}
+    _request(files, "chatcmpl-nopandas", T0)
+    _write_logs(tmp_path, files)
+
+    result = _run(PARSE_LOGS, tmp_path)
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    output = result.stdout + result.stderr
+    assert "pandas" in output
+    assert "openpyxl" in output
+
+
+def test_c6_parse_logs_cli_writes_backward_compatible_workbook(tmp_path, parse_logs):
+    _require_xlsx_stack()
+    import pandas as pd
+
+    files = {}
+    _request(files, "chatcmpl-ok", T0)
+    _request(files, "chatcmpl-prefill-only", T0 + 5.0, groups=("p_api", "p_engine"))
+    _add(files, P_ENGINE_LOG, T0 + 0.3, _profile_line("prefill", PREFILL_IP, T0, f"7-{T0 + 0.010}"))
+    _add(files, D_ENGINE_LOG, T0 + 0.3, _profile_line("decode", DECODE_IP, T0, f"7-{T0 + 0.010}", decode=True))
+    _add(
+        files,
+        D_ENGINE_LOG,
+        T0 + 0.3,
+        f"profile_mainmodel: decode_{DECODE_IP}|{T0 + 0.125}|{T0 + 0.3}|175.0|7-{T0 + 0.010}",
+    )
+    _write_logs(tmp_path, files)
+
+    result = _run(PARSE_LOGS, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    action_map = parse_logs._get_action_map()
+    book = pd.ExcelFile(tmp_path / "time_analysis.xlsx")
+    assert book.sheet_names == ["time_analysis", "Summary"]
+    sheet = pd.read_excel(book, sheet_name="time_analysis")
+    assert list(sheet.columns) == ["RequestID", "P_NODE", "D_NODE", *action_map, "STATUS"]
+    assert sheet.iloc[0].fillna("").tolist() == ["", "", "", *action_map.values(), parse_logs.STATUS_LABEL]
+    data = sheet.iloc[1:].reset_index(drop=True)
+    assert data["RequestID"].tolist() == ["chatcmpl-ok", "chatcmpl-prefill-only"]
+    assert data["STATUS"].tolist() == ["complete", "prefill_only"]
+    assert data.loc[0, ARRIVAL_P] == pytest.approx(T0)
+    assert data.loc[1, "Start pull kv"] == "-"
+
+    summary = pd.read_excel(book, sheet_name="Summary")
+    rows = _records(parse_logs, tmp_path).rows
+    assert summary["RequestID"].tolist() == [row["RequestID"] for row in rows]
+    assert summary["ActionCount"].tolist() == [sum(isinstance(value, float) for value in row.values()) for row in rows]
+
+    steps = pd.ExcelFile(tmp_path / "engine_step.xlsx")
+    assert steps.sheet_names == ["engine_step", "decode_engine_step", "decode_die_load"]
+    engine_step = pd.read_excel(steps, sheet_name="engine_step")
+    assert list(engine_step.columns) == parse_logs._get_engine_step_headers()
+    assert engine_step.loc[0, "node"] == f"prefill_{PREFILL_IP}"
+    assert engine_step.loc[0, "engine_core_str"] == f"7-{T0 + 0.010}"
+    decode_step = pd.read_excel(steps, sheet_name="decode_engine_step")
+    assert decode_step.loc[0, "execute_main_model_cost_time"] == pytest.approx(175.0)
