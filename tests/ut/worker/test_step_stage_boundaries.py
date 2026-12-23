@@ -153,10 +153,14 @@ def test_replayed_step_records_its_boundaries_outside_the_graph():
     assert execute.index("super().execute_model(") < execute.index("timing.mark(step_timing.FORWARD_END)")
     sample = inspect.getsource(NPUModelRunner.sample)
     assert "timing.mark(step_timing.SAMPLING_END)" in sample
-    # The logits boundary is wrapped once, when the ring is built, not with every step.
-    assert "step_timing.bind_logits_boundary(self.model_state, ring)" in inspect.getsource(
-        NPUModelRunner._create_step_timing
-    )
+    # The logits boundary is bound once the model state exists: at the end of load_model(), after the
+    # upstream load created it. ``__init__`` binds nothing: it has no model state yet, and ``sample()``
+    # only binds a model state that appeared since (a sleep/wake-up creates a new one).
+    create = inspect.getsource(NPUModelRunner._create_step_timing)
+    assert "bind_logits_boundary" not in create
+    load_model = inspect.getsource(NPUModelRunner.load_model)
+    assert load_model.index("super().load_model(") < load_model.index("step_timing.bind_logits_boundary(")
+    assert "step_timing.bind_logits_boundary(self.model_state, timing)" in sample
 
 
 def test_a_replayed_step_is_timed_on_every_stage():

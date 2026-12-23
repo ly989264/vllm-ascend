@@ -401,12 +401,13 @@ class NPUModelRunner(GPUModelRunner):
     def _create_step_timing(self) -> step_timing.StepStageEventRing:
         # Only the TP rank 0 worker of the last pipeline stage produces the output the engine consumes, so only
         # that worker times its steps. A config without the switch is a test stand-in; it defaults to on.
+        # The lm_head/sampling boundary is not bound here: the upstream GPUModelRunner creates ``self.model_state``
+        # in ``load_model()``, so it is bound at the end of that call (and by ``sample()`` for a model state that
+        # appeared since).
         switched_on = getattr(self.ascend_config, "enable_step_stage_timing", True)
         if not switched_on or not self.is_last_pp_rank or not step_timing.is_step_timing_rank():
             return step_timing.NO_STEP_TIMING
         ring = step_timing.make_step_timing(self)
-        if ring.enabled:
-            step_timing.bind_logits_boundary(self.model_state, ring)
         return ring
 
     def _finish_step_timing(self, output: Any) -> Any:
@@ -505,6 +506,12 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+
+        # The model state exists from here on: bind the lm_head/sampling boundary of the step timing to it. A
+        # rank that does not time has a disabled ring and binds nothing.
+        ring = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
+        if ring.enabled and getattr(self, "model_state", None) is not None:
+            step_timing.bind_logits_boundary(self.model_state, ring)
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -1545,6 +1552,10 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         timing = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
+        if timing.enabled and getattr(self, "model_state", None) is not None:
+            # Bound by load_model(); a model state that appeared since (a sleep and wake-up makes a new one)
+            # is bound here. Binding twice wraps nothing twice.
+            step_timing.bind_logits_boundary(self.model_state, timing)
         if not lmhead_tp_enable():
             sampler_output = super().sample(hidden_states, input_batch, grammar_output)
             timing.mark(step_timing.SAMPLING_END)

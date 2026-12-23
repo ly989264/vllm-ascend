@@ -9,7 +9,9 @@ stand-in (the device library layer); sleep mode is not under test.
 Two JSON lines are printed, for fault tolerance off and on: whether the
 output is an ``AscendAsyncOutput``, whether a failing upstream ``get_output``
 surfaces as the fault barrier's error, the five stages the output carries, and
-how many dynamic classes the step timing and the worker make.
+how many dynamic classes the step timing and the worker make. A third line
+is the output of a step whose timed class carries no barrier while the worker
+has fault tolerance on: its class and the stages it carries.
 """
 
 import contextlib
@@ -55,6 +57,7 @@ def main() -> None:
     with timing.upstream_model_execution_patches():
         for enable_fault_tolerance in (False, True):
             print(json.dumps(timing.worker_sample_tokens_step_us(enable_fault_tolerance)))
+        print(json.dumps(timing.worker_keeps_the_class_of_a_subclassed_output()))
 
 
 if __name__ == "__main__":

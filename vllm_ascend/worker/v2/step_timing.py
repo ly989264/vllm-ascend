@@ -13,6 +13,7 @@ mandatory stage untimed for ``_EMPTY_READS_BEFORE_WARNING`` steps is reported on
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import math
@@ -24,9 +25,10 @@ from vllm.logger import logger
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 try:
-    from vllm.v1.worker.gpu.async_utils import StepTimingCollector
+    from vllm.v1.worker.gpu.async_utils import AsyncOutput, StepTimingCollector
 except ImportError:  # pragma: no cover - a vLLM without the hook stays untimed
     StepTimingCollector = None  # type: ignore[assignment, misc]
+    AsyncOutput = None  # type: ignore[assignment, misc]
 
 STAGE_NAMES = ("prepare_inputs", "forward", "lm_head", "sampling", "draft")
 # The boundaries of one step's event chain in host record order; stage ``i`` lies between boundary ``i`` and ``i + 1``.
@@ -72,6 +74,9 @@ class _StepEvents:
     # Identifies the step for the consumers of the durations (the trace).
     tag: Any = None
     marks: int = 0
+    # The boundaries whose event went back to the ring's pool already, one bit each: an event of a step is
+    # returned once, however often the step is read or discarded.
+    released: int = 0
     # The step's own draft duration once a read returned it: the same draft event is never reported twice.
     draft_reported: bool = False
     draft_us: int | None = None
@@ -110,13 +115,19 @@ class StepStageEventRing:
         return self._current is not None
 
     def begin_step(self, skip: bool = False, tag: Any = None) -> None:
-        """Start timing a step, unless ``skip`` marks a step that is never timed; ``tag`` travels with it."""
+        """Start timing a step, unless ``skip`` marks a step that is never timed; ``tag`` travels with it.
+
+        A step that is not timed (a dummy or idle step, a capture) ends the interval of the draft a step before
+        left running: that draft is not reported with the next timed step, which belongs to a later interval.
+        """
         self._current = None
-        if not self.enabled or skip:
+        if not self.enabled:
             return
         try:
-            if self._capturing():
-                return  # events recorded inside an ACLGraph capture are no stream markers of a replayed step
+            if skip or self._capturing():
+                # Events recorded inside an ACLGraph capture are no stream markers of a replayed step.
+                self._drop_pending_draft()
+                return
             events = [free.pop() if free else self._new_event() for free in self._free_events]
             self._current = _StepEvents(events, tag)
         except Exception as exc:
@@ -125,7 +136,7 @@ class StepStageEventRing:
     def mark(self, boundary: int) -> None:
         """Record the event of ``boundary`` for the step being timed, at most once."""
         step = self._current
-        if step is None or step.marks >> boundary & 1:
+        if step is None or (step.marks >> boundary) & 1:
             return
         try:
             step.events[boundary].record(self._current_stream())
@@ -190,7 +201,7 @@ class StepStageEventRing:
         """The one draft duration ``step`` reports; see the module doc."""
         if step.draft_reported:
             return step.draft_us  # a later read of the same step repeats its value
-        own = self._elapsed_us(step, SAMPLING_END, DRAFT_END) if step.marks >> DRAFT_END & 1 else None
+        own = self._elapsed_us(step, SAMPLING_END, DRAFT_END) if (step.marks >> DRAFT_END) & 1 else None
         leftover, self._pending_draft = self._pending_draft, None
         value = None
         if own is not None:
@@ -202,33 +213,47 @@ class StepStageEventRing:
         if leftover is not None and leftover is not step:
             self._release(leftover, SAMPLING_END)
             self._release(leftover, DRAFT_END)
-        if step.marks >> DRAFT_END & 1 and not step.draft_reported:
+        if (step.marks >> DRAFT_END) & 1 and not step.draft_reported:
             self._pending_draft = step  # still running: the next step reports it, or nothing does
         return value
+
+    def _drop_pending_draft(self) -> None:
+        """Give up on the draft a step left running; its two events go back to the pool."""
+        leftover, self._pending_draft = self._pending_draft, None
+        if leftover is not None:
+            self._release(leftover, SAMPLING_END)
+            self._release(leftover, DRAFT_END)
 
     def _recycle(self, step: _StepEvents) -> None:
         # Every completed event goes back to the pool; the two events of a draft that was not reported yet
         # stay with the step.
         for boundary in range(SAMPLING_END):
             self._release(step, boundary)
-        if step.draft_reported or not step.marks >> DRAFT_END & 1:
+        if step.draft_reported or not (step.marks >> DRAFT_END) & 1:
             self._release(step, SAMPLING_END)
             self._release(step, DRAFT_END)
 
     def _release(self, step: _StepEvents, boundary: int) -> None:
+        # Each boundary of a step is returned once, however often the step is read or discarded: an event
+        # returned twice would be handed to two steps, which would record it over each other.
+        if (step.released >> boundary) & 1:
+            return
+        step.released |= 1 << boundary
         # An event the step did not record carries nothing for it; a recorded one is free once it completed.
         free = self._free_events[boundary]
-        if len(free) < self._num_event_sets and (not step.marks >> boundary & 1 or step.events[boundary].query()):
+        if len(free) < self._num_event_sets and (not (step.marks >> boundary) & 1 or step.events[boundary].query()):
             free.append(step.events[boundary])
 
     def _elapsed_us(self, step: _StepEvents, start: int, end: int) -> int | None:
-        if not (step.marks >> start & 1 and step.marks >> end & 1):
+        if not ((step.marks >> start) & 1 and (step.marks >> end) & 1):
             return None
         # Query first: elapsed_time on an incomplete event would wait for it.
         if not (step.events[end].query() and step.events[start].query()):
             return None
         ms = step.events[start].elapsed_time(step.events[end])
-        if not math.isfinite(ms) or ms < 0:
+        # A duration is a finite, non-negative number; a boolean is not one (a device layer that returns
+        # anything else leaves the stage untimed instead of tripping the timing of the process).
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms) or ms < 0:
             return None
         return int(round(ms * 1000))
 
@@ -236,6 +261,9 @@ class StepStageEventRing:
         """Switch the timing off for this process; the first error is logged once."""
         self.enabled = False
         self._current = None
+        # The timing is off: an event of that draft which cannot be queried now is dropped.
+        with contextlib.suppress(Exception):
+            self._drop_pending_draft()
         if self.tripped is None:
             self.tripped = f"{where}: {type(exc).__name__}: {exc}"
             logger.warning(
@@ -253,20 +281,35 @@ def _timed_output_class(base: type, guarded: bool) -> type | None:
     """``base`` with a ``get_output`` that also reads the step's events, made once per class.
 
     With ``guarded`` the worker's fault-barrier class ``AscendAsyncOutput`` comes first in the method order:
-    the original ``get_output`` runs behind the barrier and the events are read once it returned. One class
-    carries the barrier and the timing, so the worker makes no class of its own for a timed step.
+    the original ``get_output`` runs behind the barrier and the events are read once it returned. The barrier
+    guards ``AsyncOutput.get_output``, so it is mixed in around an ``AsyncOutput`` only, and never twice: a
+    ``base`` that carries it already keeps it as it is (the same base twice is no valid method order). One
+    class carries the barrier and the timing, so the worker makes no class of its own for a timed step.
     """
     if (base, guarded) not in _TIMED_OUTPUT_CLASSES:
         barrier = _fault_barrier_class() if guarded else None
+        if barrier is not None and AsyncOutput is not None and not issubclass(base, AsyncOutput):
+            barrier = None  # another async output has a get_output of its own class hierarchy
+        # The barrier goes in front of the get_output of ``base`` unless ``base`` carries it already.
+        guarded_here = barrier is not None and not issubclass(base, barrier)
+        bases = (barrier, base) if guarded_here else (base,)
 
         def get_output(self: Any) -> ModelRunnerOutput:
-            result = barrier.get_output(self) if barrier else super(cls, self).get_output()
+            result = barrier.get_output(self) if guarded_here else super(cls, self).get_output()
             ring, step = self._ascend_step_timing
-            result.ascend_step_us = ring.read(step)
+            try:
+                if isinstance(result, AscendModelRunnerOutput):
+                    result.ascend_step_us = ring.read(step)
+                else:
+                    # The get_output of this output class returned something that is not the step output the
+                    # runner timed: nothing can carry the stages of the step.
+                    ring.discard(step)
+            except Exception as exc:
+                ring.trip("get_output", exc)  # the timing never raises into the engine
             return result
 
         try:
-            cls = type(f"Ascend{base.__name__}", (barrier, base) if barrier else (base,), {"get_output": get_output})
+            cls = type(f"Ascend{base.__name__}", bases, {"get_output": get_output})
         except TypeError:
             cls = None  # type: ignore[assignment,misc]
         _TIMED_OUTPUT_CLASSES[base, guarded] = cls
@@ -316,17 +359,18 @@ _STEP_EXITS = (
 _bound_exits: list[tuple[str, Callable[[StepUs, Any], None]]] | None = None
 
 
-def publish_step(step_us: StepUs, step_key: Any = None) -> None:
-    """Hand a read step to its exits; one that fails is reported once and never reaches inference.
+def _bind_exits() -> list[tuple[str, Callable[[StepUs, Any], None]]]:
+    """Import the exits of a step once; one this build does not have is reported then.
 
-    The exits are imported once, with the first step; one this build does not have is reported then.
+    The timing makes the binding when it is made, so the report (``step.publishers``) is in the start-up log
+    and not delayed to the first step a worker reads.
     """
     global _bound_exits
     if _bound_exits is None:
-        _bound_exits = []
+        exits = []
         for module, name, what in _STEP_EXITS:
             try:
-                _bound_exits.append((what, getattr(importlib.import_module(module), name)))
+                exits.append((what, getattr(importlib.import_module(module), name)))
             except Exception:
                 logger.warning(
                     "ascend_diag_selfcheck item=step.publishers result=missing: %s.%s cannot be imported in this "
@@ -336,7 +380,13 @@ def publish_step(step_us: StepUs, step_key: Any = None) -> None:
                     what,
                     exc_info=True,
                 )
-    for what, exit_ in _bound_exits:
+        _bound_exits = exits
+    return _bound_exits
+
+
+def publish_step(step_us: StepUs, step_key: Any = None) -> None:
+    """Hand a read step to its exits; one that fails is reported once and never reaches inference."""
+    for what, exit_ in _bind_exits():
         try:
             exit_(step_us, step_key)
         except Exception as exc:
@@ -358,6 +408,8 @@ def make_step_timing(runner: Any) -> StepStageEventRing:
     except Exception as exc:
         logger.warning("Ascend step stage timing is off: no NPU event API (%s)", exc)
         return NO_STEP_TIMING
+    # The exits are probed now, at start-up, so their self-check is in the start-up log.
+    _bind_exits()
     if bind_forward_start(runner, ring):
         return ring
     logger.warning("Ascend step stage timing is off: the vLLM model runner has no forward_start hook")

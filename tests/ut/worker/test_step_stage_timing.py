@@ -463,7 +463,7 @@ def _make_runner(ring):
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
-    runner.model_state = SimpleNamespace(finish_execution=Mock(), compute_sample_logits=lambda hidden: "logits")
+    # Like after the real ``__init__``: no ``model_state`` yet. vLLM v0.35.0 creates it in ``load_model()``.
     runner.prompt_logprobs_worker = None
     runner.execute_model_state = None
     runner.pcp_manager = None
@@ -542,10 +542,33 @@ def _run_step(runner, **kwargs):
     return runner.sample_tokens(None)
 
 
+def _load_model(runner, compute_sample_logits=lambda hidden: "logits"):
+    """The real ``NPUModelRunner.load_model`` on a runner that has no ``model_state`` yet.
+
+    The upstream ``GPUModelRunner.load_model`` is replaced by what it does for the timing: it creates the
+    model state (vLLM v0.35.0: ``self.model_state = init_model_state(...)``) with ``compute_sample_logits``.
+    The warmup threads and the aux layer lookup of the Ascend load are stand-ins, like in
+    ``test_model_runner_v2.py``.
+    """
+
+    def upstream_load_model(self, *args, **kwargs):
+        self.model_state = SimpleNamespace(finish_execution=Mock(), compute_sample_logits=compute_sample_logits)
+
+    with (
+        patch.object(GPUModelRunner, "load_model", upstream_load_model),
+        patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread"),
+        patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread"),
+        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=()),
+    ):
+        runner.load_model()
+    return runner
+
+
 def _timed_runner(work):
     runner = _make_runner(ring=_ring())
     st.bind_forward_start(runner, runner._step_ring)
-    st.bind_logits_boundary(runner.model_state, runner._step_ring)
+    # The lm_head/sampling boundary is bound where the model state comes to exist, not by the test.
+    _load_model(runner)
     _enqueue_before_mark(runner._step_ring, work)
     return runner
 
@@ -652,6 +675,37 @@ def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> dict[str, obje
     }
 
 
+def worker_keeps_the_class_of_a_subclassed_output() -> dict[str, object]:
+    """``Worker.sample_tokens`` with fault tolerance on, for a step whose timed output class carries no barrier.
+
+    The runner reports ``_step_guarded`` False while the worker's configuration says fault tolerance. Whatever
+    made the two disagree, the output's class is one the step timing made, with a ``get_output`` of its own:
+    the worker must leave it alone. Returns the output's class name, whether that class defines
+    ``get_output`` itself, and the five stages the output carries.
+    """
+    from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+    from vllm_ascend.worker.sentinel import npu_worker_sentinel
+    from vllm_ascend.worker.worker import NPUWorker
+
+    npu_worker_sentinel._sentinel = SimpleNamespace(worker_faulted=False, fault_info=None, _fault_lock=threading.Lock())
+    runner = _timed_runner(WORKER_TIMING_WORK)
+    runner._step_guarded = False
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = runner
+    worker.parallel_config = SimpleNamespace(enable_fault_tolerance=True)
+    runner.execute_model(_scheduler_output())
+    output = worker.sample_tokens(None)
+
+    _DEVICE.complete_to(_DEVICE.enqueue_us - WORKER_TIMING_WORK[st.SAMPLING_END])
+    result = output.get_output()
+    return {
+        # The timed class of an ``AsyncOutput`` and the barrier class share the name "AscendAsyncOutput".
+        "is_barrier_class": type(output) is AscendAsyncOutput,
+        "own_get_output": "get_output" in vars(type(output)),
+        "step_us": getattr(result, "ascend_step_us", "no step field"),
+    }
+
+
 def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
     repo_root = Path(__file__).resolve().parents[3]
     probe = subprocess.run(
@@ -662,8 +716,8 @@ def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
         check=True,
         timeout=300,
     )
-    without = json.loads(probe.stdout.splitlines()[-2])
-    with_fault_tolerance = json.loads(probe.stdout.splitlines()[-1])
+    # One JSON line per configuration the probe runs, in the order of ``step_timing_fault_tolerance_probe.main``.
+    without, with_fault_tolerance = (json.loads(line) for line in probe.stdout.splitlines()[:2])
 
     # Without fault tolerance the upstream get_output is called as it is; with
     # it, the fault barrier turns its failure into the worker's own error.
@@ -680,9 +734,9 @@ def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
 def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
     calls = []
     runner = _make_runner(ring=_ring())
-    runner.model_state.compute_sample_logits = lambda hidden_states: calls.append(hidden_states) or "logits"
     st.bind_forward_start(runner, runner._step_ring)
-    # The boundary is wrapped once, when the ring is built; the wrapper stays the same object afterwards.
+    # The boundary is bound when load_model() created the model state; binding it again wraps nothing twice.
+    _load_model(runner, compute_sample_logits=lambda hidden_states: calls.append(hidden_states) or "logits")
     st.bind_logits_boundary(runner.model_state, runner._step_ring)
     st.bind_logits_boundary(runner.model_state, runner._step_ring)
     bound = runner.model_state.compute_sample_logits
@@ -761,6 +815,7 @@ def test_capture_period_is_not_timed(upstream_model_execution):
 
 def test_disabled_ring_creates_no_event_and_returns_the_upstream_output(upstream_model_execution):
     runner = _make_runner(ring=st.StepStageEventRing())
+    _load_model(runner)
 
     with patch("torch.npu.Event") as npu_event, patch.object(st.AscendModelRunnerOutput, "from_output") as copy:
         result = _run_step(runner).get_output()
@@ -887,6 +942,7 @@ def test_timing_error_in_the_runner_never_changes_the_output(upstream_model_exec
     ring = _ring(new_event=_BrokenEvent)
     runner = _make_runner(ring=ring)
     st.bind_forward_start(runner, ring)
+    _load_model(runner)
     with caplog.at_level(logging.WARNING, logger="vllm"):
         result = _run_step(runner).get_output()
 
