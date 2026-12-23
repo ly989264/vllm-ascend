@@ -1,6 +1,6 @@
 type: "marker"
 targets:
-  # vLLM 0.35.0 renders (tokenises) a chat request in OpenAIServingChat.render_chat_request, awaited
+  # vLLM 0.35.0 renders (tokenizes) a chat request in OpenAIServingChat.render_chat_request, awaited
   # inside create_chat_completion. It has no raw_request, so the request id is the one remembered by
   # the create_chat_completion hook below.
   - module: "vllm.entrypoints.openai.chat_completion.serving:OpenAIServingChat"

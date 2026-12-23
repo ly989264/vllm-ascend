@@ -14,7 +14,7 @@
 """Deterministic engine-step keys shared by the scheduler-side and worker-side trace snippets.
 
 The scheduler process (``EngineCoreProc``) and the worker processes cannot exchange a step id
-through the ``SchedulerOutput``: msgspec only serialises declared dataclass fields, so an attribute
+through the ``SchedulerOutput``: msgspec only serializes declared dataclass fields, so an attribute
 attached at runtime is dropped by the EngineCore -> worker IPC. Both sides therefore derive the
 same key from information that does survive the transfer:
 
