@@ -14,6 +14,21 @@ export VLLM_ASCEND_TRACE=1
 The legacy `OMNI_NPU_VLLM_PATCHES` switch is not used by vLLM-Ascend trace.
 It can remain in an old launch script, but it does not enable this trace path.
 
+### Switch behavior
+
+Everything in this directory is gated by `VLLM_ASCEND_TRACE`. Unless the
+variable is set to `1`:
+
+- importing `vllm_ascend.patch.platform.patch_trace` does not replace
+  `vllm.v1.request.Request.status` nor
+  `OpenAIServingChat.chat_completion_stream_generator`, and no namelist target
+  is wrapped;
+- importing `vllm_ascend.patch.worker.patch_trace` does not wrap any worker
+  target.
+
+In other words, a service started without the switch runs the unmodified vLLM
+code paths.
+
 ## Environment Variables
 
 Required:
@@ -22,6 +37,11 @@ Required:
 export VLLM_ASCEND_TRACE=1
 export ROLE=prefill        # or decode
 ```
+
+If `ROLE` is not set, action records are written with the role `unknown`
+(`Role:unknown_<ip>`); no underscore is added to the role name, so the role
+and the IP stay separable. The engine-step records embed the `ROLE` value
+verbatim, so `ROLE` should always be set on both node types.
 
 Optional but recommended:
 
@@ -90,15 +110,102 @@ Supported fields:
 If `trace_scope` is missing, vLLM-Ascend falls back to module-prefix filtering
 for compatibility with old YAML files.
 
+The snippets of one call share one namespace: a variable assigned by the entry
+snippet (for example a start time) is read back by the exit snippet of the same
+call with `globals().get(...)`. Timings are therefore never stored on the
+wrapped object, and steps that overlap each other (asynchronous scheduling)
+cannot overwrite the timing of another step.
+
 ## Patch Scope
 
-`platform` trace targets cover API server, OpenAI serving, engine core,
+`platform` trace targets cover the API server, OpenAI serving, engine core,
 scheduler, KV cache manager, and request status.
 
-`worker` trace targets cover NPU model runner and MooncakeHybrid KV transfer.
+`worker` trace targets cover the NPU model runner, the MTP speculator, and the
+Mooncake KV transfer workers.
 
 If a target module, class, or function is not available in the current runtime,
 the target is skipped with a warning and service startup continues.
+
+### Targets adapted to vLLM 0.35.0
+
+- Render / tokenize: `OpenAIServingChat.render_chat_request` is the entry of
+  the chat render step in vLLM 0.35.0. Its hooks produce
+  `Get prefill engine request and start pickle` and
+  `Finish process request in prefill engine`, from which the offline tool
+  derives the tokenizer queue time and the tokenizer time. Both records carry
+  the request id exactly as vLLM uses it in the engine
+  (`chatcmpl-<X-Request-Id header or request.request_id>`), read-only.
+- `create_chat_completion`: the request object is never modified. Requests
+  without an `X-Request-Id` header get their API-level record when vLLM has
+  created the request, under the id vLLM assigned.
+- Scheduler: hooks whose overrides call `super()` (`update_from_output`,
+  `add_request`, `_update_from_kv_xfer_finished`) are installed on vLLM's own
+  `Scheduler` class, exposed as
+  `vllm_ascend.patch.platform.patch_trace:UpstreamScheduler`. `schedule()` is
+  installed on every class that overrides it without calling `super()`:
+  the default scheduler (`vllm.v1.core.sched.scheduler:Scheduler`),
+  `RecomputeScheduler`, `DyntraLBScheduler`, and
+  `ShortRequestFirstAsyncScheduler`. Every scheduler class therefore runs each
+  hook exactly once per call.
+- Mooncake: `MooncakePullConnectorWorker.start_load_kv` /
+  `get_transfer_results` produce `Start pull kv` / `Finish pull kv`; this is
+  the path vLLM 0.35.0 uses (`get_transfer_results`). The layerwise push
+  worker (`MooncakePushConnectorWorker`) produces the additional records
+  `Start push kv` / `Finish push kv` on the prefill side and the pull records
+  on the decode side. The legacy `MooncakeHybridConnector` worker keeps its
+  own hooks.
+
+## Engine-step records and the step key
+
+The scheduler process writes one `profile:` record per non-empty step; the
+worker processes write `profile_mainmodel:` (main model) and
+`profile_mtpmodel:` (MTP draft model) for the same step. The records are joined
+on their last field, the step key.
+
+The key cannot travel inside `SchedulerOutput`: msgspec only serializes the
+declared fields of the dataclass, so an attribute attached at runtime is lost
+on the way to the workers. The scheduler side and the worker side therefore
+compute the same key, `<stream tag>-<step index>-<content digest>`:
+
+- the content digest hashes the request ids and the scheduled token counts of
+  the step (fields that survive the transfer);
+- the step index counts the non-empty steps of the process. vLLM hands every
+  `schedule()` result to `execute_model()` exactly once, so the index advances
+  in lockstep on both sides. Steady decode steps have identical content, which
+  is why the index is required;
+- the stream tag is derived from the first non-empty step of the process and
+  keeps the keys of different engine-core processes (for example DP ranks)
+  apart. It replaces the process id of the previous format.
+
+The MTP record carries the key of the step whose tokens are being sampled:
+`propose()` always runs right after the `execute_model()` call of its own step
+inside the same worker process.
+
+Limitations:
+
+- Dummy batches, profiling runs, and empty steps do not get a key. A worker
+  that is restarted (or that otherwise misses steps) counts from zero again,
+  so its records no longer join the scheduler records of that engine.
+- All TP and PP ranks of one step compute the same key, because they execute
+  the same `SchedulerOutput`. The offline tool keeps one record per key.
+- The step start time and the free-block count are carried on the
+  `SchedulerOutput` object from `schedule()` to `update_from_output()` inside
+  the engine-core process only; they are not needed by the workers.
+
+## Fail-open behavior
+
+A tracing failure never changes the inference behavior:
+
+- the request status is stored before the trace record is written, and a
+  failing record is dropped silently;
+- the stream wrapper yields every chunk unchanged, even when a record cannot
+  be written;
+- the scheduler running queue is appended to before the record is written, and
+  the engine-core input / output queue hooks return the original result of the
+  queue operation;
+- inside the snippets, timings and the step key are computed before any record
+  is written, so a failing record cannot skip them.
 
 ## Output
 
@@ -114,6 +221,11 @@ Action records keep the original report format:
 ```text
 <<<Action: <action>; Timestamp:<seconds>; RequestID:<request_id>; Role:<role>_<ip>
 ```
+
+The stream wrapper counts only chunks that carry generated content (text,
+reasoning, or tool-call arguments) for `First decode output token`,
+`Second decode output token`, and `Third decode output token`; role-only,
+empty, usage-only, and malformed chunks are skipped.
 
 Engine-step records use:
 
