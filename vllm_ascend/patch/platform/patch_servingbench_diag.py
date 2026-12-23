@@ -24,9 +24,11 @@ reported once and skips that call's diagnostics; the original method is unaffect
 """
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import vllm.v1.core.sched.scheduler as _SCHEDULER_MODULE
@@ -48,14 +50,25 @@ _KV_SEGMENT = {
     (KV_FETCH_COMPLETED_WAITING, None): 2,  # kv_ready_wait
 }
 _FAILED = "patch_servingbench_diag: %s failed (%s); its diagnostics are skipped for this call."
+# What ``_arg`` returns for a parameter that was omitted and has no default of its own: a ``KeyError``, which
+# the wraps report once (the call does not match the signature this vLLM build wrapped).
+_MISSING = object()
 
 
 def _report(where: str, exc: Exception) -> None:
     logger.error_once(_FAILED, where, type(exc).__name__)
 
 
-def _arg(args: tuple, kwargs: dict, index: int, name: str) -> Any:
-    return args[index] if len(args) > index else kwargs[name]
+def _arg(args: tuple, kwargs: dict, index: int, name: str, default: Any = _MISSING) -> Any:
+    """The argument ``name`` of a call, passed by position ``index`` or by keyword; ``default`` when it was
+    omitted. A parameter vLLM may leave out (``engine_core_timestamp``, ``iteration_stats``) is read with one."""
+    if len(args) > index:
+        return args[index]
+    if name in kwargs:
+        return kwargs[name]
+    if default is not _MISSING:
+        return default
+    raise KeyError(name)
 
 
 def _guarded(step: Any, original: Any, *, after: bool = False) -> Any:
@@ -137,6 +150,12 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
             groups[index][segment + 1] += value
 
 
+def _drop_pending(request: Any) -> None:
+    """Forget the hash, lookup and alloc durations timed for ``request`` so far: they belong to no step."""
+    with contextlib.suppress(AttributeError):
+        del request._ascend_sched_pending
+
+
 def _wrap_scheduler_init(original: Any) -> Any:
     # The instance binding covers every scheduler class; a ``super().schedule()`` inside them is not timed twice.
 
@@ -151,6 +170,12 @@ def _wrap_scheduler_init(original: Any) -> Any:
             start_ns = time.monotonic_ns()
             try:
                 scheduler_output = bound(*args, **kwargs)
+            except BaseException:
+                # The call timed hash, lookup or alloc for its requests before it raised. Those durations
+                # belong to no step: they are dropped here, not kept for the next call to fold in.
+                for request in _TIMED.get():
+                    _drop_pending(request)
+                raise
             finally:
                 timed = _TIMED.get()
                 _TIMED.reset(token)
@@ -184,6 +209,8 @@ def _accumulate_step(scheduler: Any, args: tuple, kwargs: dict) -> None:
         rest = request._ascend_rest
         rest["steps"] += 1
         tokens = sampled[index] if index < len(sampled) else ()
+        if tokens is None:
+            tokens = ()  # the placeholder of a request that sampled nothing in this step: no token
         rest["tokens"] += len(tokens) if isinstance(tokens, (list, tuple)) else 1
         if step_us is not None:
             for stage, value in zip(_STAGES, step_us):
@@ -264,14 +291,17 @@ def _make_render_async(original: Any, prompt_key: str, engine_inputs: Any) -> An
         result = await original(self, *args, **kwargs)
         try:
             prompts = _arg(args, kwargs, 0, prompt_key)
-            # Prompts that already carry token ids are not tokenized again.
-            reused = all(
+            # Prompts that already carry token ids are not tokenized again. Only a sequence can tell: an
+            # iterator was consumed by the original and would read as "all reused" although nothing was.
+            reused = isinstance(prompts, Sequence) and all(
                 isinstance(prompt, dict) and ("prompt_token_ids" in prompt or "prompt_embeds" in prompt)
                 for prompt in prompts
             )
+            # One reading of the clock for every engine input of the batch: they come from one tokenization.
+            elapsed = time.monotonic() - start
             for engine_input in engine_inputs(result):
                 if isinstance(engine_input, dict):
-                    engine_input["tokenizer_time"] = 0.0 if prompts and reused else time.monotonic() - start
+                    engine_input["tokenizer_time"] = 0.0 if prompts and reused else elapsed
         except Exception as exc:
             _report(f"BaseRenderer.{original.__name__}", exc)
         return result
@@ -320,7 +350,7 @@ def _wrap_add_request(original: Any) -> Any:
 
 def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
     # Keyed by the index of the request's ``FinishedRequestStats``, so the children of an n > 1 request keep one each.
-    iteration_stats = _arg(args, kwargs, 2, "iteration_stats")
+    iteration_stats = _arg(args, kwargs, 2, "iteration_stats", default=None)
     if iteration_stats is None:  # vLLM passes None when it does not collect stats
         return
     req_state = _arg(args, kwargs, 0, "req_state")
@@ -344,16 +374,25 @@ def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
 
 
 def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
-    # Pops the carrier of every output, then keeps on the ``RequestState`` what the finished request needs.
-    engine_core_timestamp = _arg(args, kwargs, 1, "engine_core_timestamp")
-    for output in _arg(args, kwargs, 0, "engine_core_outputs"):
+    # Pops the carrier of every output first, then keeps on the ``RequestState`` what the finished request needs.
+    outputs = _arg(args, kwargs, 0, "engine_core_outputs")
+    # Pass one: strip the carrier of every output, whatever else goes wrong below. The carrier is the engine's
+    # own; it must never leave with an output, whether or not its request state can be read.
+    carriers: dict[int, Any] = {}
+    for index, output in enumerate(outputs):
         try:
             params = output.kv_transfer_params
-            diag = None
             if isinstance(params, dict):
-                diag = params.pop(_DIAG_KEY, None)
+                carriers[index] = params.pop(_DIAG_KEY, None)
                 if not params:
                     output.kv_transfer_params = None
+        except Exception as exc:
+            _report("OutputProcessor.process_outputs", exc)
+    # Pass two: the request state of each output, by the carrier that was stripped from it.
+    engine_core_timestamp = _arg(args, kwargs, 1, "engine_core_timestamp", default=None)
+    for index, output in enumerate(outputs):
+        try:
+            diag = carriers.get(index)
             req_state = self.request_states.get(output.request_id)
             if req_state is None:
                 continue  # already aborted: the carrier is dropped with the output
