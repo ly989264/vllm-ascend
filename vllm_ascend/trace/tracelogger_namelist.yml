@@ -299,7 +299,7 @@ targets:
       import os
       import time
       from contextlib import suppress
-      from vllm_ascend.trace.utils import ip_str, log_raw
+      from vllm_ascend.trace.utils import get_role, ip_str, log_raw
       scheduler_output = args[0]
       if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0:
           engine_step_finish_time = time.time()
@@ -345,7 +345,7 @@ targets:
               kv_cache_usage = getattr(engine_core_outputs.scheduler_stats, "kv_cache_usage", 0)
           with suppress(Exception):
               log_raw(
-                  f"profile: {os.getenv('ROLE')}_{ip_str}|{engine_step_start_time}|"
+                   f"profile: {get_role()}_{ip_str}|{engine_step_start_time}|"
                   f"{engine_step_finish_time}|{engine_step_execute_cost}|{running_reqs_num_after_step}|{total_tokens}|"
                   f"{waiting_reqs_num_after_step}|{reqs_ids}|{bs_tokens}|{execute_model_start_time}|"
                   f"{execute_model_end_time}|{execute_model_cost_time}|{kv_cache_usage}|{kv_blocks_num}|"
@@ -376,7 +376,7 @@ targets:
       import os
       import time
       from contextlib import suppress
-      from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
+      from vllm_ascend.trace.utils import get_role, ip_str, log_action, log_raw, request_id_from_obj
       scheduler_output = args[0] if args else kwargs.get("scheduler_output")
       main_model_start_time = globals().get("trace_main_model_start_time")
       main_model_end_time = time.time()
@@ -390,7 +390,7 @@ targets:
           execute_model_cost_time = (main_model_end_time - main_model_start_time) * 1000
           with suppress(Exception):
               log_raw(
-                  f"profile_mainmodel: {os.getenv('ROLE')}_{ip_str}|{main_model_start_time}|"
+                   f"profile_mainmodel: {get_role()}_{ip_str}|{main_model_start_time}|"
                   f"{main_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
               )
 
@@ -417,7 +417,7 @@ targets:
       import time
       from contextlib import suppress
       from vllm_ascend.trace.step_key import worker_mtp_step_key
-      from vllm_ascend.trace.utils import ip_str, log_action, log_raw
+      from vllm_ascend.trace.utils import get_role, ip_str, log_action, log_raw
       batch = args[0] if args else kwargs.get("input_batch")
       if batch is not None and os.getenv("ROLE") == "prefill":
           for request_id in getattr(batch, "req_ids", ()):
@@ -436,7 +436,7 @@ targets:
           execute_model_cost_time = (mtp_model_end_time - mtp_model_start_time) * 1000
           with suppress(Exception):
               log_raw(
-                  f"profile_mtpmodel: {os.getenv('ROLE')}_{ip_str}|{mtp_model_start_time}|"
+                   f"profile_mtpmodel: {get_role()}_{ip_str}|{mtp_model_start_time}|"
                   f"{mtp_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
               )
 
