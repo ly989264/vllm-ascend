@@ -7,13 +7,71 @@
 import os
 import sys
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
+from typing import NamedTuple
 
-import openpyxl  # noqa: F401
-import pandas as pd
 import regex as re
 
-_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(r"^(?P<external>.+)-[0-9a-fA-F]{8}$")
+STATUS_LABEL = "请求状态"
+STATUS_ORDER = ("complete", "prefill_only", "decode_only", "api_only", "unknown")
+
+# One trace record: "<asctime> - <<<Action: <action>; Timestamp:<seconds>; RequestID:<id>; Role:<role>_<ip>"
+_ACTION_LINE_RE = re.compile(r"<<<Action: (.*?); Timestamp:([\d.]+); RequestID:([^;]+)(?:; Role:(\S+))?")
+
+# vLLM V1 rewrites the id an engine received into "<external>-<8 hex>" (InputProcessor.assign_request_id).
+_INTERNAL_SUFFIX_RE = re.compile(r"^(?P<base>.+)-[0-9a-fA-F]{8}$")
+# Child requests of one API request: multi-prompt "<base>_<i>" and parallel sampling (n > 1) "<i>_<base>".
+_CHILD_SUFFIX_RE = re.compile(r"^(?P<base>.+)_(?P<index>\d+)$")
+_CHILD_PREFIX_RE = re.compile(r"^(?P<index>\d+)_(?P<base>.+)$")
+
+# Records the API server writes with the id the client knows. Only these ids prove that an engine id
+# "<id>-<8 hex>" or "<id>_<i>" / "<i>_<id>" was derived from a real API request.
+_API_LEVEL_ID_ACTIONS = frozenset(
+    {
+        "PD api server get request",
+        "Enter decode to generate",
+        "Get prefill engine request and start pickle",
+        "Finish process request in prefill engine",
+    }
+)
+# Everything the API server writes (the token records carry the API-level id as well).
+_API_ACTIONS = _API_LEVEL_ID_ACTIONS | frozenset(
+    {
+        "First decode output token",
+        "Second decode output token",
+        "Third decode output token",
+        "Finish decode pickle and start response",
+    }
+)
+_API_ARRIVAL_ACTIONS = frozenset({"PD api server get request", "Enter decode to generate"})
+# Records the engine writes exactly once per request attempt.
+_ENGINE_START_ACTIONS = frozenset(
+    {"Start process request in prefill engine", "Prefill add waiting queue", "Start to dispatch decode request"}
+)
+# Records that end a request on the node that writes them.
+_FINAL_ACTIONS = frozenset(
+    {"Finish prefill pickle and start response", "Finish decode pickle and start response", "Prefill free kv blocks"}
+)
+_STAGE_START_ACTIONS = frozenset(
+    {
+        "Prefill start execute_model",
+        "Prefill start execute main model",
+        "Prefill start execute mtp model",
+        "Start pull kv",
+        "Start to send output",
+        "Start to send output in prefill stage",
+    }
+)
+
+# The other side (prefill / decode) receives the same request within this window; node clocks may differ.
+_OTHER_SIDE_ARRIVAL_WINDOW_S = 60.0
+# A start record this close to the current request instance is a repeated hook, not a new attempt.
+_MIN_INSTANCE_GAP_S = 1.0
+# Without any start record, a stage that begins this long after the request finished is a new attempt.
+_REUSE_GAP_S = 60.0
+
+# A "profile:" record is "<role>_<ip>" plus 17 '|'-separated fields; the last one is the engine step key.
+_ENGINE_STEP_FIELD_NUM = 18
 
 # Map role-sensitive actions to the field name used in time_analysis.xlsx.
 # Actions not listed here keep their original names for every role.
@@ -25,12 +83,91 @@ _ACTION_ROLE_MAP: dict[str, dict[str, str]] = {
 }
 
 
-def _normalize_request_id(request_id):
-    # vLLM V1 may rewrite EngineCore request IDs as "<external>-<8 hex>".
-    match = _VLLM_INTERNAL_REQUEST_ID_RE.fullmatch(request_id)
-    if match:
-        return match.group("external")
+class ActionEvent(NamedTuple):
+    timestamp: float
+    request_id: str
+    action: str
+    role: str
+    ip: str
+
+
+class TraceRecords(NamedTuple):
+    """Everything the report is built from; no pandas is needed to collect it."""
+
+    rows: list  # one dict per request instance (attempt) and engine id, keys = time_analysis columns
+    engine_step_lines: list
+    decode_engine_step_lines: list
+    malformed_lines: list  # (log file, line number, reason) of every record that could not be parsed
+
+
+def _split_role(role_str):
+    """Split the "Role:<role>_<ip>" value into (role, ip).
+
+    Old logs carry "unknown_role_10.0.0.1", so only the last "_" separates the ip. A value without "_"
+    degrades to (value, "-") and a missing Role field to ("", "-").
+    """
+    if role_str and "_" in role_str:
+        role, ip = role_str.rsplit("_", 1)
+        return role, ip or "-"
+    return role_str or "", "-"
+
+
+def _map_action(action, role):
+    """Role-sensitive action name; None when the record is not reported for that role."""
+    role_action_map = _ACTION_ROLE_MAP.get(action)
+    if role_action_map is None:
+        return action
+    return role_action_map.get(role)
+
+
+def _child_base(request_id, api_level_ids):
+    """The API-level id a child request (``<base>_<i>`` or ``<i>_<base>``) belongs to, else None."""
+    for pattern in (_CHILD_SUFFIX_RE, _CHILD_PREFIX_RE):
+        match = pattern.fullmatch(request_id)
+        if match and match.group("base") in api_level_ids:
+            return match.group("base")
+    return None
+
+
+def _child_index(request_id, base_id):
+    for pattern in (_CHILD_SUFFIX_RE, _CHILD_PREFIX_RE):
+        match = pattern.fullmatch(request_id)
+        if match and match.group("base") == base_id:
+            return int(match.group("index"))
+    return -1
+
+
+def _is_known_id(request_id, api_level_ids):
+    return request_id in api_level_ids or _child_base(request_id, api_level_ids) is not None
+
+
+def _normalize_request_id(request_id, api_level_ids):
+    """Return the id this record has to be aggregated under.
+
+    vLLM V1 appends "-<8 hex>" to the id an engine receives. The suffix is only removed when the text
+    in front of it is an id this log set really contains (an API-level id or a child of one), so user
+    ids such as "chatcmpl-job-00000001" and "chatcmpl-job-00000002" are never merged.
+    """
+    if request_id in api_level_ids:
+        return request_id
+    match = _INTERNAL_SUFFIX_RE.fullmatch(request_id)
+    if match and _is_known_id(match.group("base"), api_level_ids):
+        return match.group("base")
     return request_id
+
+
+def _family_base(request_id, api_level_ids):
+    """The API-level id whose request instance the record belongs to."""
+    child_base = _child_base(request_id, api_level_ids)
+    return request_id if child_base is None else child_base
+
+
+def _iter_log_files(root_dir):
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            if filename.endswith(".log"):
+                yield os.path.join(dirpath, filename)
 
 
 def _collect_engine_core_timing(root_dir):
@@ -43,67 +180,280 @@ def _collect_engine_core_timing(root_dir):
     see `profile:` before worker lines and leave main/mtp timing as 0.
     """
     engine_core_info = {}
-    for dirpath, _, filenames in os.walk(root_dir):
-        for filename in filenames:
-            if not filename.endswith(".log"):
-                continue
-            log_file_path = os.path.join(dirpath, filename)
-            try:
-                with open(log_file_path, encoding="latin1") as file:
-                    for line in file:
+    for log_file_path in _iter_log_files(root_dir):
+        try:
+            with open(log_file_path, encoding="latin1") as file:
+                for line in file:
+                    try:
                         if "profile_mainmodel:" in line:
                             _get_main_model_info(engine_core_info, line)
                         elif "profile_mtpmodel:" in line:
                             _get_mtp_model_info(engine_core_info, line)
-            except Exception as e:
-                print(f"Error reading {log_file_path} in timing pre-scan: {str(e)}")
-                print(traceback.print_exc())
+                    except Exception:
+                        # The main scan reports the malformed line with its number.
+                        continue
+        except Exception as e:
+            print(f"Error reading {log_file_path} in timing pre-scan: {str(e)}")
+            print(traceback.print_exc())
     return engine_core_info
 
 
-def parse_trace_logs(root_dir):
-    pattern = r"<<<Action: (.*?); Timestamp:([\d.]+); RequestID:([^;]+)(?:; Role:(\S+))?"
-    data_by_request = defaultdict(dict)
-    request_role = defaultdict(dict)
-    action_timestamps = {}
+def _handle_trace_line(line, events, engine_step_lines, decode_engine_step_lines, engine_core_info):
+    """Classify one log line; raises ValueError for a record that cannot be used."""
+    # Stage records of the on-demand tracing mode (#42 Mode 2) are not part of the report.
+    if "profile_stages:" in line:
+        return
+    # main model info
+    if "profile_mainmodel:" in line:
+        _get_main_model_info(engine_core_info, line)
+        return
+    # mtp model info
+    if "profile_mtpmodel:" in line:
+        _get_mtp_model_info(engine_core_info, line)
+        return
+    # for engine step
+    if "profile: " in line:
+        st_idx = line.find("profile: ") + len("profile: ")
+        line = line[st_idx:]
+        if len(line.rstrip().split("|")) < _ENGINE_STEP_FIELD_NUM:
+            raise ValueError(f"engine step record has fewer than {_ENGINE_STEP_FIELD_NUM} '|' separated fields")
+        # if "prefill" in line:
+        if "[]" not in line:
+            engine_step_lines.append(line)
+        else:
+            _set_decode_info(decode_engine_step_lines, engine_core_info, line)
+        return
+    # for time analysis
+    if "<<<Action" in line:
+        st_idx = line.find("<<<Action")
+        match = _ACTION_LINE_RE.match(line[st_idx:].strip())  # skip prefix if any
+        if match is None:
+            raise ValueError("action record does not match <<<Action: <action>; Timestamp:<seconds>; RequestID:<id>")
+        action, timestamp, request_id, role_str = match.groups()
+        action, timestamp, request_id = action.strip(), float(timestamp), request_id.strip()
+        role, ip = _split_role(role_str)
+        action = _map_action(action, role)
+        if action is not None:
+            events.append(ActionEvent(timestamp, request_id, action, role, ip))
+
+
+def _report_malformed_lines(issues):
+    if not issues:
+        return
+    log_file_path = issues[0][0]
+    described = ", ".join(f"line {line_no} ({reason})" for _, line_no, reason in issues[:5])
+    more = f", ... and {len(issues) - 5} more" if len(issues) > 5 else ""
+    print(f"Warning: {log_file_path}: {len(issues)} malformed line(s) skipped: {described}{more}")
+
+
+def _scan_trace_lines(root_dir, engine_core_info):
+    """Second pass: collect the Action events and the engine step records of every .log file.
+
+    A record that cannot be parsed is counted and skipped; the other lines of the file are kept.
+    """
+    events = []
     engine_step_lines = []
     decode_engine_step_lines = []
-    # profile: (scheduler) and profile_mainmodel/profile_mtpmodel (workers) are often in
-    # different log_pid_*.log files and may appear in any order in a single file — build
-    # timing map in a first pass over ALL logs before joining decode rows.
+    malformed_lines = []
+    for log_file_path in _iter_log_files(root_dir):
+        print(f"Processing log file: {log_file_path}")
+        reported = len(malformed_lines)
+        try:
+            with open(log_file_path, encoding="latin1") as file:
+                for line_no, line in enumerate(file, 1):
+                    try:
+                        _handle_trace_line(line, events, engine_step_lines, decode_engine_step_lines, engine_core_info)
+                    except Exception as e:
+                        malformed_lines.append((log_file_path, line_no, str(e)))
+        except Exception as e:
+            print(f"Error reading {log_file_path}: {str(e)}")
+            print(traceback.print_exc())
+        _report_malformed_lines(malformed_lines[reported:])
+    return events, engine_step_lines, decode_engine_step_lines, malformed_lines
+
+
+class _RequestInstance:
+    """All records of one attempt (one client request) of a request id."""
+
+    def __init__(self, base_id):
+        self.base_id = base_id
+        self.events = []
+        self.arrivals = set()  # (request_id, role) of the arrival records seen so far
+        self.engine_starts = set()  # (request_id, action) of the engine start records seen so far
+
+    def add(self, event):
+        self.events.append(event)
+        if event.action in _API_ARRIVAL_ACTIONS:
+            self.arrivals.add((event.request_id, event.role))
+        elif event.action in _ENGINE_START_ACTIONS:
+            self.engine_starts.add((event.request_id, event.action))
+
+    def _is_finished_or_stale(self, event):
+        # Only the node that wrote the record can tell whether its part of the request already ended,
+        # so compare with the final records of the same role (the node clocks may differ).
+        finished = any(known.action in _FINAL_ACTIONS and known.role == event.role for known in self.events)
+        return finished or event.timestamp - self.events[0].timestamp > _MIN_INSTANCE_GAP_S
+
+    def starts_new_instance(self, event):
+        """True when `event` belongs to a new attempt that reused the request id (e.g. a retry)."""
+        if event.action in _API_ARRIVAL_ACTIONS:
+            if (event.request_id, event.role) in self.arrivals:
+                return self._is_finished_or_stale(event)
+            # the other side (prefill / decode) receiving the same request, unless far later
+            return bool(self.events) and event.timestamp - self.events[0].timestamp > _OTHER_SIDE_ARRIVAL_WINDOW_S
+        if event.action in _ENGINE_START_ACTIONS and (event.request_id, event.action) in self.engine_starts:
+            return self._is_finished_or_stale(event)
+        previous = self.events[-1]
+        # no start record at all: a stage that begins long after the request finished is a new attempt
+        return (
+            not self.arrivals
+            and not self.engine_starts
+            and previous.action in _FINAL_ACTIONS
+            and event.action in _STAGE_START_ACTIONS
+            and event.timestamp - previous.timestamp > _REUSE_GAP_S
+        )
+
+
+def _split_instances(base_id, events):
+    """Split the time-ordered records of one API-level id into its request instances (attempts)."""
+    instances = []
+    for event in events:
+        if not instances or instances[-1].starts_new_instance(event):
+            instances.append(_RequestInstance(base_id))
+        instances[-1].add(event)
+    return instances
+
+
+def _first_timestamps(events):
+    """First (minimum) timestamp of every action, as the original report computed it."""
+    first = {}
+    for event in sorted(events, key=lambda event: event.timestamp):
+        first.setdefault(event.action, event.timestamp)
+    return first
+
+
+def _node_ips(events):
+    nodes = {}
+    for event in sorted(events, key=lambda event: event.timestamp):
+        nodes.setdefault(event.role, event.ip)
+    return nodes
+
+
+def _status(engine_roles):
+    """Which sides left engine records: complete / prefill_only / decode_only / api_only / unknown."""
+    if not engine_roles:
+        return "api_only"
+    if "prefill" in engine_roles and "decode" in engine_roles:
+        return "complete"
+    if "prefill" in engine_roles:
+        return "prefill_only"
+    if "decode" in engine_roles:
+        return "decode_only"
+    return "unknown"
+
+
+def _instance_rows(instance):
+    """One row per engine id of the attempt; the API-level records of base_id are shared by all of them."""
+    base_events = [event for event in instance.events if event.request_id == instance.base_id]
+    shared_actions = _first_timestamps(base_events)
+    child_ids = sorted(
+        {event.request_id for event in instance.events if event.request_id != instance.base_id},
+        key=lambda request_id: (_child_index(request_id, instance.base_id), request_id),
+    )
+    identities = [
+        (request_id, [event for event in instance.events if event.request_id == request_id]) for request_id in child_ids
+    ]
+    base_engine_events = [event for event in base_events if event.action not in _API_ACTIONS]
+    if not identities or base_engine_events:
+        identities.insert(0, (instance.base_id, base_engine_events))
+    action_map = _get_action_map()
+    rows = []
+    for request_id, own_events in identities:
+        actions = {**shared_actions, **_first_timestamps(own_events)}
+        row_events = base_events + own_events
+        nodes = _node_ips(row_events)
+        engine_roles = {event.role for event in row_events if event.action not in _API_ACTIONS}
+        row = {"RequestID": request_id, "P_NODE": nodes.get("prefill", "-"), "D_NODE": nodes.get("decode", "-")}
+        row.update({action: actions.get(action, "-") for action in action_map})
+        row["STATUS"] = _status(engine_roles)
+        rows.append(row)
+    return rows
+
+
+def _print_status_summary(rows):
+    counts = Counter(row["STATUS"] for row in rows)
+    summary = ", ".join(f"{status}={counts[status]}" for status in STATUS_ORDER if counts[status])
+    print(f"Kept {len(rows)} request row(s): {summary}")
+    reasons = {
+        "prefill_only": "no decode engine record",
+        "decode_only": "no prefill engine record",
+        "api_only": "API records only",
+        "unknown": "no prefill/decode role",
+    }
+    for row in rows:
+        if row["STATUS"] in reasons:
+            print(f"request_id: {row['RequestID']} STATUS={row['STATUS']} ({reasons[row['STATUS']]})")
+
+
+def _build_request_rows(events):
+    """Aggregate the Action events into the time_analysis rows."""
+    api_level_ids = {event.request_id for event in events if event.action in _API_LEVEL_ID_ACTIONS}
+    events = [event._replace(request_id=_normalize_request_id(event.request_id, api_level_ids)) for event in events]
+    families = defaultdict(list)
+    for event in events:
+        families[_family_base(event.request_id, api_level_ids)].append(event)
+    ordered = []
+    for base_id, family_events in families.items():
+        for instance in _split_instances(base_id, sorted(family_events, key=lambda event: event.timestamp)):
+            ordered.append((instance.events[0].timestamp, base_id, _instance_rows(instance)))
+    ordered.sort(key=lambda item: item[:2])
+    rows = [row for _, _, instance_rows in ordered for row in instance_rows]
+    _print_status_summary(rows)
+    return rows
+
+
+def collect_trace_records(root_dir):
+    """Parse every .log file under root_dir into TraceRecords (the .xlsx part needs pandas/openpyxl)."""
     engine_core_info = _collect_engine_core_timing(root_dir)
     if engine_core_info:
         print(
             f"Pre-scan: merged main/mtp timing for {len(engine_core_info)} "
             "engine_core_str key(s) from profile_mainmodel / profile_mtpmodel."
         )
+    events, engine_step_lines, decode_engine_step_lines, malformed_lines = _scan_trace_lines(root_dir, engine_core_info)
+    return TraceRecords(_build_request_rows(events), engine_step_lines, decode_engine_step_lines, malformed_lines)
+
+
+def _import_xlsx_stack():
+    """pandas and openpyxl are only needed to write the reports: None (with a message) when absent."""
+    try:
+        import openpyxl  # noqa: F401
+        import pandas as pd
+    except ImportError as exc:
+        print(f"Writing the .xlsx reports needs pandas and openpyxl ({exc}); no report was written.")
+        return None
+    return pd
+
+
+def parse_trace_logs(root_dir):
+    """Write time_analysis.xlsx and engine_step.xlsx under root_dir; False when that is not possible."""
+    pd = _import_xlsx_stack()
+    if pd is None:
+        return False
+    records = collect_trace_records(root_dir)
 
     time_analysis_path = os.path.join(root_dir, "time_analysis.xlsx")
     engine_step_path = os.path.join(root_dir, "engine_step.xlsx")
     try:
-        for dirpath, _, filenames in os.walk(root_dir):
-            for filename in filenames:
-                _get_step_line(
-                    pattern,
-                    data_by_request,
-                    request_role,
-                    action_timestamps,
-                    engine_step_lines,
-                    decode_engine_step_lines,
-                    engine_core_info,
-                    dirpath,
-                    filename,
-                )
-
         # process time analysis
-        if data_by_request:
-            df_final = _get_final_df(data_by_request, request_role)
+        if records.rows:
+            df_final = _get_final_df(pd, records.rows)
 
             with pd.ExcelWriter(time_analysis_path, engine="openpyxl") as writer:
                 df_final.to_excel(writer, sheet_name="time_analysis", index=False)
                 summary_data = {
-                    "RequestID": list(data_by_request.keys()),
-                    "ActionCount": [len(actions) for actions in data_by_request.values()],
+                    "RequestID": [row["RequestID"] for row in records.rows],
+                    "ActionCount": [_action_count(row) for row in records.rows],
                 }
                 df_summary = pd.DataFrame(summary_data)
                 df_summary.to_excel(writer, sheet_name="Summary", index=False)
@@ -115,14 +465,25 @@ def parse_trace_logs(root_dir):
 
         # Process engine_step_lines
         engine_step_headers = _get_engine_step_headers()
-        with pd.ExcelWriter(engine_step_path, engine="openpyxl") as writer:
-            # engine_step_sheet
-            _engine_step_sheet(engine_step_lines, engine_step_path, writer, engine_step_headers)
+        if records.engine_step_lines or records.decode_engine_step_lines:
+            with pd.ExcelWriter(engine_step_path, engine="openpyxl") as writer:
+                # engine_step_sheet
+                _engine_step_sheet(pd, records.engine_step_lines, engine_step_path, writer, engine_step_headers)
 
-            _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer, engine_step_headers)
+                _decode_engine_step_sheet(
+                    pd, records.decode_engine_step_lines, engine_step_path, writer, engine_step_headers
+                )
+        else:
+            # a workbook without any sheet cannot be opened; say so instead of writing one
+            print(f"No engine step record found in any log files; {engine_step_path} was not written.")
     except Exception as e:
         print(f"Error occurred: {str(e)}")
         print(traceback.print_exc())
+    return True
+
+
+def _action_count(row):
+    return sum(isinstance(value, float) for value in row.values())
 
 
 def _get_engine_step_headers():
@@ -148,98 +509,18 @@ def _get_engine_step_headers():
     ]
 
 
-def _get_final_df(data_by_request, request_role):
+def _get_final_df(pd, rows):
     action_map = _get_action_map()
-    fieldnames = ["RequestID", "P_NODE", "D_NODE"] + list(action_map.keys())
-    data = []
-    for request_id, actions in data_by_request.items():
-        decode = request_role[request_id].get("decode")
-        prefill = request_role[request_id].get("prefill")
-        if decode is None or prefill is None:
-            print(f"request_id: {request_role[request_id].get('request_id')} decode or prefill is None")
-            continue
-        row = {"RequestID": request_id, "P_NODE": prefill, "D_NODE": decode}
-        # Add timestamps for each action, "-" for missing actions
-        for action in action_map:
-            row[action] = actions.get(action, "-")
-        data.append(row)
-
-    df = pd.DataFrame(data, columns=fieldnames)
+    fieldnames = ["RequestID", "P_NODE", "D_NODE"] + list(action_map.keys()) + ["STATUS"]
     # chinese_row
-    chinese_row = {"RequestID": "", "P_NODE": "", "D_NODE": ""}
-    chinese_row.update(action_map)
+    chinese_row = {"RequestID": "", "P_NODE": "", "D_NODE": "", **action_map, "STATUS": STATUS_LABEL}
     df_cn = pd.DataFrame([chinese_row], columns=fieldnames)
+    df = pd.DataFrame(rows, columns=fieldnames)
     df_final = pd.concat([df.iloc[:0], df_cn, df.iloc[0:]], ignore_index=True)
     return df_final
 
 
-def _get_step_line(
-    pattern,
-    data_by_request,
-    request_role,
-    action_timestamps,
-    engine_step_lines,
-    decode_engine_step_lines,
-    engine_core_info,
-    dirpath,
-    filename,
-):
-    if filename.endswith(".log"):
-        log_file_path = os.path.join(dirpath, filename)
-        print(f"Processing log file: {log_file_path}")
-        try:
-            with open(log_file_path, encoding="latin1") as file:
-                for line in file:
-                    # main model info
-                    if "profile_mainmodel:" in line:
-                        _get_main_model_info(engine_core_info, line)
-                        continue
-                    # mtp model info
-                    if "profile_mtpmodel:" in line:
-                        _get_mtp_model_info(engine_core_info, line)
-                        continue
-                    # for engine step
-                    if "profile: " in line:
-                        st_idx = line.find("profile:") + len("profile: ")
-                        line = line[st_idx:]
-                        # if "prefill" in line:
-                        if "[]" not in line:
-                            engine_step_lines.append(line)
-                        else:
-                            line = _set_decode_info(decode_engine_step_lines, engine_core_info, line)
-                        continue
-                    # for time analysis
-                    if "<<<Action" in line:
-                        st_idx = line.find("<<<Action")
-                        line = line[st_idx:]  # skip prefix if any
-                        match = re.match(pattern, line.strip())
-                        if match:
-                            action, timestamp, request_id, role = match.groups()
-                            request_id = _normalize_request_id(request_id.strip())
-                            role, ip = role.split("_")
-                            action = action.strip()
-                            timestamp = float(timestamp)
-                            request_role[request_id][role] = ip
-                            role_action_map = _ACTION_ROLE_MAP.get(action)
-                            if role_action_map is not None:
-                                mapped_action = role_action_map.get(role)
-                                if mapped_action is None:
-                                    continue
-                                action = mapped_action
-                            # min value
-                            if (
-                                action not in data_by_request[request_id]
-                                or timestamp < data_by_request[request_id][action]
-                            ):
-                                data_by_request[request_id][action] = timestamp
-                            if action not in action_timestamps or timestamp < action_timestamps[action]:
-                                action_timestamps[action] = timestamp
-        except Exception as e:
-            print(f"Error reading {log_file_path}: {str(e)}")
-            print(traceback.print_exc())
-
-
-def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer, engine_step_headers):
+def _decode_engine_step_sheet(pd, decode_engine_step_lines, engine_step_path, writer, engine_step_headers):
     if len(decode_engine_step_lines) != 0:
         mtp_model_main_model_headers = _get_mtp_model_main_model_headers()
         decode_data = []
@@ -257,7 +538,7 @@ def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer
         print(f"Successfully parsed decode engine step logs. Added 'decode_engine_step' sheet to {engine_step_path}.")
 
         # dump die load and die time
-        _decode_die_load_sheet(engine_step_path, writer, df_decode)
+        _decode_die_load_sheet(pd, engine_step_path, writer, df_decode)
 
     else:
         print("No valid decode engine step record found in log files.")
@@ -274,7 +555,7 @@ def _get_mtp_model_main_model_headers():
     ]
 
 
-def _engine_step_sheet(engine_step_lines, engine_step_path, writer, engine_step_headers):
+def _engine_step_sheet(pd, engine_step_lines, engine_step_path, writer, engine_step_headers):
     if len(engine_step_lines) != 0:
         engine_data = []
         for line in engine_step_lines:
@@ -291,7 +572,7 @@ def _engine_step_sheet(engine_step_lines, engine_step_path, writer, engine_step_
         print("No valid engine step record found in log files.")
 
 
-def _decode_die_load_sheet(engine_step_path, writer, df_decode):
+def _decode_die_load_sheet(pd, engine_step_path, writer, df_decode):
     decode_die_load_columns = _get_decode_die_load_columns()
     grouped = df_decode.groupby("prefix")
     wide_blocks = []
@@ -438,4 +719,4 @@ if __name__ == "__main__":
         print("Please input log directory. e.g.: python parse_logs.py path/to/all_pd_logs_direcotry")
         exit()
     root_dir = sys.argv[1]
-    parse_trace_logs(root_dir)
+    sys.exit(0 if parse_trace_logs(root_dir) else 1)
