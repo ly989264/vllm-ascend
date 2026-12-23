@@ -30,7 +30,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder
 
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import SyncPoolBatchStats
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import NO_POOL_BATCH_STATS, SyncPoolBatchStats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import (
     AscendStoreKVConnectorWorkerMetadata,
     get_store_cache_group_ids,
@@ -79,7 +79,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Neither side is switched on until ``__init__`` does it for a synchronous pool.
-    _pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    _pool_batch_stats = NO_POOL_BATCH_STATS
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
