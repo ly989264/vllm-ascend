@@ -888,7 +888,8 @@ def test_c6_parse_logs_cli_writes_backward_compatible_workbook(tmp_path, parse_l
     assert engine_step.loc[0, "node"] == f"prefill_{PREFILL_IP}"
     assert engine_step.loc[0, "engine_core_str"] == f"7-{T0 + 0.010}"
     decode_step = pd.read_excel(steps, sheet_name="decode_engine_step")
-    assert decode_step.loc[0, "execute_main_model_cost_time"] == pytest.approx(175.0)
+    # the joined timing is appended to the record as text, so it may be read back as text
+    assert float(decode_step.loc[0, "execute_main_model_cost_time"]) == pytest.approx(175.0)
 
 
 def test_c6_end_to_end_tokenizer_durations_are_real_numbers(tmp_path):
