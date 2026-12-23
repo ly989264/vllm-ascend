@@ -95,8 +95,18 @@ def _wrap_target(
         logger.info("Trace target already wrapped: %s.%s", target_label, function_name)
         return False
 
+    # Keep staticmethod/classmethod descriptors: wrap their underlying function and wrap the result
+    # again, so calls through the class or through an instance keep binding the same arguments.
+    descriptor = vars(target_obj).get(function_name)
+    if isinstance(descriptor, staticmethod | classmethod):
+        original_function = descriptor.__func__
+
     wrapped_function = wrapper_method(original_function, params)
     setattr(wrapped_function, _WRAPPED_ATTR, True)
+    if isinstance(descriptor, staticmethod):
+        wrapped_function = staticmethod(wrapped_function)
+    elif isinstance(descriptor, classmethod):
+        wrapped_function = classmethod(wrapped_function)
     setattr(target_obj, function_name, wrapped_function)
     logger.info("Trace wrapped %s.%s", target_label, function_name)
     return True
@@ -115,7 +125,10 @@ def apply_trace_patches(scope: str) -> None:
         return
 
     for path in paths:
-        _apply_trace_patches_from_path(path, scope)
+        try:
+            _apply_trace_patches_from_path(path, scope)
+        except Exception:
+            logger.exception("Failed to apply trace namelist %s; it is skipped", path)
     _APPLIED_SCOPES.add(scope)
 
 
