@@ -197,6 +197,39 @@ def test_a_disabled_ring_binds_nothing_on_load_model():
     assert not hasattr(runner.model_state.compute_sample_logits, "__wrapped__")
 
 
+def test_a_model_state_that_cannot_be_bound_is_marked_and_not_bound_again_every_step(caplog):
+    """``sample()`` binds the boundary of a model state that appeared since ``load_model``, on every
+    step. A state whose hook cannot be read raised on every step of the hot path; the first failure now
+    marks the state as tried and the steps after it stop there. The warning of the failure is still
+    logged once."""
+    import vllm.logger as logger_module
+
+    class _NoHook:
+        """A model state without the hook the boundary needs; it counts every lookup of it."""
+
+        looks = 0
+
+        @property
+        def compute_sample_logits(self):
+            _NoHook.looks += 1
+            raise AttributeError("no such hook in this vLLM build")
+
+    state = _NoHook()
+    ring = _ring()
+    logger_module._print_warning_once.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="vllm"):
+            st.bind_logits_boundary(state, ring)  # the first step
+            st.bind_logits_boundary(state, ring)  # every step after it
+    finally:
+        logger_module._print_warning_once.cache_clear()
+
+    assert _NoHook.looks == 1  # the steps after the first did not read the hook again
+    assert state._ascend_step_timing_bound is True
+    warnings = [record for record in caplog.records if "cannot time every stage" in record.getMessage()]
+    assert len(warnings) == 1
+
+
 # ---- the event pool ------------------------------------------------------------------------------------------
 
 
@@ -249,6 +282,50 @@ def test_a_step_read_again_after_the_draft_completed_reports_the_draft_once():
     _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
     assert ring.read(step) == pytest.approx([1, 2, 3, 4, 500], abs=1)
     _assert_no_event_twice(ring)
+
+
+def test_the_draft_a_step_left_running_is_given_up_with_a_discarded_step():
+    """A step that is never read (its output is not one the engine consumes) ends the interval of the draft
+    the step before left running. On the baseline the discard left the draft pending: the events of it were
+    handed to a step of a later interval and its duration was reported as that step's draft."""
+    ring = _ring()
+    assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
+    pending = ring._pending_draft
+    assert pending is not None
+
+    discarded = _record_step(ring, [10.0, 20.0, 30.0, 40.0], with_draft=False)
+    _DEVICE.complete_to(_event_us(discarded, st.SAMPLING_END))
+    ring.discard(discarded)
+
+    assert ring._pending_draft is None
+    # The draft of the step before, complete by now, went back with the step, and nothing is pooled twice.
+    assert pending.events[st.SAMPLING_END] in ring._free_events[st.SAMPLING_END]
+    assert pending.events[st.DRAFT_END] in ring._free_events[st.DRAFT_END]
+    assert all(event in free for free, event in zip(ring._free_events, discarded.events))
+    _assert_no_event_twice(ring)
+    # The next step reports its own draft or none, never the 500 us of the discarded interval.
+    assert _read_at_output_time(ring, [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, None], abs=1)
+    _assert_no_event_twice(ring)
+
+
+def test_an_incomplete_event_of_a_read_step_is_returned_by_a_later_read_not_lost():
+    """The read of a step does not wait: an event that was still recording when the step was read stays
+    with the step, and a later read of it returns it to the pool. On the baseline the first read marked
+    the boundary as returned although the event was not, and the event was lost: every later step made
+    a new one."""
+    ring = _ring(num_slots=1)
+    step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
+
+    assert ring.read(step) == [None] * 5  # nothing completed: every stage is untimed
+    # The event of the prepare start completed the moment it was recorded; the others stay with the step.
+    assert all(event not in free for free, event in zip(ring._free_events[1:], step.events[1:]))
+
+    _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
+    ring.read(step)  # the same step again, its events completed by now
+
+    assert all(event in free for free, event in zip(ring._free_events, step.events))
+    second = _record_step(ring, [1.0] * 5)
+    assert _same_events(second, step)  # the events of the first step, returned by its later read
 
 
 # ---- the draft a step left running ----------------------------------------------------------------------------
@@ -429,7 +506,7 @@ def test_an_output_that_refuses_the_step_field_trips_the_ring_and_returns_its_re
 def test_the_worker_leaves_the_class_of_a_subclassed_output_alone():
     """``Worker.sample_tokens`` re-classes a plain ``AsyncOutput`` with the fault barrier. An output whose class
     was already given a ``get_output`` of its own (the class the step timing makes) keeps that class: on the
-    baseline the worker overwrote it and the step's events were never read."""
+    the baseline the worker overwrote it and the step's events were never read."""
     repo_root = Path(__file__).resolve().parents[3]
     probe = subprocess.run(
         [sys.executable, "-m", "tests.ut.worker.step_timing_fault_tolerance_probe"],
@@ -439,7 +516,11 @@ def test_the_worker_leaves_the_class_of_a_subclassed_output_alone():
         check=True,
         timeout=300,
     )
-    subclassed = json.loads(probe.stdout.splitlines()[2])
+    # The probe prints one JSON line per configuration; the lines are taken from the end, because the
+    # process of a real device prints its own lines to stdout first.
+    lines = probe.stdout.splitlines()
+    assert len(lines) >= 4
+    subclassed = json.loads(lines[-2])
 
     assert subclassed["is_barrier_class"] is False  # the class is the one the step timing made
     assert subclassed["own_get_output"] is True

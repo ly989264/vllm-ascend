@@ -195,49 +195,60 @@ class AscendBatchStats:
 
         Content is an observed batch key, a non-empty list (a series) or a value of another type: a counter
         is content even when it is zero, so that a gauge which went back to zero is still reported. A batch
-        key that is ``None`` or an empty batch dict holds no observation and is not content.
+        key that is ``None`` or an empty batch dict holds no observation and is not content. A worker thread
+        may be recording into this object while the question is asked: the answer is taken under the lock.
         """
-        for key, value in self.data.items():
-            if value is None:
-                continue  # a batch key with nothing behind it
-            if isinstance(value, dict):
-                if key in ASCEND_BATCH_STATS_KEYS:
-                    if batch_observed(key, value):
+        with self.batch_lock:
+            for key, value in self.data.items():
+                if value is None:
+                    continue  # a batch key with nothing behind it
+                if isinstance(value, dict):
+                    if key in ASCEND_BATCH_STATS_KEYS:
+                        if batch_observed(key, value):
+                            return False
+                    elif value:
                         return False
-                elif value:
-                    return False
-            elif isinstance(value, list):
-                if value:
-                    return False
-            else:
-                return False  # a counter or a gauge, zero included
-        return True
+                elif isinstance(value, list):
+                    if value:
+                        return False
+                else:
+                    return False  # a counter or a gauge, zero included
+            return True
 
     def to_dict(self) -> dict[str, Any]:
         """The payload of these stats: every batch key that holds observations, as its summary; no samples.
 
         A batch key without an observation is left out: its raw figures (with the empty sample list) are
-        the business of the process that recorded them and do not travel.
+        the business of the process that recorded them and do not travel. The payload is one moment of
+        the object: it is taken under the lock, so no figure of it belongs to two.
         """
-        data = dict(self.data)
-        for key in ASCEND_BATCH_STATS_KEYS:
-            stats = data.pop(key, None)
-            if batch_observed(key, stats):
-                data[key] = summarize_batch_stats(key, stats)
-        return data
+        with self.batch_lock:
+            data = dict(self.data)
+            for key in ASCEND_BATCH_STATS_KEYS:
+                stats = data.pop(key, None)
+                if batch_observed(key, stats):
+                    data[key] = summarize_batch_stats(key, stats)
+            return data
 
     def merge_ascend_batch_stats(self, other: Any) -> Any:
         """Add the batch observations of ``other`` to these stats; returns ``self``.
 
         A key only ``other`` carries is added, one only these stats carry stays as it is; a key neither
-        side observed stays out of ``data`` (the merge of two empty sides is nothing, not ``None``).
+        side observed stays out of ``data`` (the merge of two empty sides is nothing, not ``None``). Both
+        objects are locked for the merge, and in one order: a recording that runs against it is counted,
+        and two merges that run against each other (each one merging the other) cannot deadlock. An
+        object merged into itself takes its lock once.
         """
-        for key in ASCEND_BATCH_STATS_KEYS:
-            if key in other.data:
-                merged = merge_batch_stats(key, self.data.get(key), other.data[key])
-                if merged is not None:
-                    self.data[key] = merged
-        return self
+        first, second = self.batch_lock, other.batch_lock
+        if id(second) < id(first):
+            first, second = second, first
+        with first, second:
+            for key in ASCEND_BATCH_STATS_KEYS:
+                if key in other.data:
+                    merged = merge_batch_stats(key, self.data.get(key), other.data[key])
+                    if merged is not None:
+                        self.data[key] = merged
+            return self
 
 
 class SyncPoolBatchStats:

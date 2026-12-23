@@ -85,7 +85,7 @@ def _positional_names(original: Callable[..., Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _named_arguments(original: Callable[..., Any]) -> Callable[[Any, tuple, dict], dict[str, Any]]:
+def _named_arguments(original: Callable[..., Any]) -> Callable[[tuple, dict], dict[str, Any]]:
     """Name the arguments of a call of ``original`` by its parameter names, which are read once, here."""
     names = _positional_names(original)
 
@@ -198,15 +198,24 @@ def _wrap_target(target: TraceTarget) -> bool:
     """Wrap one target; True when its function is wrapped after the call, False when it was skipped."""
     try:
         owner: Any = _resolve_owner(target)
+        # What the class carries, not what ``getattr`` hands back: a static method arrives as a plain
+        # function and a class method as one bound to its class, and the wrap is written back as what it
+        # found. A class method is wrapped through the function under it and stays a class method: set
+        # as a plain attribute it would take the instance of a call as the class the function receives.
+        raw = inspect.getattr_static(owner, target.function, None)
         original = getattr(owner, target.function)
     except (ImportError, AttributeError) as exc:
         if not target.optional:
             logger.warning("Trace target %s is missing in this build: %s", target.label, exc)
         return False
+    static = isinstance(raw, staticmethod)
+    class_method = isinstance(raw, classmethod)
+    if static or class_method:
+        original = raw.__func__
     if getattr(original, _WRAPPED_ATTR, False):
         return True
-    # A static method (and a module-level function) has no instance the wrapper would receive as ``self``.
-    static = isinstance(inspect.getattr_static(owner, target.function, None), staticmethod)
+    # A static method (and a module-level function) has no instance the wrapper would receive as ``self``;
+    # a class method receives its class as the first positional argument.
     instance_first = bool(target.class_name) and not static
     if target.on_item is not None:
         if not inspect.isasyncgenfunction(original):
@@ -216,7 +225,13 @@ def _wrap_target(target: TraceTarget) -> bool:
     else:
         wrapped = wrap_call(original, target.on_enter, target.on_exit, target.label, instance_first=instance_first)
     setattr(wrapped, _WRAPPED_ATTR, True)
-    # A static method stays one: a plain function set on the class would turn into an instance method.
-    setattr(owner, target.function, staticmethod(wrapped) if static else wrapped)
+    # A static method stays one and a class method stays one: a plain function set on the class would
+    # turn into an instance method.
+    if static:
+        setattr(owner, target.function, staticmethod(wrapped))
+    elif class_method:
+        setattr(owner, target.function, classmethod(wrapped))
+    else:
+        setattr(owner, target.function, wrapped)
     logger.info("Trace wrapped %s", target.label)
     return True

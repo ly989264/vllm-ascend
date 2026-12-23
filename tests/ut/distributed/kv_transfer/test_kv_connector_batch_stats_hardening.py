@@ -16,11 +16,20 @@ fix of another one:
 * ``AscendStoreKVConnectorStats.reset`` leaves a shallow copy (a snapshot) what it was;
 * the class default of the connector's pool batch statistics is inert, whatever a holder does to it;
 * a Mooncake pull worker that produces (``_recving_thread`` is ``None``) is not reported as missing.
+
+Guards the rework of the same review:
+
+* ``is_empty``, ``to_dict`` and ``merge_ascend_batch_stats`` hold the lock of the stat object: a
+  recording that runs against the hand-out or the merge is counted, and the payload of one moment
+  carries no figure of two;
+* two merges that run against each other take the two locks in one order;
+* a deep copy locks and counts on its own.
 """
 
 import copy
 import logging
 import threading
+import time
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -353,3 +362,124 @@ def test_a_stat_object_without_the_ascend_mixin_needs_no_lock():
     plain = KVConnectorStats(data={"transfer_duration": [0.5]})
     assert not hasattr(plain, "batch_lock")
     assert plain.to_dict() == {"transfer_duration": [0.5]}
+
+
+# ---- the locks of the hand-out and the merge (the rework of issue #42) ---------------------------------------
+
+
+def test_concurrent_recording_and_merging_lose_no_updates():
+    """A statistics interval merged a stat object a worker thread was recording into. The merge read and
+    replaced ``data`` without the lock of the object: a recording that landed between the two was
+    overwritten, and around a tenth of the updates never reached the figures."""
+    other = AscendStoreKVConnectorStats()
+    other.record_pool_load_step(1.0, 1)  # one observation every merge carries in
+    stats = AscendStoreKVConnectorStats()
+    stop = threading.Event()
+    recorded = []
+    merged = []
+
+    def record():
+        count = 0
+        while not stop.is_set():
+            stats.record_pool_load_step(1.0, 1)
+            count += 1
+        recorded.append(count)
+
+    def merge():
+        count = 0
+        while not stop.is_set():
+            stats.merge_ascend_batch_stats(other)
+            count += 1
+        merged.append(count)
+
+    recorder = threading.Thread(target=record)
+    merger = threading.Thread(target=merge)
+    recorder.start()
+    merger.start()
+    time.sleep(0.5)
+    stop.set()
+    recorder.join(timeout=30)
+    merger.join(timeout=30)
+    stats.merge_ascend_batch_stats(other)  # whatever recorded after the last merge of the loop
+
+    total_recorded, total_merged = recorded[0], merged[0] + 1
+    assert total_recorded > 1000 and total_merged > 1000, "the loops did not run"
+    # Every recording added one to the count and so did every merge: nothing may be lost in between.
+    assert stats.data[LOAD]["count"] == total_recorded + total_merged
+
+
+def test_concurrent_recording_and_handing_out_carry_no_torn_payload():
+    """The hand-out of a stat object a worker thread was recording into was read without the lock: the
+    ``buckets`` of its payload came from one moment and its ``count`` from a later one, and a payload
+    could carry one more slow bucket than it counted."""
+    stats = MooncakeKVConnectorStats()
+    done = threading.Event()
+
+    def record():
+        for _ in range(30000):
+            stats.record_bucket_transfer(150.0, MIB, failed=False)  # slow: buckets and count move together
+        done.set()
+
+    recorder = threading.Thread(target=record)
+    recorder.start()
+    try:
+        while not done.is_set() or recorder.is_alive():
+            payload = stats.to_dict()
+            if SLOW in payload:
+                summary = payload[SLOW]
+                assert summary["count"] == summary["buckets"], "a payload counted fewer slow batches than it saw"
+    finally:
+        recorder.join(timeout=30)
+
+    assert stats.to_dict()[SLOW]["count"] == 30000
+
+
+def test_merges_that_run_against_each_other_cannot_deadlock():
+    """The logger process aggregates the stat objects of two connectors into each other. The two merges
+    take the two locks in one order (the lower ``id`` first); without the order, one merge holding the
+    lock the other one waits for, and the other way round, is a deadlock."""
+    first = MooncakeKVConnectorStats()
+    second = MooncakeKVConnectorStats()
+    first.record_bucket_transfer(150.0, MIB, failed=False)
+    second.record_bucket_transfer(150.0, MIB, failed=False)
+    stop = threading.Event()
+
+    def merge(one, other):
+        while not stop.is_set():
+            one.merge_ascend_batch_stats(other)
+
+    one = threading.Thread(target=merge, args=(first, second))
+    two = threading.Thread(target=merge, args=(second, first))
+    one.start()
+    two.start()
+    time.sleep(0.3)
+    stop.set()
+    one.join(timeout=10)
+    two.join(timeout=10)
+
+    assert not one.is_alive() and not two.is_alive()
+
+
+def test_merging_a_stat_object_into_itself_takes_its_lock_once():
+    stats = MooncakeKVConnectorStats()
+    stats.record_bucket_transfer(150.0, MIB, failed=False)
+
+    assert stats.merge_ascend_batch_stats(stats) is stats  # returns, and does not deadlock
+
+
+def test_a_deep_copy_locks_and_counts_on_its_own():
+    """A deep copy of a stats object (what ``serial_utils`` hands to a branch of its own) locks and counts
+    on its own: the lock is left out by ``__getstate__``, the copy makes one of its own, and a recording
+    into the copy never reaches the original."""
+    stats = MooncakeKVConnectorStats()
+    stats.record_bucket_transfer(150.0, MIB, failed=False)
+    duplicate = copy.deepcopy(stats)
+
+    assert duplicate.batch_lock is not stats.batch_lock
+    assert duplicate.data is not stats.data
+
+    duplicate.record_bucket_transfer(160.0, MIB, failed=False)
+    stats.record_bucket_transfer(170.0, MIB, failed=False)
+
+    assert duplicate.to_dict()[SLOW]["count"] == 2 and duplicate.to_dict()[SLOW]["buckets"] == 2
+    assert stats.to_dict()[SLOW]["count"] == 2 and stats.to_dict()[SLOW]["buckets"] == 2

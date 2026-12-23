@@ -28,6 +28,14 @@ Every test here failed on ``build/servingbench-diag`` @ f3473b508d and passes wi
 * a step without sampled tokens counts no token;
 * a ``schedule()`` that raises leaves no timed segment behind for the next call.
 
+Guards the rework of the same review:
+
+* the outputs of one batch are read twice (every carrier stripped first, then the request states): a
+  one-shot iterator is materialized, so the second pass still sees them;
+* a params dict that carried no carrier is not rewritten to ``None``;
+* the cleanup of a ``schedule()`` that raised drops a pending segment of a request that refuses the
+  deletion quietly.
+
 The scheduler, processor and renderer stand-ins are those of ``test_patch_servingbench_diag``.
 """
 
@@ -256,3 +264,85 @@ def test_a_schedule_call_that_raises_leaves_no_timed_segment_for_the_next_call(m
     # lookup is the real one of this call, not the 50 ms of the failed one.
     scheduler.schedule()
     assert request._ascend_sched[0][2] < 40_000
+
+
+# ---- the outputs of one batch (the rework of issue #42) -------------------------------------------------------
+
+
+def test_the_carrier_is_stripped_from_a_one_shot_iterator_of_outputs():
+    """The wrap reads the ``engine_core_outputs`` of the call twice: once to strip every carrier, once to
+    keep what the finished request needs. A caller that passes a one-shot iterator left the second pass
+    with nothing: the carrier was stripped, but no request state kept its diagnostics."""
+    processor = OutputProcessor(None, collect_stats=True)
+    processor.add_request(_engine_request("id-25"), "prompt", queue=_queue("id-25"))
+    processor.add_request(_engine_request("id-26"), "prompt", queue=_queue("id-26"))
+    first = _terminal_output("id-25", {"v": 1})
+    second = _terminal_output("id-26", {"v": 2})
+
+    diag._unwrap(processor, (iter([first, second]), 100.0), {})
+
+    assert first.kv_transfer_params is None and second.kv_transfer_params is None
+    assert processor.request_states["id-25"]._ascend_diag == {"v": 1}
+    assert processor.request_states["id-26"]._ascend_diag == {"v": 2}
+
+
+def test_a_params_dict_without_the_carrier_is_not_emptied_to_none():
+    """The wrap set ``kv_transfer_params`` to ``None`` when the dict was empty after its look at it. A
+    dict of the connector that was empty to begin with (no carrier was ever inside) was rewritten to
+    ``None``, a value the connector did not put there."""
+    processor = OutputProcessor(None, collect_stats=True)
+    processor.add_request(_engine_request("id-27"), "prompt", queue=_queue("id-27"))
+    processor.add_request(_engine_request("id-28"), "prompt", queue=_queue("id-28"))
+    carried = _terminal_output("id-27", {"v": 1})
+    empty = _terminal_output("id-28", {"v": 2})
+    empty.kv_transfer_params = {}  # the connector's own dict: legal and empty, no carrier inside
+
+    diag._unwrap(processor, ([carried, empty], 100.0), {})
+
+    assert carried.kv_transfer_params is None  # it held only the carrier
+    assert empty.kv_transfer_params == {}  # nothing was taken out of it, and it was not rewritten
+    assert processor.request_states["id-27"]._ascend_diag == {"v": 1}
+    assert getattr(processor.request_states["id-28"], "_ascend_diag", None) is None
+
+
+def test_a_failing_property_of_one_output_does_not_stop_the_carriers_of_the_others_from_being_stripped(caplog):
+    """Guards the isolation of the first pass: the carrier of every output is stripped, whatever the
+    outputs around it do to the wrap."""
+    logger_module._print_error_once.cache_clear()
+
+    class _NoParams:
+        request_id = "id-29"
+
+        @property
+        def kv_transfer_params(self):
+            raise RuntimeError("params unreadable")
+
+    processor = OutputProcessor(None, collect_stats=True)
+    processor.add_request(_engine_request("id-30"), "prompt", queue=_queue("id-30"))
+    broken = _NoParams()
+    terminal = _terminal_output("id-30", {"v": 1})
+
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        diag._unwrap(processor, ([broken, terminal], 100.0), {})
+
+    assert terminal.kv_transfer_params is None
+    assert processor.request_states["id-30"]._ascend_diag == {"v": 1}
+    assert _diag_reports(caplog)  # the one output that could not be read is reported
+
+
+def test_a_request_whose_pending_segment_cannot_be_dropped_stops_the_cleanup_quietly():
+    """``schedule()`` that raised cleans the segments it timed for its requests before it re-raises. A
+    request that refuses the deletion made the cleanup itself raise, and the scheduler's own error was
+    replaced by the error of the statistics on its way out."""
+    logger_module._print_error_once.cache_clear()
+
+    class _Refusing:
+        def __init__(self):
+            self._ascend_sched_pending = [0, 7, 0]
+
+        def __delattr__(self, name):
+            raise RuntimeError("this request refuses to forget anything")
+
+    request = _Refusing()
+
+    diag._drop_pending(request)  # the cleanup of a failing schedule() never raises into its except path

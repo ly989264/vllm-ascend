@@ -205,6 +205,80 @@ def test_a_static_method_target_is_mounted_as_a_static_method_and_keeps_its_keyw
     assert seen == [(None, {"data": b"x", "kind": int}), (None, {"data": b"y"})]
 
 
+# ---- a class method target ------------------------------------------------------------------------------------
+
+
+class _Encoder:
+    @classmethod
+    def encode(cls, data, *, kind=None):
+        return (cls, data, kind)
+
+
+def test_a_class_method_target_is_mounted_as_a_class_method_and_calls_with_its_class():
+    """A class method stays one after the wrap: the wrapped function was set on the class as a plain
+    attribute, so an instance call passed the instance to a method that takes the class (a
+    ``TypeError``), and a call through a subclass bound the class the wrap captured instead of the one
+    the call ran with."""
+    seen = []
+
+    def on_exit(self, arguments, result):
+        seen.append((self, arguments, result))
+
+    target = TraceTarget(_THIS_MODULE, "encode", "_Encoder", on_exit=on_exit)
+    original = _Encoder.__dict__["encode"]
+    try:
+        assert _wrap_target(target) is True
+        assert isinstance(inspect.getattr_static(_Encoder, "encode"), classmethod)  # still a class method
+        assert _Encoder.encode(b"x", kind=int) == (_Encoder, b"x", int)  # the class call
+        assert _Encoder().encode(b"y") == (_Encoder, b"y", None)  # the instance call
+    finally:
+        _Encoder.encode = original
+
+    assert seen == [
+        (_Encoder, {"cls": _Encoder, "data": b"x", "kind": int}, (_Encoder, b"x", int)),
+        (_Encoder, {"cls": _Encoder, "data": b"y"}, (_Encoder, b"y", None)),
+    ]
+
+
+def test_a_class_method_target_calls_a_subclass_with_the_subclass():
+    """The class of a call through a subclass is the subclass: the wrap must not capture the class it
+    found at the mount and hand that one to the function."""
+    seen = []
+
+    def on_exit(self, arguments, result):
+        seen.append((self, arguments, result))
+
+    class _Sub(_Encoder):
+        pass
+
+    target = TraceTarget(_THIS_MODULE, "encode", "_Encoder", on_exit=on_exit)
+    original = _Encoder.__dict__["encode"]
+    try:
+        assert _wrap_target(target) is True
+        assert _Sub.encode(b"z") == (_Sub, b"z", None)
+        assert _Sub().encode(b"w", kind=float) == (_Sub, b"w", float)
+    finally:
+        _Encoder.encode = original
+
+    assert seen == [
+        (_Sub, {"cls": _Sub, "data": b"z"}, (_Sub, b"z", None)),
+        (_Sub, {"cls": _Sub, "data": b"w", "kind": float}, (_Sub, b"w", float)),
+    ]
+
+
+def test_a_class_method_target_that_was_wrapped_once_is_not_wrapped_again():
+    target = TraceTarget(_THIS_MODULE, "encode", "_Encoder", on_enter=lambda self, arguments: None)
+    original = _Encoder.__dict__["encode"]
+    try:
+        assert _wrap_target(target) is True
+        mounted = inspect.getattr_static(_Encoder, "encode")
+        assert _wrap_target(target) is True  # the mark on the function under the class method
+
+        assert inspect.getattr_static(_Encoder, "encode") is mounted  # nothing was wrapped around it again
+    finally:
+        _Encoder.encode = original
+
+
 # ---- the Scheduler target lands on the upstream base class ---------------------------------------------------
 
 
@@ -443,6 +517,61 @@ def test_the_writer_closes_the_files_when_it_stops_on_its_own(trace_dir, monkeyp
         assert writer._files == {}
         writer.close()  # nothing is left to close, and nothing waits
         assert all(file.closed for files in closed for file in files.values())
+
+
+# ---- the writer of another process (the rework of issue #42) --------------------------------------------------
+
+
+def test_the_writer_of_another_process_neither_writes_nor_flushes(trace_dir):
+    """A process forked from the one that made the writer inherits the object, not the thread: its lines
+    went into a queue nobody in that process reads. ``write`` and ``flush`` of such an object must return
+    without touching the queue (a forked process makes a writer of its own when it records)."""
+    with patch.object(TraceWriter, "_run", lambda self: None):
+        writer = TraceWriter(str(trace_dir))
+    writer._pid = os.getpid() - 1  # the forked child: the writer belongs to the parent
+
+    writer.write("a line of the forked process")
+    writer.flush()
+
+    assert writer._queue.empty()
+    assert writer.dropped_lines == 0
+
+
+def test_flush_trace_makes_no_writer_of_a_process_that_was_forked(trace_dir, monkeypatch):
+    """``flush_trace`` of a forked process must not make a writer of its own (with a thread of that
+    process) just to flush an empty queue: the records of the child make the writer when they are
+    written."""
+    with patch.object(TraceWriter, "_run", lambda self: None):
+        writer = TraceWriter(str(trace_dir))
+    monkeypatch.setattr(trace_utils, "_writer", writer)
+    writer._pid = os.getpid() - 1  # the forked child: the writer belongs to the parent
+
+    trace.flush_trace()
+
+    assert trace_utils._writer is writer  # nothing was made for the flush
+
+
+def test_a_flush_that_misses_the_writer_of_a_close_does_not_wait_the_whole_timeout(trace_dir, monkeypatch):
+    """A close that finished between the check and the marker of a concurrent flush leaves nobody to
+    set that marker: the flush waited the whole close timeout on it. The flush sees the finished close
+    after queueing the marker and returns then."""
+    writer = trace_utils._get_writer()
+    real_put = writer._queue.put
+
+    def put_after_the_close(item, *args, **kwargs):
+        if isinstance(item, threading.Event):
+            # The close of another thread finished between the flush's check and this put: the writer
+            # has stopped and the files are closed by then.
+            writer.close()
+        return real_put(item, *args, **kwargs)
+
+    monkeypatch.setattr(writer._queue, "put", put_after_the_close)
+
+    started = time.monotonic()
+    writer.flush()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < _CLOSE_TIMEOUT_S / 2
 
 
 # ---- the profile line ----------------------------------------------------------------------------------------

@@ -150,9 +150,16 @@ class StepStageEventRing:
         return step
 
     def discard(self, step: _StepEvents | None) -> None:
-        """Give up on ``step`` without reading its stages."""
+        """Give up on ``step`` without reading its stages.
+
+        The step belongs to an interval nothing else of is part of: the draft of the step before, still
+        running, is given up with it, and every boundary of the step is returned, the events that
+        completed now and the ones still recording when the pool has room for them later.
+        """
         if step is not None:
-            self._recycle(step)
+            self._drop_pending_draft()
+            for boundary in range(NUM_BOUNDARIES):
+                self._release(step, boundary)
 
     def read(self, step: _StepEvents | None) -> StepUs:
         """Read the five stages of ``step`` without waiting; a later ``read`` of it sees events that completed."""
@@ -235,14 +242,16 @@ class StepStageEventRing:
 
     def _release(self, step: _StepEvents, boundary: int) -> None:
         # Each boundary of a step is returned once, however often the step is read or discarded: an event
-        # returned twice would be handed to two steps, which would record it over each other.
+        # returned twice would be handed to two steps, which would record it over each other. A boundary
+        # whose event is still recording is not returned yet: it stays with the step, and a later read of
+        # it (``get_output`` waited for the step by then) returns the event instead of losing it.
         if (step.released >> boundary) & 1:
             return
-        step.released |= 1 << boundary
-        # An event the step did not record carries nothing for it; a recorded one is free once it completed.
         free = self._free_events[boundary]
-        if len(free) < self._num_event_sets and (not (step.marks >> boundary) & 1 or step.events[boundary].query()):
-            free.append(step.events[boundary])
+        if not (step.marks >> boundary) & 1 or step.events[boundary].query():
+            step.released |= 1 << boundary
+            if len(free) < self._num_event_sets:
+                free.append(step.events[boundary])
 
     def _elapsed_us(self, step: _StepEvents, start: int, end: int) -> int | None:
         if not ((step.marks >> start) & 1 and (step.marks >> end) & 1):
@@ -442,6 +451,8 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
 
     ``GPUModelRunner.sample`` asks the model state for the sample logits and calls the sampler afterwards.
     The bound method is wrapped once per object; without this boundary lm_head and sampling stay ``None``.
+    A model state whose hook cannot be replaced is marked as tried on its first failure: ``sample`` binds
+    on every step, and the hot path of a step must not run the failing binding again.
     """
     if getattr(model_state, "_ascend_step_timing_bound", False):
         return
@@ -457,6 +468,10 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
         model_state.compute_sample_logits = compute_sample_logits
         model_state._ascend_step_timing_bound = True
     except Exception as exc:
+        # The state is marked as tried even when the binding failed, when it accepts the mark: a model
+        # state that refuses every attribute cannot be marked and is tried (and reported) again.
+        with contextlib.suppress(Exception):
+            model_state._ascend_step_timing_bound = True
         logger.warning_once(
             "Ascend step stage timing cannot time every stage (logits_boundary: %s: %s); the affected stages stay "
             "untimed.",

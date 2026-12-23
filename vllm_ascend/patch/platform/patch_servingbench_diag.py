@@ -151,8 +151,12 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
 
 
 def _drop_pending(request: Any) -> None:
-    """Forget the hash, lookup and alloc durations timed for ``request`` so far: they belong to no step."""
-    with contextlib.suppress(AttributeError):
+    """Forget the hash, lookup and alloc durations timed for ``request`` so far: they belong to no step.
+
+    The cleanup runs in the failure path of ``schedule()``: a request that refuses the deletion (or
+    fails in any other way) is left alone quietly, never instead of the scheduler's own error.
+    """
+    with contextlib.suppress(Exception):
         del request._ascend_sched_pending
 
 
@@ -375,17 +379,19 @@ def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
 
 def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
     # Pops the carrier of every output first, then keeps on the ``RequestState`` what the finished request needs.
-    outputs = _arg(args, kwargs, 0, "engine_core_outputs")
+    # The outputs are read twice: they are materialized here, because a caller may pass a one-shot
+    # iterator whose second pass would see nothing.
+    outputs = list(_arg(args, kwargs, 0, "engine_core_outputs"))
     # Pass one: strip the carrier of every output, whatever else goes wrong below. The carrier is the engine's
     # own; it must never leave with an output, whether or not its request state can be read.
     carriers: dict[int, Any] = {}
     for index, output in enumerate(outputs):
         try:
             params = output.kv_transfer_params
-            if isinstance(params, dict):
-                carriers[index] = params.pop(_DIAG_KEY, None)
+            if isinstance(params, dict) and _DIAG_KEY in params:
+                carriers[index] = params.pop(_DIAG_KEY)
                 if not params:
-                    output.kv_transfer_params = None
+                    output.kv_transfer_params = None  # it held the carrier and nothing else
         except Exception as exc:
             _report("OutputProcessor.process_outputs", exc)
     # Pass two: the request state of each output, by the carrier that was stripped from it.

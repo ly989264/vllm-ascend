@@ -453,13 +453,19 @@ for _pkg, _path in _vllm_ascend_package_paths.items():
     if _pkg not in sys.modules:
         sys.modules[_pkg] = _make_pkg(_pkg, _path)
 
-_attention_pkg = _make_pkg("vllm_ascend.attention")
-sys.modules["vllm_ascend.attention"] = _attention_pkg
+# The stand-in of the attention package keeps the real package path, and a real one that is in place
+# already (a test of another module imported it) stays: the submodules of it (``sfa_kv_offload`` among
+# them) must stay importable, or a later test that patches one of them breaks with the stand-in in place.
+if "vllm_ascend.attention" not in sys.modules:
+    sys.modules["vllm_ascend.attention"] = _make_pkg(
+        "vllm_ascend.attention", os.path.join(_vllm_ascend_real_path, "attention")
+    )
 _cache_layout = types.ModuleType("vllm_ascend.attention.cache_layout")
 _cache_layout.stable_model_fingerprint = (  # type: ignore[attr-defined]
     lambda payload: str(payload)
 )
 sys.modules["vllm_ascend.attention.cache_layout"] = _cache_layout
+sys.modules["vllm_ascend.attention"].cache_layout = _cache_layout
 
 _distributed_utils = types.ModuleType("vllm_ascend.distributed.utils")
 _distributed_utils.all_gather_async = MagicMock()  # type: ignore[attr-defined]

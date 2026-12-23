@@ -82,8 +82,13 @@ class TraceWriter:
         return os.getpid() == self._pid
 
     def write(self, line: str) -> None:
-        """Queue one line; returns without waiting for the disk."""
-        if self.stopped is not None or self.closed:
+        """Queue one line; returns without waiting for the disk.
+
+        A process forked from the one that made the writer inherits the object, not the thread: it
+        writes nothing with it (its lines would sit in a queue nobody in that process reads; the forked
+        process makes a writer of its own in ``_get_writer`` when it records).
+        """
+        if self.stopped is not None or self.closed or not self.in_this_process:
             return
         try:
             self._queue.put((threading.get_ident(), line), block=False)
@@ -95,16 +100,21 @@ class TraceWriter:
     def flush(self) -> None:
         """Block until every line queued before the call reached its file.
 
-        Returns at once when the writer stopped, when the writer was closed, or when the queue is full
-        (the flush marker would wait behind every line the writer still has to write, and lines are being
-        dropped anyway).
+        Returns at once when the writer stopped, when the writer was closed, when this is not the
+        process that made it, or when the queue is full (the flush marker would wait behind every line
+        the writer still has to write, and lines are being dropped anyway). A close that starts after
+        the marker was queued is seen by the check behind it: its writer takes the marker before it
+        stops, and one that already finished leaves nobody to set the marker, so the flush returns then
+        instead of waiting the close timeout on it.
         """
-        if self.stopped is not None or self.closed:
+        if self.stopped is not None or self.closed or not self.in_this_process:
             return
         done = threading.Event()
         try:
             self._queue.put(done, block=False)
         except queue.Full:
+            return
+        if self.closed:
             return
         done.wait(timeout=_CLOSE_TIMEOUT_S)
 
@@ -209,9 +219,13 @@ def _get_writer() -> TraceWriter:
 
 
 def flush_trace() -> None:
-    """Wait until every record written so far reached its file."""
-    if _writer is not None:
-        _get_writer().flush()
+    """Wait until every record written so far reached its file.
+
+    A process forked from the one that wrote them has no records of its own: it must not make a writer
+    (with a thread of that process) just to flush an empty queue.
+    """
+    if _writer is not None and _writer.in_this_process:
+        _writer.flush()
 
 
 def _log_line(message: str) -> None:

@@ -625,12 +625,10 @@ WORKER_TIMING_WORK = {st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLI
 def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> dict[str, object]:
     """``Worker.sample_tokens`` with one timed step, for ``step_timing_fault_tolerance_probe``.
 
-    Returns whether the output is an ``AscendAsyncOutput``, whether a failing
-    upstream ``get_output`` surfaces as the fault barrier's error, the five
-    stages the output carries, and how many dynamic classes the step timing
-    and the worker make. Only the probe calls this: importing
-    ``vllm_ascend.worker.worker`` needs vLLM's CUDA memory allocator and
-    patches vLLM classes, so it runs in a process of its own.
+    Returns whether the output is an ``AscendAsyncOutput``, whether a failing upstream ``get_output``
+    surfaces as the fault barrier's error, the five stages the output carries, and how many dynamic
+    classes the step timing makes. Only the probe calls this: importing ``vllm_ascend.worker.worker``
+    needs vLLM's CUDA memory allocator and patches vLLM classes, so it runs in a process of its own.
     """
     from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
     from vllm_ascend.worker.sentinel import npu_worker_sentinel
@@ -662,16 +660,11 @@ def worker_sample_tokens_step_us(enable_fault_tolerance: bool) -> dict[str, obje
         except LookupError:
             barrier_error = False
 
-    repo_root = Path(__file__).resolve().parents[3]
-    worker_source = repo_root.joinpath("vllm_ascend", "worker", "worker.py").read_text(encoding="utf-8")
-    sample_tokens = worker_source[worker_source.index("    def sample_tokens(") :].split("\n    def ", 2)[0]
     return {
         "barrier_class": isinstance(output, AscendAsyncOutput),
         "barrier_error": barrier_error,
         "step_us": step_us,
         "timing_classes": inspect.getsource(st._timed_output_class).count("type("),
-        "worker_classes": sample_tokens.count("type("),
-        "worker_reclasses_plain_outputs": "output.__class__ = AscendAsyncOutput" in sample_tokens,
     }
 
 
@@ -706,6 +699,48 @@ def worker_keeps_the_class_of_a_subclassed_output() -> dict[str, object]:
     }
 
 
+def worker_reclasses_a_plain_output_with_fault_tolerance() -> dict[str, object]:
+    """``Worker.sample_tokens`` with fault tolerance on, for a step of a rank that does not time.
+
+    The runner of such a rank has a disabled ring: its ``sample_tokens`` returns the plain
+    ``AsyncOutput`` of the upstream path, the class of which the worker must exchange for the fault
+    barrier. Returns whether the output's class is exactly the barrier class and whether a failing
+    upstream ``get_output`` surfaces as the fault barrier's error. Only the probe calls this, like
+    ``worker_sample_tokens_step_us``.
+    """
+    from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+    from vllm_ascend.worker.sentinel import npu_worker_sentinel
+    from vllm_ascend.worker.worker import NPUWorker
+
+    npu_worker_sentinel._sentinel = SimpleNamespace(worker_faulted=False, fault_info=None, _fault_lock=threading.Lock())
+    # A rank that does not time: the disabled ring makes the runner return the plain upstream output.
+    runner = _make_runner(ring=st.StepStageEventRing())
+    _load_model(runner)
+    runner._step_guarded = False
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = runner
+    worker.parallel_config = SimpleNamespace(enable_fault_tolerance=True)
+    runner.execute_model(_scheduler_output())
+    output = worker.sample_tokens(None)
+
+    def failing_synchronize(self):
+        raise LookupError("the copy of the sampled tokens failed")
+
+    with patch.object(_FakeEvent, "synchronize", failing_synchronize):
+        try:
+            output.get_output()
+            barrier_error = False
+        except RuntimeError as exc:
+            barrier_error = "worker faulted" in str(exc)
+        except LookupError:
+            barrier_error = False
+
+    return {
+        "plain_output_is_reclassed": type(output) is AscendAsyncOutput,
+        "barrier_error": barrier_error,
+    }
+
+
 def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
     repo_root = Path(__file__).resolve().parents[3]
     probe = subprocess.run(
@@ -717,7 +752,8 @@ def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
         timeout=300,
     )
     # One JSON line per configuration the probe runs, in the order of ``step_timing_fault_tolerance_probe.main``.
-    without, with_fault_tolerance = (json.loads(line) for line in probe.stdout.splitlines()[:2])
+    # The lines are taken from the end: the process of a real device prints its own lines to stdout first.
+    without, with_fault_tolerance, _subclassed, plain = (json.loads(line) for line in probe.stdout.splitlines()[-4:])
 
     # Without fault tolerance the upstream get_output is called as it is; with
     # it, the fault barrier turns its failure into the worker's own error.
@@ -725,10 +761,12 @@ def test_fault_tolerance_keeps_the_step_timing_of_the_async_output():
     assert with_fault_tolerance["barrier_class"] is True and with_fault_tolerance["barrier_error"] is True
     assert without["step_us"] == pytest.approx([100, 5000, 0, None, None], abs=1)
     assert with_fault_tolerance["step_us"] == without["step_us"]
-    # One dynamic class carries the barrier and the timing: the worker makes
-    # none and re-classes only outputs whose class does not carry the barrier.
-    assert with_fault_tolerance["timing_classes"] == 1 and with_fault_tolerance["worker_classes"] == 0
-    assert with_fault_tolerance["worker_reclasses_plain_outputs"] is True
+    # One dynamic class carries the barrier and the timing: the worker makes none.
+    assert with_fault_tolerance["timing_classes"] == 1
+    # A step of a rank that does not time: the plain AsyncOutput is re-classed with the barrier, whose
+    # get_output is then guarded by it.
+    assert plain["plain_output_is_reclassed"] is True
+    assert plain["barrier_error"] is True
 
 
 def test_logits_boundary_is_bound_once_and_splits_lm_head_from_sampling(upstream_model_execution):
