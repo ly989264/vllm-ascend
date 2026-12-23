@@ -11,6 +11,8 @@ synchronous pool lookups ``[lookup_ms, lookups, longest_lookup_ms]``; one of ``_
 step of the worker ``[load_ms, requests]``.
 """
 
+import contextlib
+import copy
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -116,7 +118,7 @@ def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str,
 def summarize_batch_stats(key: str, stats: dict[str, Any] | None) -> dict[str, Any]:
     """The figures a consumer reads for ``key``: those of every observation and the percentiles of the kept samples."""
     if stats and _SAMPLES not in stats:
-        return stats  # a summary that reached the logger process
+        return dict(stats)  # a summary that reached the logger process: a copy, the consumer keeps it
     figures = dict(stats or new_batch_stats(key))
     samples = figures.pop(_SAMPLES)
     summary = {name: value if isinstance(value, int) else round(float(value), 3) for name, value in figures.items()}
@@ -220,10 +222,15 @@ class AscendBatchStats:
 
         A batch key without an observation is left out: its raw figures (with the empty sample list) are
         the business of the process that recorded them and do not travel. The payload is one moment of
-        the object: it is taken under the lock, so no figure of it belongs to two.
+        the object: it is taken under the lock, so no figure of it belongs to two, and every mutable
+        value of it is a copy, so no series of the object is shared with a consumer or a recording
+        thread.
         """
         with self.batch_lock:
             data = dict(self.data)
+            for key, value in data.items():
+                if key not in ASCEND_BATCH_STATS_KEYS:
+                    data[key] = copy.deepcopy(value)
             for key in ASCEND_BATCH_STATS_KEYS:
                 stats = data.pop(key, None)
                 if batch_observed(key, stats):
@@ -234,13 +241,18 @@ class AscendBatchStats:
         """Add the batch observations of ``other`` to these stats; returns ``self``.
 
         A key only ``other`` carries is added, one only these stats carry stays as it is; a key neither
-        side observed stays out of ``data`` (the merge of two empty sides is nothing, not ``None``). Both
-        objects are locked for the merge, and in one order: a recording that runs against it is counted,
-        and two merges that run against each other (each one merging the other) cannot deadlock. An
-        object merged into itself takes its lock once.
+        side observed stays out of ``data`` (the merge of two empty sides is nothing, not ``None``). An
+        ``other`` without this mixin (the plain upstream stats the logger aggregates) carries no
+        ``batch_lock`` and is merged under the lock of this object alone. Both objects are locked for
+        the merge, and in one order: a recording that runs against it is counted, and two merges that
+        run against each other (each one merging the other) cannot deadlock. An object merged into
+        itself takes its lock once.
         """
-        first, second = self.batch_lock, other.batch_lock
-        if id(second) < id(first):
+        first = self.batch_lock
+        second = getattr(other, "batch_lock", None)
+        if second is None or second is first:
+            second = contextlib.nullcontext()  # no second object to lock: the one lock is taken once
+        elif id(second) < id(first):
             first, second = second, first
         with first, second:
             for key in ASCEND_BATCH_STATS_KEYS:

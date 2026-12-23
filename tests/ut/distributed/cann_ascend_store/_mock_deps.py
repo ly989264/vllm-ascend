@@ -460,20 +460,21 @@ if "vllm_ascend.attention" not in sys.modules:
     sys.modules["vllm_ascend.attention"] = _make_pkg(
         "vllm_ascend.attention", os.path.join(_vllm_ascend_real_path, "attention")
     )
-_cache_layout = types.ModuleType("vllm_ascend.attention.cache_layout")
-_cache_layout.stable_model_fingerprint = (  # type: ignore[attr-defined]
-    lambda payload: str(payload)
-)
-sys.modules["vllm_ascend.attention.cache_layout"] = _cache_layout
-sys.modules["vllm_ascend.attention"].cache_layout = _cache_layout
+if _MOCK_VLLM_DEPS and "vllm_ascend.attention.cache_layout" not in sys.modules:
+    # Only a build without vLLM needs the stand-in of ``cache_layout``; overwriting the real module of
+    # the same name (vLLM installed, the real package imported by an earlier test of this process) left
+    # the stand-in in place for every test collected after this helper.
+    _cache_layout = types.ModuleType("vllm_ascend.attention.cache_layout")
+    _cache_layout.stable_model_fingerprint = (  # type: ignore[attr-defined]
+        lambda payload: str(payload)
+    )
+    sys.modules["vllm_ascend.attention.cache_layout"] = _cache_layout
+    sys.modules["vllm_ascend.attention"].cache_layout = _cache_layout
 
 _distributed_utils = types.ModuleType("vllm_ascend.distributed.utils")
 _distributed_utils.all_gather_async = MagicMock()  # type: ignore[attr-defined]
 sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 
-_kv_transfer_init = _make_pkg("vllm_ascend.distributed.kv_transfer")
-_kv_transfer_init.register_connector = MagicMock()  # type: ignore[attr-defined]
-sys.modules["vllm_ascend.distributed.kv_transfer"] = _kv_transfer_init
 _workspace_fence = types.ModuleType("vllm_ascend.distributed.kv_transfer.layer_workspace_fence")
 
 

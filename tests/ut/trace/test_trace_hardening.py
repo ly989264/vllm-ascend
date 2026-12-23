@@ -14,6 +14,11 @@ Every test here failed on ``build/servingbench-diag`` @ f3473b508d and passes wi
 * the ``profile:`` line reads the free block count once, so its end count and its difference agree;
 * a ``Scheduler`` target is wrapped on the upstream base class the name's ``__mro__`` leads to, not on the
   subclass ``patch_balance_schedule`` left in the module (``AsyncScheduler`` inherited nothing).
+
+Guards the second rework of the same review:
+
+* ``flush_trace`` calls the writer it checked: a writer dropped from the module between the check and
+  the call no longer turns the flush into an error of ``None``.
 """
 
 import asyncio
@@ -549,6 +554,29 @@ def test_flush_trace_makes_no_writer_of_a_process_that_was_forked(trace_dir, mon
     trace.flush_trace()
 
     assert trace_utils._writer is writer  # nothing was made for the flush
+
+
+def test_flush_trace_calls_the_writer_it_checked(trace_dir, monkeypatch):
+    """``flush_trace`` read the writer it had checked once more for the call: a writer dropped from the
+    module between the two reads (the fork detection of ``_get_writer`` drops one not of this process)
+    turned the call into an ``AttributeError`` of ``None``. The writer of the check is the writer of the
+    call."""
+    flushed = []
+
+    class _Vanishing:
+        @property
+        def in_this_process(self):
+            monkeypatch.setattr(trace_utils, "_writer", None)  # dropped between the check and the call
+            return True
+
+        def flush(self):
+            flushed.append(True)
+
+    monkeypatch.setattr(trace_utils, "_writer", _Vanishing())
+
+    trace.flush_trace()
+
+    assert flushed == [True]
 
 
 def test_a_flush_that_misses_the_writer_of_a_close_does_not_wait_the_whole_timeout(trace_dir, monkeypatch):

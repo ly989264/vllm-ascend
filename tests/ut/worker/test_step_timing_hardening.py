@@ -230,6 +230,39 @@ def test_a_model_state_that_cannot_be_bound_is_marked_and_not_bound_again_every_
     assert len(warnings) == 1
 
 
+def test_a_slotted_model_state_is_bound_once_whatever_it_cannot_remember():
+    """``sample()`` binds the boundary on every step. A state that takes the hook but no other attribute
+    (``__slots__`` without the mark's) could not be marked as bound: every step wrapped the wrapped hook
+    again, and the wraps stacked deeper with every step until the stack overflowed."""
+    import vllm.logger as logger_module
+
+    class _Slotted:
+        __slots__ = ("compute_sample_logits",)
+
+        def __init__(self):
+            self.compute_sample_logits = self._compute
+
+        def _compute(self, hidden_states):
+            return hidden_states
+
+    state = _Slotted()
+    ring = _ring()
+    logger_module._print_warning_once.cache_clear()
+    try:
+        st.bind_logits_boundary(state, ring)  # the first step
+        first_bound = state.compute_sample_logits
+
+        for _ in range(20):  # every step after it
+            st.bind_logits_boundary(state, ring)
+            assert state.compute_sample_logits is first_bound  # no second wrap on the first
+    finally:
+        logger_module._print_warning_once.cache_clear()
+
+    with pytest.raises(AttributeError):
+        state._ascend_step_timing_bound = True  # the state cannot hold the mark: only the hook does
+    assert first_bound._ascend_step_timing_bound is True
+
+
 # ---- the event pool ------------------------------------------------------------------------------------------
 
 
@@ -506,7 +539,7 @@ def test_an_output_that_refuses_the_step_field_trips_the_ring_and_returns_its_re
 def test_the_worker_leaves_the_class_of_a_subclassed_output_alone():
     """``Worker.sample_tokens`` re-classes a plain ``AsyncOutput`` with the fault barrier. An output whose class
     was already given a ``get_output`` of its own (the class the step timing makes) keeps that class: on the
-    the baseline the worker overwrote it and the step's events were never read."""
+    baseline the worker overwrote it and the step's events were never read."""
     repo_root = Path(__file__).resolve().parents[3]
     probe = subprocess.run(
         [sys.executable, "-m", "tests.ut.worker.step_timing_fault_tolerance_probe"],

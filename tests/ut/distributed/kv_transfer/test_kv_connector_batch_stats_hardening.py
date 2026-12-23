@@ -24,12 +24,21 @@ Guards the rework of the same review:
   carries no figure of two;
 * two merges that run against each other take the two locks in one order;
 * a deep copy locks and counts on its own.
+
+Guards the second rework of the same review:
+
+* a merge takes an ``other`` without the lock of the batch statistics (the plain upstream
+  ``KVConnectorStats`` the logger aggregates) under the lock of this object alone, and an object
+  merged into itself takes its lock once, not twice;
+* the payload shares no mutable value with the object, and the payload of an already summarized key
+  is a copy of it.
 """
 
 import copy
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -483,3 +492,110 @@ def test_a_deep_copy_locks_and_counts_on_its_own():
 
     assert duplicate.to_dict()[SLOW]["count"] == 2 and duplicate.to_dict()[SLOW]["buckets"] == 2
     assert stats.to_dict()[SLOW]["count"] == 2 and stats.to_dict()[SLOW]["buckets"] == 2
+
+
+# ---- an other without the lock, and a payload without a shared value (the second rework of issue #42) ------
+
+
+def test_a_merge_takes_an_other_without_the_lock_of_the_batch_statistics():
+    """The logger aggregates the stat objects of the connectors into each other, and an ``other`` without
+    this mixin (the plain upstream ``KVConnectorStats``) has no ``batch_lock``. The merge read it directly
+    and raised on the missing attribute; it now merges under the lock of this object alone."""
+    stats = AscendStoreKVConnectorStats()
+    raw = new_batch_stats(LOOKUP)
+    batch.record_sample(LOOKUP, raw, (10.0, 2, 10.0))
+    other = KVConnectorStats(data={LOOKUP: raw})
+    assert not hasattr(other, "batch_lock")
+
+    stats.merge_ascend_batch_stats(other)
+
+    assert stats.to_dict()[LOOKUP] == {
+        "count": 1,
+        "total_ms": 10.0,
+        "max_ms": 10.0,
+        "lookups": 2,
+        "lookup_max_ms": 10.0,
+        "p90_ms": 10.0,
+    }
+
+
+def test_the_aggregate_of_a_connector_takes_a_plain_upstream_stats():
+    """The production path of the same rule: ``aggregate`` of a stat class with this mixin receives the
+    stat objects of the logger process, plain ones among them (the class of a connector without the
+    batch statistics), and calls the merge at its end."""
+
+    @dataclass
+    class _PlainStats(KVConnectorStats):
+        """The stats class of another connector: no batch keys, no ``batch_lock`` of the mixin."""
+
+        def is_empty(self) -> bool:
+            return not self.data
+
+        def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
+            return self
+
+        def reduce(self) -> dict[str, int | float]:
+            return {}
+
+    stats = MooncakeKVConnectorStats()
+    plain = _PlainStats(data={"transfer_duration": [0.5]})
+    assert not hasattr(plain, "batch_lock")
+
+    stats.aggregate(plain)
+
+    assert stats.to_dict()["transfer_duration"] == [0.5]
+
+
+def test_merging_a_stat_object_into_itself_takes_its_lock_once_only():
+    """``with first, second:`` entered the one lock of the object twice, and only the reentrancy of the
+    ``RLock`` kept it from a self-deadlock. A counting lock counts the enters: one merge, one enter."""
+    stats = MooncakeKVConnectorStats()
+    stats.record_bucket_transfer(150.0, MIB, failed=False)
+
+    class _CountingLock:
+        def __init__(self):
+            self._lock = threading.RLock()
+            self.enters = 0
+
+        def __enter__(self):
+            self.enters += 1
+            self._lock.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._lock.__exit__(*exc)
+
+    lock = _CountingLock()
+    stats.__dict__["_ascend_batch_lock"] = lock
+
+    assert stats.merge_ascend_batch_stats(stats) is stats
+
+    assert lock.enters == 1
+
+
+def test_the_payload_shares_no_mutable_value_with_the_object():
+    """The payload of one moment handed out the mutable values of the object themselves: a caller that
+    kept a list of it and a recording that ran after the lock was released wrote into the same list."""
+    stats = MooncakeKVConnectorStats()
+    stats.record_bucket_transfer(150.0, MIB, failed=False)
+    stats.data["transfer_duration"] = [0.5]
+
+    payload = stats.to_dict()
+
+    assert payload["transfer_duration"] == [0.5]
+    assert payload["transfer_duration"] is not stats.data["transfer_duration"]
+    payload["transfer_duration"].append(0.6)
+    assert stats.data["transfer_duration"] == [0.5]
+
+
+def test_the_payload_of_an_already_summarized_key_is_a_copy():
+    """A batch key that already holds a summary (one that reached the logger process) was handed out as
+    the dict of the object itself: a caller that wrote into it wrote into the object."""
+    stats = MooncakeKVConnectorStats()
+    stats.data[LOOKUP] = {"count": 1, "total_ms": 10.0, "max_ms": 10.0, "lookups": 2, "lookup_max_ms": 10.0}
+
+    payload = stats.to_dict()
+
+    assert payload[LOOKUP] is not stats.data[LOOKUP]
+    payload[LOOKUP]["count"] = 9
+    assert stats.data[LOOKUP]["count"] == 1

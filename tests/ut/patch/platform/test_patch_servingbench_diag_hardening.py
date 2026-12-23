@@ -36,6 +36,12 @@ Guards the rework of the same review:
 * the cleanup of a ``schedule()`` that raised drops a pending segment of a request that refuses the
   deletion quietly.
 
+Guards the second rework of the same review:
+
+* the wrap of ``process_outputs`` hands the original call the outputs it materialized itself: a one-shot
+  iterator is read once for the diagnostics and once by the original, which still sees every output of
+  it (no request finished and no output reached its queue when the original got the spent iterator).
+
 The scheduler, processor and renderer stand-ins are those of ``test_patch_servingbench_diag``.
 """
 
@@ -50,6 +56,7 @@ import vllm.logger as logger_module
 from vllm.renderers.params import TokenizeParams
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.metrics.stats import IterationStats
 
 import vllm_ascend.patch.platform.patch_servingbench_diag as diag
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
@@ -269,21 +276,26 @@ def test_a_schedule_call_that_raises_leaves_no_timed_segment_for_the_next_call(m
 # ---- the outputs of one batch (the rework of issue #42) -------------------------------------------------------
 
 
-def test_the_carrier_is_stripped_from_a_one_shot_iterator_of_outputs():
-    """The wrap reads the ``engine_core_outputs`` of the call twice: once to strip every carrier, once to
-    keep what the finished request needs. A caller that passes a one-shot iterator left the second pass
-    with nothing: the carrier was stripped, but no request state kept its diagnostics."""
+def test_the_carrier_is_stripped_and_the_original_sees_a_one_shot_iterator_of_outputs():
+    """The wrap reads the ``engine_core_outputs`` of the call once, and the original ``process_outputs``
+    reads them again. A caller that passed a one-shot iterator lost the outputs twice over: the wrap's
+    second pass saw nothing, and the original received the iterator the wrap had already run down — no
+    request finished and no output reached its queue."""
     processor = OutputProcessor(None, collect_stats=True)
-    processor.add_request(_engine_request("id-25"), "prompt", queue=_queue("id-25"))
-    processor.add_request(_engine_request("id-26"), "prompt", queue=_queue("id-26"))
+    queue_first, queue_second = _queue("id-25"), _queue("id-26")
+    processor.add_request(_engine_request("id-25"), "prompt", queue=queue_first)
+    processor.add_request(_engine_request("id-26"), "prompt", queue=queue_second)
     first = _terminal_output("id-25", {"v": 1})
     second = _terminal_output("id-26", {"v": 2})
+    iteration_stats = IterationStats()
 
-    diag._unwrap(processor, (iter([first, second]), 100.0), {})
+    processor.process_outputs(iter([first, second]), 100.0, iteration_stats)
 
     assert first.kv_transfer_params is None and second.kv_transfer_params is None
-    assert processor.request_states["id-25"]._ascend_diag == {"v": 1}
-    assert processor.request_states["id-26"]._ascend_diag == {"v": 2}
+    # The original call saw both outputs: each request's output reached its queue, and both finished.
+    assert _collect(queue_first).kv_transfer_params is None
+    assert _collect(queue_second).kv_transfer_params is None
+    assert [entry["engine"] for entry in iteration_stats._ascend_finished.values()] == [{"v": 1}, {"v": 2}]
 
 
 def test_a_params_dict_without_the_carrier_is_not_emptied_to_none():

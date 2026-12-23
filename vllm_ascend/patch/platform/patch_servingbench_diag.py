@@ -419,6 +419,29 @@ def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
             _report("OutputProcessor.process_outputs", exc)
 
 
+def _wrap_process_outputs(original: Any) -> Any:
+    # The outputs of a batch are read twice, once by the diag pass below and once by the original call
+    # that follows: a caller may hand a one-shot iterator, so it is materialized here and the argument
+    # replaced for both. The wrap fails open like the others: the original still runs, with what it was
+    # given when anything here fails.
+    @functools.wraps(original)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            outputs = _arg(args, kwargs, 0, "engine_core_outputs")
+            if not isinstance(outputs, Sequence):
+                outputs = list(outputs)
+                if len(args) > 0:
+                    args = (outputs, *args[1:])
+                else:
+                    kwargs["engine_core_outputs"] = outputs
+            _unwrap(self, args, kwargs)
+        except Exception as exc:
+            _report(wrapper.__qualname__, exc)
+        return original(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _wrap_free_request(original: Any) -> Any:
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -470,7 +493,7 @@ MOUNTS = (
     ("F", _SCHEDULER, "update_from_output", functools.partial(_guarded, _accumulate_step)),
     ("G", _SCHEDULER, "_set_kv_fetch_stage", functools.partial(_guarded, _settle_kv_fetch, after=True)),
     ("H", _SCHEDULER, "_free_request", _wrap_free_request),
-    ("H", OutputProcessor, "process_outputs", functools.partial(_guarded, _unwrap)),
+    ("H", OutputProcessor, "process_outputs", _wrap_process_outputs),
 )
 
 

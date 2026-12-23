@@ -452,12 +452,16 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
     ``GPUModelRunner.sample`` asks the model state for the sample logits and calls the sampler afterwards.
     The bound method is wrapped once per object; without this boundary lm_head and sampling stay ``None``.
     A model state whose hook cannot be replaced is marked as tried on its first failure: ``sample`` binds
-    on every step, and the hot path of a step must not run the failing binding again.
+    on every step, and the hot path of a step must not run the failing binding again. A state that takes
+    the hook but no other attribute (a slotted one without the mark) keeps the mark on the wrapper itself,
+    which the next binding reads back instead of stacking another wrap on the first.
     """
     if getattr(model_state, "_ascend_step_timing_bound", False):
         return
     try:
         original = model_state.compute_sample_logits
+        if getattr(original, "_ascend_step_timing_bound", False):
+            return  # the state cannot hold the mark, but its hook is wrapped already
 
         @functools.wraps(original)
         def compute_sample_logits(hidden_states: Any) -> Any:
@@ -465,6 +469,7 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
             ring.mark(SAMPLING_START)
             return logits
 
+        compute_sample_logits._ascend_step_timing_bound = True  # the mark travels with the wrapper
         model_state.compute_sample_logits = compute_sample_logits
         model_state._ascend_step_timing_bound = True
     except Exception as exc:

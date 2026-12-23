@@ -224,8 +224,9 @@ def flush_trace() -> None:
     A process forked from the one that wrote them has no records of its own: it must not make a writer
     (with a thread of that process) just to flush an empty queue.
     """
-    if _writer is not None and _writer.in_this_process:
-        _writer.flush()
+    writer = _writer  # bound once: the writer of the check is the writer of the call
+    if writer is not None and writer.in_this_process:
+        writer.flush()
 
 
 def _log_line(message: str) -> None:
