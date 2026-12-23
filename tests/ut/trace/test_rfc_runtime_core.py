@@ -476,6 +476,35 @@ def test_a1_pending_lines_are_flushed_at_interpreter_exit(tmp_path):
     assert re.fullmatch(ACTION_LINE, line), line
 
 
+def test_a1_log_action_timestamp_reaches_the_asctime_prefix(trace_dir):
+    """A fallback record that stands for an earlier moment writes that moment into the
+    ``Timestamp:`` field AND into the line's asctime prefix (the prefix used to show the
+    moment the slow call returned)."""
+    utils.log_action("PD api server get request", "chatcmpl-job-00000001", timestamp=1_700_000_000.5)
+    _close_writers()
+
+    (line,) = _read_process_log(trace_dir).splitlines()
+
+    assert line.startswith(
+        f"{utils._format_asctime(1_700_000_000.5)} - <<<Action: PD api server get request; "
+        f"Timestamp:1700000000.5; RequestID:chatcmpl-job-00000001;"
+    )
+
+
+def test_a1_close_with_zero_timeout_still_stops_the_writer_thread(trace_dir):
+    """``close(timeout=0)`` delivers the sentinel without waiting: the writer thread stops
+    and the file descriptor is closed (it used to leave the thread blocked on the queue)."""
+    utils.log_action("one action", "chatcmpl-job-00000001")
+    writer = utils._WRITERS[str(trace_dir)]
+
+    writer.close(timeout=0.0)
+
+    writer._thread.join(timeout=5.0)
+    assert not writer._thread.is_alive()
+    assert writer.closed
+    assert "<<<Action: one action;" in _read_process_log(trace_dir)
+
+
 # --------------------------------------------------------------------------- A2: 表一 #14 exec breaker
 
 
@@ -925,6 +954,60 @@ def test_a3_operation_errors_never_break_a_generator():
     assert list(wrapped(3, 0.0)) == [0, 1, 2]
 
 
+def test_a3_finally_operation_runs_after_exit_on_success(probe):
+    """The finally operation runs on a normal return too, after the exit operation."""
+    params = {
+        "entry_operation": _record_call("entry"),
+        "exit_operation": _record_call("exit"),
+        "finally_operation": _record_call("finally"),
+    }
+    wrapped = prof_wrapper.marker_prof_wrapper(lambda value: value * 2, params)
+
+    assert wrapped(5) == 10
+    assert [event[0] for event in probe.events] == ["entry", "exit", "finally"]
+    assert probe.events[1][4] == 10  # the exit still sees the result
+
+
+def test_a3_finally_operation_runs_without_exit_when_the_body_raises(probe):
+    """An exception skips the exit operation but never the finally operation: a cleanup that
+    only ran after a normal return left guards set and requests remembered."""
+    params = {
+        "entry_operation": _record_call("entry"),
+        "exit_operation": _record_call("exit"),
+        "finally_operation": _record_call("finally"),
+    }
+
+    def failing():
+        raise _BodyFailure("body failed")
+
+    wrapped = prof_wrapper.marker_prof_wrapper(failing, params)
+
+    with pytest.raises(_BodyFailure):
+        wrapped()
+
+    assert [event[0] for event in probe.events] == ["entry", "finally"]
+
+
+def test_a3_coroutine_finally_operation_runs_when_the_body_raises(probe):
+    """A cancelled / failing coroutine also runs the finally operation; the exit operation
+    (which would see ``result=None``) is skipped."""
+    params = {
+        "entry_operation": _record_call("entry"),
+        "exit_operation": _record_call("exit"),
+        "finally_operation": _record_call("finally"),
+    }
+
+    async def failing():
+        raise _BodyFailure("stream body failed")
+
+    wrapped = prof_wrapper.marker_prof_wrapper(failing, params)
+
+    with pytest.raises(_BodyFailure):
+        asyncio.run(wrapped())
+
+    assert [event[0] for event in probe.events] == ["entry", "finally"]
+
+
 def test_a3_staticmethod_keeps_working_through_class_and_instance(target_module, probe):
     params = {"entry_operation": _record_call("entry"), "exit_operation": _record_call("exit")}
     wrapped = patcher._wrap_target(
@@ -1191,7 +1274,14 @@ def test_a5_action_line_role_can_be_split_on_its_last_underscore(trace_dir, monk
             ],
         ),
         ("log_raw", [("message", inspect.Parameter.empty)]),
-        ("safe_print", [("directory", inspect.Parameter.empty), ("message", inspect.Parameter.empty)]),
+        (
+            "safe_print",
+            [
+                ("directory", inspect.Parameter.empty),
+                ("message", inspect.Parameter.empty),
+                ("timestamp", None),
+            ],
+        ),
         ("get_ip", []),
         ("get_role", []),
         ("request_id_from_obj", [("obj", inspect.Parameter.empty), ("default", "unknown")]),

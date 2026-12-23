@@ -6,9 +6,9 @@
 
 """Wrappers that run the trace namelist operations around a function call.
 
-Every call of a wrapped function gets ONE namespace dict that is shared by its entry and its exit
-operation, so a variable assigned by the entry operation can be read by the exit operation of the
-same call. The namespace exposes exactly these names:
+Every call of a wrapped function gets ONE namespace dict that is shared by its entry and its
+exit operation, so a variable assigned by the entry operation can be read by the exit operation
+of the same call. The namespace exposes exactly these names:
 
 - ``self``: the instance or class bound to the call when the first parameter of the wrapped callable
   is named ``self`` or ``cls``, otherwise ``None``;
@@ -20,6 +20,12 @@ same call. The namespace exposes exactly these names:
 Operations are compiled once, when the function is wrapped. An operation that raises is logged once
 with its traceback and then disabled for the rest of the process, so a broken namelist expression
 neither floods the log nor breaks the wrapped function.
+
+The exit operation runs on a normal return only. The optional ``finally_operation`` runs in a
+``finally`` block instead: also when the wrapped function raised or was cancelled. It is meant
+for cleanup (releasing a re-entry guard, forgetting a remembered request) and must not read
+``result``; the exit operation keeps the result-driven work, so a cleanup that ran through the
+exit path could mistake an aborted call's ``result=None`` for a real observation.
 """
 
 import functools
@@ -65,6 +71,7 @@ class _TracePoint:
         function_name = getattr(original, "__name__", "")
         self.entry = _Operation(params.get("entry_operation"), f"{function_name}:entry")
         self.exit = _Operation(params.get("exit_operation"), f"{function_name}:exit")
+        self.finalizer = _Operation(params.get("finally_operation"), f"{function_name}:finally")
         self._self_parameter = _self_parameter_name(original)
         self._timed = timed
 
@@ -87,6 +94,10 @@ class _TracePoint:
         if start_time is not None:
             namespace["start_time"] = start_time
             namespace["end_time"] = time.time()
+
+    def cleanup(self, namespace: dict[str, Any]) -> None:
+        """Run the finally operation of this call: also when the body raised or was cancelled."""
+        self.finalizer.execute(namespace)
 
 
 def _self_parameter_name(func: Callable[..., Any]) -> str | None:
@@ -144,9 +155,15 @@ def _wrap_function(original_method: Callable[..., Any], trace_point: _TracePoint
         namespace = trace_point.namespace(args, kwargs)
         trace_point.entry.execute(namespace)
         start_time = trace_point.start()
-        result = original_method(*args, **kwargs)
-        trace_point.finish(namespace, result, start_time)
-        trace_point.exit.execute(namespace)
+        result = None
+        try:
+            result = original_method(*args, **kwargs)
+            trace_point.finish(namespace, result, start_time)
+            trace_point.exit.execute(namespace)
+        finally:
+            # also on an exception: an operation that only releases a guard must not be
+            # skipped because the wrapped call failed
+            trace_point.cleanup(namespace)
         return result
 
     return wrapper
@@ -158,9 +175,14 @@ def _wrap_coroutine(original_method: Callable[..., Any], trace_point: _TracePoin
         namespace = trace_point.namespace(args, kwargs)
         trace_point.entry.execute(namespace)
         start_time = trace_point.start()
-        result = await original_method(*args, **kwargs)
-        trace_point.finish(namespace, result, start_time)
-        trace_point.exit.execute(namespace)
+        result = None
+        try:
+            result = await original_method(*args, **kwargs)
+            trace_point.finish(namespace, result, start_time)
+            trace_point.exit.execute(namespace)
+        finally:
+            # also on a CancelledError or any other exception: the cleanup must not leak
+            trace_point.cleanup(namespace)
         return result
 
     return wrapper
@@ -182,6 +204,7 @@ def _wrap_generator(original_method: Callable[..., Any], trace_point: _TracePoin
         finally:
             trace_point.finish(namespace, result, start_time)
             trace_point.exit.execute(namespace)
+            trace_point.cleanup(namespace)
         return result  # re-raised to the consumer as ``StopIteration(result)``
 
     return wrapper
@@ -221,5 +244,6 @@ def _wrap_async_generator(original_method: Callable[..., Any], trace_point: _Tra
             finally:
                 trace_point.finish(namespace, result, start_time)
                 trace_point.exit.execute(namespace)
+                trace_point.cleanup(namespace)
 
     return wrapper

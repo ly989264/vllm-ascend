@@ -75,12 +75,15 @@ class _LogWriter:
     def dropped(self) -> int:
         return self._dropped
 
-    def write(self, message: str) -> None:
-        """Queue one line; when the queue is full the line is dropped instead of blocking."""
+    def write(self, message: str, timestamp: float | None = None) -> None:
+        """Queue one line; when the queue is full the line is dropped instead of blocking.
+
+        ``timestamp`` is the moment the line stands for; it becomes the line's asctime
+        prefix instead of the moment the line is queued."""
         if self._closed:
             return
         try:
-            self._queue.put_nowait((time.time(), message))
+            self._queue.put_nowait((time.time() if timestamp is None else timestamp, message))
         except queue.Full:
             with self._drop_lock:
                 self._dropped += 1
@@ -95,26 +98,31 @@ class _LogWriter:
     def close(self, timeout: float | None = None) -> None:
         """Flush the queue, close the file and stop the thread. Never raises.
 
-        A full queue must not keep the sentinel from reaching the writer thread: when the
-        queue stays full, one queued line is dropped to make room, so the file descriptor is
-        still closed and no second writer thread is started for the same file.
+        The sentinel is first put without waiting, so a ``timeout`` of zero still delivers
+        it; only a full queue enters the deadline loop below. A full queue must not keep
+        the sentinel from reaching the writer thread either: when the queue stays full, one
+        queued line is dropped to make room, so the file descriptor is still closed and no
+        second writer thread is started for the same file.
         """
         self._closed = True
         timeout = _CLOSE_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + timeout
         with suppress(Exception):
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    # every attempt gets a short slice, so a full queue still leaves time to
-                    # make room and try again before the deadline
-                    self._queue.put(None, timeout=min(0.1, remaining))
-                    break
-                except queue.Full:
-                    with suppress(Exception):
-                        self._queue.get_nowait()  # make room for the sentinel
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        # every attempt gets a short slice, so a full queue still leaves time to
+                        # make room and try again before the deadline
+                        self._queue.put(None, timeout=min(0.1, remaining))
+                        break
+                    except queue.Full:
+                        with suppress(Exception):
+                            self._queue.get_nowait()  # make room for the sentinel
         with suppress(Exception):
             self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
@@ -232,12 +240,15 @@ if hasattr(os, "register_at_fork"):
 atexit.register(close_trace_writers)
 
 
-def safe_print(directory: str, message: str) -> None:
-    """Append ``"<asctime> - <message>"`` to the process log file under ``directory``. Never raises."""
+def safe_print(directory: str, message: str, timestamp: float | None = None) -> None:
+    """Append ``"<asctime> - <message>"`` to the process log file under ``directory``.
+
+    ``timestamp`` is the moment the line stands for (the asctime prefix); the default is
+    the moment the line is written. Never raises."""
     with suppress(Exception):
         writer = _get_writer(directory)
         if writer is not None:
-            writer.write(message)
+            writer.write(message, timestamp=timestamp)
 
 
 def get_ip() -> str:
@@ -290,13 +301,15 @@ def log_action(action: str, request_id: Any, role: str | None = None, timestamp:
 
     The fallback record of ``create_chat_completion`` is written when the API call returns,
     but it stands for the call's arrival: the namelist snippet passes the entry time here.
-    """
+    The override also reaches the line's asctime prefix, so the prefix and the
+    ``Timestamp:`` field never disagree on a long-running call."""
     with suppress(Exception):
         request_id = normalize_request_id(request_id)
         safe_print(
             trace_output_directory,
             f"<<<Action: {action}; Timestamp:{time.time() if timestamp is None else timestamp}; "
             f"RequestID:{request_id}; Role:{role or get_role()}_{ip_str}",
+            timestamp=timestamp,
         )
 
 

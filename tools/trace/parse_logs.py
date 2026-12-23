@@ -320,6 +320,7 @@ class _RequestInstance:
         self.base_id = base_id
         self.events = []
         self.arrivals = set()  # arrival key of the arrival records seen so far on this side
+        self.arrival_ids = set()  # arrival record ids without the node, for the legacy single-bucket split
         self.engine_starts = set()  # (ip, raw id) of the engine start records seen so far
         self.engine_ids = {}  # aggregated id -> raw id of the engine-side records of this attempt
         self.ips = set()  # node ips that wrote the records of this attempt ("-" excluded)
@@ -331,6 +332,7 @@ class _RequestInstance:
         self.events.append(event)
         if event.action in _API_ARRIVAL_ACTIONS:
             self.arrivals.add((event.ip, event.request_id))
+            self.arrival_ids.add(event.request_id)
         elif event.action in _ENGINE_START_ACTIONS:
             self.engine_starts.add((event.ip, event.raw_request_id, event.action))
         if event.action not in _API_ACTIONS:
@@ -380,9 +382,14 @@ class _SideSplitter:
     @staticmethod
     def _side_order(events):
         """Chronological order of one side: by the asctime prefix when every record has one
-        (several nodes may share a role), else by the side's own ``Timestamp:`` clock."""
+        (several nodes may share a role), else by the side's own ``Timestamp:`` clock.
+
+        Same-millisecond records of one node keep the order of the node's own clock: the
+        API and the EngineCore file of a node often stamp the same millisecond, and the
+        file-name order would otherwise glue the engine start of a retry to the previous
+        attempt. The node ip groups the records of one node together before that."""
         if events and all(event.wall_ts is not None for event in events):
-            return sorted(events, key=lambda event: event.wall_ts)
+            return sorted(events, key=lambda event: (event.wall_ts, event.ip, event.timestamp))
         return sorted(events, key=lambda event: event.timestamp)
 
     def _route_back(self, event):
@@ -399,8 +406,13 @@ class _SideSplitter:
 
     def _starts_new_instance(self, current, event):
         if event.action in _API_ARRIVAL_ACTIONS:
-            key = (event.ip, event.request_id) if self.cross_node else event.request_id
-            if key in current.arrivals:
+            if self.cross_node:
+                seen_before = (event.ip, event.request_id) in current.arrivals
+            else:
+                # the legacy bucket keeps the node out of the key, but the id type of the
+                # query must match the stored one or a retry never splits this bucket
+                seen_before = event.request_id in current.arrival_ids
+            if seen_before:
                 return self._finished_or_stale(current, event) or _has_engine_progress(current)
             return self._new_node(current, event)
         if (
@@ -455,37 +467,75 @@ def _split_instances(base_id, events):
     return _pair_attempts(prefill_attempts, decode_attempts) + other_attempts
 
 
+def _prefill_progressed(prefill_attempt):
+    """Whether the attempt went past entering the engine (an execution or response record).
+
+    An early-interrupted prefill has arrival / engine-start records only; a prefill that
+    really ran also left a stage-start or a side-done record."""
+    return any(
+        event.action in _STAGE_START_ACTIONS or event.action in _SIDE_DONE_ACTIONS for event in prefill_attempt.events
+    )
+
+
+def _pair_distance(candidate):
+    """Best-match ordering of one (prefill, decode, decode wall anchor) candidate.
+
+    The decode anchor's external distance to the prefill's wall-clock window comes first;
+    ties then prefer a prefill that really advanced (an early-interrupted prefill must not
+    steal the decode of the retry that produced it), then the anchor closest to the end of
+    the window, then the later-started prefill (the retry that already began)."""
+    prefill_attempt, decode_attempt, d_wall = candidate
+    wall_first = prefill_attempt.wall_first
+    wall_last = prefill_attempt.wall_last
+    external_distance = max(wall_first - d_wall, d_wall - wall_last, 0.0)
+    interrupted = 0 if _prefill_progressed(prefill_attempt) else 1
+    return (external_distance, interrupted, abs(d_wall - wall_last), -wall_first)
+
+
 def _pair_attempts(prefill_attempts, decode_attempts):
     """Join every decode attempt with the prefill attempt it belongs to.
 
     A decode attempt pairs with the prefill attempt whose asctime window (extended by the
-    other-side arrival slack) contains its arrival; attempts without any wall clock are paired
-    by attempt order. What is left over stays alone and becomes a prefill_only / decode_only
-    row.
+    other-side arrival slack) contains its wall anchor: the arrival record's asctime when
+    there is one, else the attempt's first record (decode attempts made of engine / worker
+    logs only). All candidates of a family are ranked by ``_pair_distance`` and assigned
+    greedily, so the decode of a retry joins the retry's prefill instead of the first
+    attempt whose window also happens to contain it. A side without any wall clock falls
+    back to pairing by attempt order. What is left over stays alone and becomes a
+    prefill_only / decode_only row.
     """
     if not prefill_attempts:
         return list(decode_attempts)
     if not decode_attempts:
         return list(prefill_attempts)
-    wall_pairing = all(p.wall_first is not None for p in prefill_attempts) and all(
-        d.arrival_wall is not None for d in decode_attempts
+    decode_anchors = [
+        (
+            decode_attempt,
+            decode_attempt.arrival_wall if decode_attempt.arrival_wall is not None else decode_attempt.wall_first,
+        )
+        for decode_attempt in decode_attempts
+    ]
+    wall_pairing = any(anchor is not None for _, anchor in decode_anchors) and any(
+        prefill_attempt.wall_first is not None for prefill_attempt in prefill_attempts
     )
     if wall_pairing:
-        matched = {}
-        taken = set()
-        for decode_attempt in decode_attempts:
+        candidates = []
+        for decode_attempt, d_wall in decode_anchors:
+            if d_wall is None:
+                continue
             for prefill_attempt in prefill_attempts:
-                if id(prefill_attempt) in taken:
+                if prefill_attempt.wall_first is None:
                     continue
                 window = _OTHER_SIDE_ARRIVAL_WINDOW_S
-                if (
-                    prefill_attempt.wall_first - window
-                    <= decode_attempt.arrival_wall
-                    <= prefill_attempt.wall_last + window
-                ):
-                    matched[id(decode_attempt)] = prefill_attempt
-                    taken.add(id(prefill_attempt))
-                    break
+                if prefill_attempt.wall_first - window <= d_wall <= prefill_attempt.wall_last + window:
+                    candidates.append((prefill_attempt, decode_attempt, d_wall))
+        matched = {}
+        taken = set()
+        for prefill_attempt, decode_attempt, _ in sorted(candidates, key=_pair_distance):
+            if id(prefill_attempt) in taken or id(decode_attempt) in matched:
+                continue
+            matched[id(decode_attempt)] = prefill_attempt
+            taken.add(id(prefill_attempt))
         paired = []
         for prefill_attempt in prefill_attempts:
             decode_attempt = next(
@@ -506,6 +556,19 @@ def _pair_attempts(prefill_attempts, decode_attempts):
 def _merge_pair(prefill_attempt, decode_attempt):
     merged = _RequestInstance(prefill_attempt.base_id)
     merged.events = prefill_attempt.events + decode_attempt.events
+    merged.arrivals = prefill_attempt.arrivals | decode_attempt.arrivals
+    merged.arrival_ids = prefill_attempt.arrival_ids | decode_attempt.arrival_ids
+    merged.engine_starts = prefill_attempt.engine_starts | decode_attempt.engine_starts
+    merged.engine_ids = {**prefill_attempt.engine_ids, **decode_attempt.engine_ids}
+    merged.ips = prefill_attempt.ips | decode_attempt.ips
+    # the merged attempt spans both sides; without these the sort key of a complete row
+    # fell back to a per-node ``Timestamp:`` value and Mode 2 rows lost the global order
+    walls = [w for w in (prefill_attempt.wall_first, decode_attempt.wall_first) if w is not None]
+    merged.wall_first = min(walls) if walls else None
+    walls = [w for w in (prefill_attempt.wall_last, decode_attempt.wall_last) if w is not None]
+    merged.wall_last = max(walls) if walls else None
+    arrival_walls = [w for w in (prefill_attempt.arrival_wall, decode_attempt.arrival_wall) if w is not None]
+    merged.arrival_wall = min(arrival_walls) if arrival_walls else None
     return merged
 
 

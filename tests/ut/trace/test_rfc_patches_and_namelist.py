@@ -123,7 +123,11 @@ def _wrapped(target, original):
 
 def _target_params(target):
     """The parameters the patcher passes for a namelist target."""
-    return {"entry_operation": target.get("entry_operation"), "exit_operation": target.get("exit_operation")}
+    return {
+        "entry_operation": target.get("entry_operation"),
+        "exit_operation": target.get("exit_operation"),
+        "finally_operation": target.get("finally_operation"),
+    }
 
 
 def _namespace(obj, args=(), kwargs=None, result=None):
@@ -619,9 +623,11 @@ def test_overlapping_engine_steps_keep_their_own_timing(monkeypatch):
         _exec(schedule["entry_operation"], schedule_calls[0])
     with _frozen_time(monkeypatch, 300.050):
         _exec(schedule["exit_operation"], schedule_calls[0])
+        _exec(schedule["finally_operation"], schedule_calls[0])
         _exec(schedule["entry_operation"], schedule_calls[1])
     with _frozen_time(monkeypatch, 300.090):
         _exec(schedule["exit_operation"], schedule_calls[1])
+        _exec(schedule["finally_operation"], schedule_calls[1])
         _exec(update["entry_operation"], update_calls[0])
     with _frozen_time(monkeypatch, 300.100):
         _exec(update["exit_operation"], update_calls[0])
@@ -788,7 +794,11 @@ def _drive_balance_like(monkeypatch, balance_enabled):
     # gets the same anchored operations, so super().schedule() runs the inner wrapped entry
     balance_like.schedule = marker_prof_wrapper(
         balance_like.__dict__["schedule"],
-        {"entry_operation": schedule_target["entry_operation"], "exit_operation": schedule_target["exit_operation"]},
+        {
+            "entry_operation": schedule_target["entry_operation"],
+            "exit_operation": schedule_target["exit_operation"],
+            "finally_operation": schedule_target.get("finally_operation"),
+        },
     )
     scheduler = object.__new__(balance_like)  # the real __init__ needs a vllm_config; the hooks do not
     scheduler.running = []
@@ -926,6 +936,212 @@ def test_execute_model_entry_detects_positional_dummy_run(monkeypatch):
     wrapped(None, _prefill_step(), None, False, None, True)  # 5th positional argument: is_profile
 
     assert seen.get("calls", 0) == 0  # no dummy or profile run consumed a step key
+
+
+# --------------------------------------------------------------------------- review round 2
+# P1-2: V2 warmup_kernels synthetic steps; P1-3: cleanup in a finally operation; P2-2
+
+
+def _warmup_step(req_id="_warmup_0_"):
+    """A scheduler output as the V2 warmup helpers hand it to ``execute_model``."""
+    return SchedulerOutput(
+        scheduled_new_reqs=[
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=[1, 2, 3],
+                mm_features=[],
+                sampling_params=SamplingParams(max_tokens=8),
+                pooling_params=None,
+                block_ids=([1, 2],),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=[1, 2, 3],
+            )
+        ],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={req_id: 3},
+        total_num_scheduled_tokens=3,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+
+def test_synthetic_step_and_batch_detection():
+    """``_warmup*`` / ``_dummy_req_*`` steps and batches are recognised by their request ids
+    (also as a decoded mapping) or an ``is_dummy`` flag; a step that mixes a real id in is
+    not synthetic."""
+    step_key = _step_key()
+
+    assert step_key.is_synthetic_step(_warmup_step("_warmup_0_"))
+    assert step_key.is_synthetic_step(_warmup_step("_context_warmup_0_"))
+    assert step_key.is_synthetic_step(_warmup_step("_v2_mixed_warmup_prefill_0_"))
+    assert step_key.is_synthetic_step(_warmup_step("_dummy_req_0"))
+    assert step_key.is_synthetic_step({"num_scheduled_tokens": {"_dummy_req_0": 2}, "total_num_scheduled_tokens": 2})
+    assert step_key.is_synthetic_step(SimpleNamespace(is_dummy=True, total_num_scheduled_tokens=1))
+    assert not step_key.is_synthetic_step(_prefill_step())
+    mixed = _warmup_step("_warmup_0_")
+    mixed.num_scheduled_tokens["chatcmpl-real"] = 4
+    mixed.total_num_scheduled_tokens += 4
+    assert not step_key.is_synthetic_step(mixed)  # a real request scheduled with it
+
+    assert step_key.is_synthetic_batch(SimpleNamespace(is_dummy=True))
+    assert step_key.is_synthetic_batch(SimpleNamespace(req_ids=["_context_warmup_0"]))
+    assert step_key.is_synthetic_batch(SimpleNamespace(req_ids=["_v2_mixed_warmup_prefill_0_"]))
+    assert not step_key.is_synthetic_batch(SimpleNamespace(req_ids=["chatcmpl-real"]))
+    assert not step_key.is_synthetic_batch(SimpleNamespace(req_ids=["chatcmpl-real", "_warmup_0_"]))
+
+
+def test_warmup_steps_do_not_shift_the_step_key(monkeypatch):
+    """V2 ``warmup_kernels`` runs synthetic requests through the worker's ``execute_model``
+    with ``dummy_run=False``: the warmup step gets no key and consumes no index, so the
+    first real step still matches between the scheduler and the worker."""
+    _step_key().reset_step_keys()
+
+    assert _step_key().worker_step_key(_warmup_step()) is None
+    assert _step_key().scheduler_step_key(_warmup_step()) is None
+    # the warmup step locked no tag and consumed no index
+    assert _step_key().scheduler_step_key(_prefill_step()) == _step_key().worker_step_key(_prefill_step())
+
+
+def test_execute_model_hooks_skip_warmup_prefill_records(monkeypatch, action_log):
+    """The warmup batches reach ``execute_model`` with ``dummy_run=False``: their synthetic
+    requests must not leave prefill records (the loops used to log every
+    ``scheduled_new_reqs`` entry unconditionally)."""
+    monkeypatch.setenv("ROLE", "prefill")
+    _step_key().reset_step_keys()
+    target = _target("worker", "model_runner:NPUModelRunner", "execute_model")
+
+    def body(self, scheduler_output, *args, **kwargs):
+        return None
+
+    wrapped = marker_prof_wrapper(body, _target_params(target))
+    wrapped(None, _warmup_step("_warmup_0_"))
+    wrapped(None, _warmup_step("_context_warmup_1_"))
+
+    assert action_log.actions == []  # no fake "Prefill start/done execute main model" record
+    wrapped(None, _prefill_step())  # a real step right after still records normally
+    assert action_log.actions == [
+        ("Prefill start execute main model", "chatcmpl-abc"),
+        ("Prefill done execute main model", "chatcmpl-abc"),
+    ]
+
+
+def test_propose_hooks_skip_synthetic_warmup_batches(monkeypatch, action_log):
+    """``propose`` on a warmup batch produces no record and no MTP line with a stale step key."""
+    monkeypatch.setenv("ROLE", "decode")
+    monkeypatch.setattr(trace_utils, "ip_str", "10.0.0.9")
+    lines = []
+    monkeypatch.setattr(trace_utils, "log_raw", lines.append)
+    _step_key().reset_step_keys()
+    worker_key = _step_key().worker_step_key(_decode_step())  # the last real step of this worker
+
+    def body(self, input_batch, *args, **kwargs):
+        return None
+
+    target = _propose_target("speculator:AscendTargetDependentARSpeculator")
+    wrapped = marker_prof_wrapper(body, _target_params(target))
+    wrapped(None, SimpleNamespace(req_ids=["_v2_mixed_warmup_prefill_0_"], num_tokens=3))
+
+    assert action_log.actions == []
+    assert [line for line in lines if "profile_mtpmodel:" in line] == []  # no stale-key MTP line
+
+    wrapped(None, SimpleNamespace(req_ids=["chatcmpl-abc"], num_tokens=3))  # a real batch still logs
+    (line,) = [line for line in lines if "profile_mtpmodel:" in line]
+    assert _last_field(line) == worker_key
+
+
+def test_scheduler_entry_releases_the_reentry_guard_when_schedule_raises(monkeypatch):
+    """A ``schedule()`` that raises must not leave the re-entry guard set: it used to stay
+    ``True`` forever and silently kill the schedule record of every later step."""
+    monkeypatch.setenv("ROLE", "decode")
+    actions = []
+    monkeypatch.setattr(trace_utils, "log_action", lambda action, request_id, role=None: actions.append(action))
+    monkeypatch.setattr(trace_utils, "log_raw", lambda message: None)
+    schedule_target = _base_scheduler_target("schedule")
+
+    def failing(self, throttle_prefills=False):
+        raise RuntimeError("engine fault")
+
+    wrapped = marker_prof_wrapper(failing, _target_params(schedule_target))
+    scheduler = _fake_scheduler()
+    scheduler.waiting = [SimpleNamespace(request_id="chatcmpl-abc")]
+
+    with pytest.raises(RuntimeError):
+        wrapped(scheduler)
+
+    assert getattr(scheduler, "_vllm_ascend_trace_in_schedule", False) is False
+
+    def healthy(self, throttle_prefills=False):
+        return _prefill_step()
+
+    healthy_wrapped = marker_prof_wrapper(healthy, _target_params(schedule_target))
+    healthy_wrapped(scheduler)
+
+    # once for the failing call's entry, once for the healthy call: the guard no longer
+    # swallows the second one
+    assert actions.count("try to schedule in waiting queue") == 2
+
+
+def test_create_chat_completion_resets_the_remembered_request_when_cancelled(monkeypatch):
+    """A cancelled / failed chat call must not leak the remembered request (with its prompts):
+    the reset runs in the finally operation, not only after a normal return.
+
+    The assertion reads the ContextVar inside the call's task context: a ContextVar set
+    inside ``asyncio.run`` never leaks to the outer context."""
+    monkeypatch.setenv("ROLE", "prefill")
+    monkeypatch.setattr(trace_utils, "log_action", _ActionLog())
+    patch = _platform_patch()
+    request = _chat_request()
+    raw_request = _raw_request("job-1")
+
+    async def cancelled(self, request, raw_request=None):
+        raise asyncio.CancelledError
+
+    create = _wrapped(
+        _target("platform", "chat_completion.serving:OpenAIServingChat", "create_chat_completion"), cancelled
+    )
+
+    async def scenario():
+        with pytest.raises(asyncio.CancelledError):
+            await create(None, request, raw_request)
+        return patch._CURRENT_CHAT_TRACE_REQUEST.get()
+
+    assert asyncio.run(scenario()) is None
+
+
+def test_schedule_entries_carry_the_guard_release_in_a_finally_operation():
+    """Every schedule target releases the re-entry guard in ``finally_operation`` (which also
+    runs when ``schedule()`` raises), and no longer in its exit operation."""
+    schedule_targets = [target for target in _namelist_targets("platform") if target["function_name"] == "schedule"]
+    assert len(schedule_targets) == 4  # default, Recompute, DyntraLB, upstream
+    for target in schedule_targets:
+        assert "_vllm_ascend_trace_in_schedule" in target.get("finally_operation", "")
+        assert "_vllm_ascend_trace_in_schedule = False" not in target["exit_operation"]
+
+
+def test_short_request_first_async_scheduler_has_no_own_schedule_entry():
+    """ShortRequestFirstAsyncScheduler does not override ``schedule()``: it inherits the
+    wrapped upstream entry, and its own entry would only leave a redundant wrapper in the
+    subclass ``__dict__``."""
+    targets = [
+        target
+        for target in _namelist_targets("platform")
+        if target["function_name"] == "schedule"
+        and target["module"].endswith("short_request_first_scheduler:ShortRequestFirstAsyncScheduler")
+    ]
+    assert targets == []
+
+
+def test_readme_documents_the_upstream_schedule_coverage():
+    """The README says the upstream ``schedule()`` entry covers the schedulers that do not
+    override it (AsyncScheduler / LayerwiseOffloadAsyncScheduler / ShortRequestFirstAsyncScheduler)."""
+    text = (NAMELIST_PATH.parent / "README.md").read_text(encoding="utf-8")
+    section = text[text.index("- Scheduler:") : text.index("- Mooncake:")]
+    flat = " ".join(section.split())
+    assert "The upstream entry also covers every scheduler that does not override `schedule()` at all" in flat
+    assert "`AsyncScheduler`, `LayerwiseOffloadAsyncScheduler`, and `ShortRequestFirstAsyncScheduler`" in flat
 
 
 # --------------------------------------------------------------------------- 表一 #12

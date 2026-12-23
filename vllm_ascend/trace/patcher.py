@@ -182,6 +182,7 @@ def _apply_trace_patches_from_path(path: Path, scope: str) -> None:
             {
                 "entry_operation": target.get("entry_operation"),
                 "exit_operation": target.get("exit_operation"),
+                "finally_operation": target.get("finally_operation"),
                 "entry_message": target.get("entry_message"),
                 "exit_message": target.get("exit_message"),
             }

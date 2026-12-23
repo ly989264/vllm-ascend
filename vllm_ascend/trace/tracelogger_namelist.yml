@@ -48,11 +48,8 @@ targets:
     exit_operation: |
       import os
       from contextlib import suppress
-      from vllm_ascend.patch.platform.patch_trace import request_id_from_response, reset_chat_trace_request
+      from vllm_ascend.patch.platform.patch_trace import request_id_from_response
       from vllm_ascend.trace.utils import log_action
-      with suppress(Exception):
-          # never keep a strong reference to the finished request (and its prompts)
-          reset_chat_trace_request()
       if globals().get("trace_request_id") is None:
           actual_request_id = request_id_from_response(raw_request, result)
           if os.getenv("ROLE") == "prefill":
@@ -63,6 +60,13 @@ targets:
               with suppress(Exception):
                   # the fallback record stands for the arrival, not for the moment the call returned
                   log_action(trace_action, actual_request_id, timestamp=globals().get("trace_entry_time"))
+    finally_operation: |
+      from contextlib import suppress
+      from vllm_ascend.patch.platform.patch_trace import reset_chat_trace_request
+      with suppress(Exception):
+          # never keep a strong reference to the finished request (and its prompts), not
+          # even when the call is cancelled or fails before the exit record is written
+          reset_chat_trace_request()
 
   # patch_balance_schedule rebinds vllm.v1.core.sched.scheduler.Scheduler to BalanceScheduler, so
   # the upstream Scheduler (the base of every vllm-ascend scheduler) is exposed by patch_trace.
@@ -263,10 +267,6 @@ targets:
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
       trace_schedule_guarded = globals().get("trace_schedule_guarded", False)
       if not trace_schedule_guarded:
-          with suppress(Exception):
-              if getattr(self, "_vllm_ascend_trace_in_schedule", False):
-                  self._vllm_ascend_trace_in_schedule = False
-      if not trace_schedule_guarded:
           scheduler_output_schedule = result
           execute_model_start_time = time.time()
           setattr(
@@ -284,34 +284,42 @@ targets:
                       log_action("Prefill start execute_model", request_id)
                   else:
                       log_action("Start to send output", request_id)
+    finally_operation: &scheduler_schedule_finally |
+      from contextlib import suppress
+      trace_schedule_guarded = globals().get("trace_schedule_guarded", False)
+      # runs after schedule() returns OR raises: an exception must not leave the re-entry
+      # guard set (it would silently kill the schedule record of every later step); a
+      # wrapped base-class entry that runs through super() leaves the reset to the outer entry
+      if not trace_schedule_guarded:
+          with suppress(Exception):
+              if getattr(self, "_vllm_ascend_trace_in_schedule", False):
+                  self._vllm_ascend_trace_in_schedule = False
 
   - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
     trace_scope: platform
     function_name: schedule
     entry_operation: *scheduler_schedule_entry
     exit_operation: *scheduler_schedule_exit
+    finally_operation: *scheduler_schedule_finally
 
   - module: "vllm_ascend.core.dyntra_lb_scheduler:DyntraLBScheduler"
     trace_scope: platform
     function_name: schedule
     entry_operation: *scheduler_schedule_entry
     exit_operation: *scheduler_schedule_exit
-
-  - module: "vllm_ascend.core.short_request_first_scheduler:ShortRequestFirstAsyncScheduler"
-    trace_scope: platform
-    function_name: schedule
-    entry_operation: *scheduler_schedule_entry
-    exit_operation: *scheduler_schedule_exit
+    finally_operation: *scheduler_schedule_finally
 
   # vLLM's own Scheduler is what AsyncScheduler (and every async subclass that does not
-  # override schedule(), e.g. LayerwiseOffloadAsyncScheduler) inherits from: hooking it covers
-  # the default --async-scheduling path. Never setattr on AsyncScheduler itself: it would
-  # shadow the RecomputeScheduler / DyntraLBScheduler entries in a multiple-inheritance MRO.
+  # override schedule(), e.g. LayerwiseOffloadAsyncScheduler or ShortRequestFirstAsyncScheduler)
+  # inherits from: hooking it covers the default --async-scheduling path. Never setattr on
+  # AsyncScheduler itself: it would shadow the RecomputeScheduler / DyntraLBScheduler entries
+  # in a multiple-inheritance MRO.
   - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
     trace_scope: platform
     function_name: schedule
     entry_operation: *scheduler_schedule_entry
     exit_operation: *scheduler_schedule_exit
+    finally_operation: *scheduler_schedule_finally
 
   - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
     trace_scope: platform
@@ -393,7 +401,7 @@ targets:
       import os
       import time
       from contextlib import suppress
-      from vllm_ascend.trace.step_key import worker_step_key
+      from vllm_ascend.trace.step_key import is_synthetic_step, worker_step_key
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
       scheduler_output = args[0] if args else kwargs.get("scheduler_output")
       # dummy_run is the 3rd positional parameter and is_profile the 5th of execute_model
@@ -401,11 +409,14 @@ targets:
           bool(kwargs.get("dummy_run", False)) or (len(args) > 2 and bool(args[2]))
           or bool(kwargs.get("is_profile", False)) or (len(args) > 4 and bool(args[4]))
       )
+      # V2 warmup_kernels() executes synthetic requests with dummy_run=False: they must
+      # neither lock a step key nor leave prefill records in the report
+      trace_synthetic = is_synthetic_step(scheduler_output)
       trace_main_model_start_time = time.time()
       trace_step_key = None
-      if not trace_dummy_or_profile:
+      if not trace_dummy_or_profile and not trace_synthetic:
           trace_step_key = worker_step_key(scheduler_output)
-      if os.getenv("ROLE") == "prefill":
+      if os.getenv("ROLE") == "prefill" and not trace_dummy_or_profile and not trace_synthetic:
           for req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
               request_id = getattr(req, "req_id", request_id_from_obj(req))
               with suppress(Exception):
@@ -419,7 +430,11 @@ targets:
       main_model_start_time = globals().get("trace_main_model_start_time")
       main_model_end_time = time.time()
       trace_step_key = globals().get("trace_step_key")
-      if os.getenv("ROLE") == "prefill":
+      if (
+          os.getenv("ROLE") == "prefill"
+          and not globals().get("trace_dummy_or_profile", False)
+          and not globals().get("trace_synthetic", False)
+      ):
           for req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
               request_id = getattr(req, "req_id", request_id_from_obj(req))
               with suppress(Exception):
@@ -435,7 +450,8 @@ targets:
   # propose() runs while the most recent execute_model() step of this worker is sampled, so the
   # MTP line carries that step's key. Warmup, profiling and graph-capture runs pass dummy batches
   # (``_dummy_req_*``): they produce no record and no key. dummy_run is the 13th positional
-  # parameter of propose (is_profile the 16th), also accepted as a keyword.
+  # parameter of propose (is_profile the 16th), also accepted as a keyword. A batch whose
+  # request ids are all synthetic (``_warmup*``) is a V2 warmup step and is skipped the same way.
   - module: "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator:AscendTargetDependentARSpeculator"
     trace_scope: worker
     function_name: propose
@@ -443,14 +459,16 @@ targets:
       import os
       import time
       from contextlib import suppress
+      from vllm_ascend.trace.step_key import is_synthetic_batch
       from vllm_ascend.trace.utils import log_action
       batch = args[0] if args else kwargs.get("input_batch")
       trace_propose_dummy = (
           bool(kwargs.get("dummy_run", False)) or (len(args) > 12 and bool(args[12]))
           or bool(kwargs.get("is_profile", False)) or (len(args) > 15 and bool(args[15]))
       )
+      trace_synthetic_batch = is_synthetic_batch(batch)
       trace_mtp_model_start_time = None
-      if batch is not None and not trace_propose_dummy:
+      if batch is not None and not trace_propose_dummy and not trace_synthetic_batch:
           trace_mtp_model_start_time = time.time()
           if os.getenv("ROLE") == "prefill":
               for request_id in getattr(batch, "req_ids", ()):
@@ -460,18 +478,22 @@ targets:
       import os
       import time
       from contextlib import suppress
-      from vllm_ascend.trace.step_key import worker_mtp_step_key
+      from vllm_ascend.trace.step_key import is_synthetic_batch, worker_mtp_step_key
       from vllm_ascend.trace.utils import get_role, ip_str, log_action, log_raw
       batch = args[0] if args else kwargs.get("input_batch")
       trace_propose_dummy = (
           bool(kwargs.get("dummy_run", False)) or (len(args) > 12 and bool(args[12]))
           or bool(kwargs.get("is_profile", False)) or (len(args) > 15 and bool(args[15]))
       )
-      if batch is not None and not trace_propose_dummy and os.getenv("ROLE") == "prefill":
+      trace_synthetic_batch = is_synthetic_batch(batch)
+      if (
+          batch is not None and not trace_propose_dummy and not trace_synthetic_batch
+          and os.getenv("ROLE") == "prefill"
+      ):
           for request_id in getattr(batch, "req_ids", ()):
               with suppress(Exception):
                   log_action("Prefill done execute mtp model", request_id)
-      trace_step_key = None if trace_propose_dummy else worker_mtp_step_key()
+      trace_step_key = None if trace_propose_dummy or trace_synthetic_batch else worker_mtp_step_key()
       mtp_model_start_time = globals().get("trace_mtp_model_start_time")
       if (
           batch is not None
@@ -479,6 +501,7 @@ targets:
           and mtp_model_start_time is not None
           and getattr(batch, "num_tokens", 0) != 0
           and not trace_propose_dummy
+          and not trace_synthetic_batch
           and os.getenv("ROLE") != "prefill"
       ):
           mtp_model_end_time = time.time()
@@ -486,7 +509,7 @@ targets:
           with suppress(Exception):
               log_raw(
                    f"profile_mtpmodel: {get_role()}_{ip_str}|{mtp_model_start_time}|"
-                   f"{mtp_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
+                  f"{mtp_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
               )
 
   # The multi-module MTP speculator follows the same propose() contract; its wrapper forwards

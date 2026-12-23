@@ -1480,3 +1480,202 @@ def test_c7_unwritable_report_makes_the_cli_fail(tmp_path, parse_logs, monkeypat
     monkeypatch.setattr(parse_logs, "_get_final_df", broken_final_df)
 
     assert parse_logs.parse_trace_logs(str(tmp_path)) is False
+
+
+# --------------------------------------------------------------------------
+# review round 2: attempt pairing, the legacy split bucket and side ordering
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gap", [0.5, 1.0, 5.0], ids=["0.5s", "1.0s", "5.0s"])
+def test_c8_retry_after_aborted_prefill_pairs_with_the_retry(tmp_path, parse_logs, gap):
+    """P1 is interrupted without any final record and the id is retried ``gap`` seconds later:
+    the decode of the retry belongs to the retry (the first-match pairing used to hand it to
+    the aborted attempt and leave the retry prefill_only)."""
+    files = {}
+    p_interrupted = (
+        ARRIVAL_P,
+        RENDER_START,
+        RENDER_END,
+        ENGINE_START_P,
+        ADD_WAITING_QUEUE,
+    )
+    _request(files, "chatcmpl-retry", T0, groups=("p_api", "p_engine"), actions=p_interrupted)
+    _request(files, "chatcmpl-retry", T0 + gap)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-retry")
+
+    assert len(rows) == 2
+    assert rows[0]["STATUS"] == "prefill_only"  # the aborted attempt keeps no decode
+    assert rows[1]["STATUS"] == "complete"
+    assert rows[0][ADD_WAITING_QUEUE] == pytest.approx(T0 + 0.085)
+    assert rows[1][ARRIVAL_P] == pytest.approx(T0 + gap)
+    assert rows[1]["Prefill start execute_model"] == pytest.approx(T0 + gap + 0.120)
+    assert rows[1][DECODE_DONE] == pytest.approx(T0 + gap + 1.100)
+
+
+def test_c8_retry_pairing_survives_a_shared_wall_clock(tmp_path, parse_logs):
+    """P1 aborts early and the retry (and its decode arrival) are stamped within the same
+    wall-clock millisecond: the decode must still join the retry, not the aborted attempt
+    that happens to end exactly at the arrival's wall clock."""
+    files = {}
+    # attempt 1: interrupted right after the waiting queue, everything inside one millisecond
+    for action, offset in (
+        (ARRIVAL_P, 0.0),
+        (RENDER_START, 0.0),
+        (RENDER_END, 0.0),
+        (ENGINE_START_P, 0.0),
+        (ADD_WAITING_QUEUE, 0.0),
+    ):
+        _add(
+            files,
+            "prefill/log_pid_101_tid_1.log",
+            T0 + offset,
+            f"<<<Action: {action}; Timestamp:{T0 + offset}; RequestID:chatcmpl-same; Role:prefill_{PREFILL_IP}",
+        )
+    # the retry arrives in the same millisecond and really advances 0.4 s later
+    _add(
+        files,
+        "prefill/log_pid_101_tid_1.log",
+        T0 + 0.0001,
+        f"<<<Action: {ARRIVAL_P}; Timestamp:{T0 + 0.0001}; RequestID:chatcmpl-same; Role:prefill_{PREFILL_IP}",
+    )
+    _add(
+        files,
+        "prefill/log_pid_102_tid_1.log",
+        T0 + 0.0001,
+        f"<<<Action: {ENGINE_START_P}; Timestamp:{T0 + 0.0001}; RequestID:chatcmpl-same; Role:prefill_{PREFILL_IP}",
+    )
+    for action, offset in (
+        ("Prefill start execute_model", 0.4),
+        ("Prefill done execute_model", 0.4),
+        (PREFILL_DONE, 0.4),
+    ):
+        _add(
+            files,
+            "prefill/log_pid_102_tid_1.log",
+            T0 + offset,
+            f"<<<Action: {action}; Timestamp:{T0 + offset}; RequestID:chatcmpl-same; Role:prefill_{PREFILL_IP}",
+        )
+    # the decode of the retry arrives in that same millisecond as well
+    _request(files, "chatcmpl-same", T0, groups=("d_api", "d_engine"), decode_arrival_offset=0.0002)
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-same")
+
+    assert len(rows) == 2
+    assert rows[0]["STATUS"] == "prefill_only"
+    assert rows[1]["STATUS"] == "complete"  # the retry, not the aborted attempt
+    assert rows[1]["Prefill start execute_model"] == pytest.approx(T0 + 0.4)
+    assert rows[1][DECODE_DONE] == pytest.approx(T0 + 1.100)
+
+
+def test_c8_engine_only_decode_attempt_pairs_by_wall_clock(tmp_path, parse_logs):
+    """A decode attempt made of engine / worker records only has no arrival record, but its
+    first record's asctime is a valid wall anchor: it pairs with the prefill attempt that was
+    really running then (the missing arrival used to disable wall pairing for the whole
+    family and the positional zip glued the decode to the interrupted first attempt)."""
+    files = {}
+    _request(files, "chatcmpl-engineonly", T0, groups=("p_api", "p_engine"))
+    _request(files, "chatcmpl-engineonly", T0 + 119.5, groups=("p_api", "p_engine"))
+    _request(files, "chatcmpl-engineonly", T0 + 120.0, groups=("d_engine",))
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-engineonly")
+
+    assert len(rows) == 2
+    assert rows[0]["STATUS"] == "prefill_only"
+    assert rows[1]["STATUS"] == "complete"  # the engine-only decode joins the nearby retry
+    assert rows[1]["Start pull kv"] == pytest.approx(T0 + 120.0 + 0.410)
+
+
+def test_c8_mode2_complete_rows_sort_by_wall_clock(tmp_path, parse_logs):
+    """#42 mode 2 writes per-node monotonic ``Timestamp:`` values: a complete (merged) row
+    sorts by its wall clock like the one-sided rows, not by the monotonic value of its
+    first event (it used to sort ~100 s before every epoch-keyed row)."""
+    files = {}
+    # request m2a: complete, but every ``Timestamp:`` is a small per-node monotonic value
+    for path, role, ip, records, clock in (
+        ("prefill/log_pid_101_tid_1.log", "prefill", PREFILL_IP, P_API_RECORDS, 100.0),
+        ("prefill/log_pid_102_tid_1.log", "prefill", PREFILL_IP, P_ENGINE_RECORDS, 100.0),
+        ("decode/log_pid_201_tid_1.log", "decode", DECODE_IP, D_API_RECORDS, 5000.0),
+        ("decode/log_pid_202_tid_1.log", "decode", DECODE_IP, D_ENGINE_RECORDS, 5000.0),
+    ):
+        for action, offset in records:
+            _add(
+                files,
+                path,
+                T0 + 60.0 + offset,
+                f"<<<Action: {action}; Timestamp:{clock + offset}; RequestID:chatcmpl-m2a; Role:{role}_{ip}",
+            )
+    # request m2b: prefill_only a minute earlier, plain epoch timestamps
+    _request(files, "chatcmpl-m2b", T0, groups=("p_api", "p_engine"))
+    _write_logs(tmp_path, files)
+
+    records = _records(parse_logs, tmp_path)
+
+    assert [row["RequestID"] for row in records.rows] == ["chatcmpl-m2b", "chatcmpl-m2a"]
+    by_id = {row["RequestID"]: row for row in records.rows}
+    assert by_id["chatcmpl-m2b"]["STATUS"] == "prefill_only"
+    assert by_id["chatcmpl-m2a"]["STATUS"] == "complete"
+
+
+def test_c8_unknown_role_api_retry_splits_instances(tmp_path, parse_logs):
+    """Role ``unknown`` (ROLE unset / legacy single-node logs) splits on its API retries too:
+    the legacy bucket used to compare the plain request id against stored ``(ip, id)`` tuples,
+    so a sub-second retry never started a new instance."""
+    files = {}
+    for start in (T0, T0 + 0.5):
+        for action, offset in (
+            (ARRIVAL_P, 0.0),
+            (ENGINE_START_P, 0.08),
+            (ADD_WAITING_QUEUE, 0.085),
+        ):
+            _add(
+                files,
+                "unknown/log_pid_301_tid_1.log",
+                start + offset,
+                f"<<<Action: {action}; Timestamp:{start + offset}; RequestID:chatcmpl-u; Role:unknown_10.0.0.1",
+            )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-u")
+
+    assert len(rows) == 2  # used to be one merged row
+    assert rows[0][ARRIVAL_P] == pytest.approx(T0)
+    assert rows[1][ARRIVAL_P] == pytest.approx(T0 + 0.5)
+    assert rows[1][ENGINE_START_P] == pytest.approx(T0 + 0.5 + 0.08)
+
+
+def test_c8_same_millisecond_records_of_one_node_keep_clock_order(tmp_path, parse_logs):
+    """The api and the engine file of one node can stamp the same millisecond: the records
+    must then follow the node's own clock, not the file-name order (the engine start of a
+    retry used to be glued to the previous attempt and the retry was left api_only)."""
+    files = {}
+    api_log = "prefill/b_api.log"
+    engine_log = "prefill/a_engine.log"  # sorts before the api file of the same node
+    for path, moment, action, stamp in (
+        (api_log, T0, ARRIVAL_P, T0),
+        (engine_log, T0 + 0.08, ENGINE_START_P, T0 + 0.08),
+        (engine_log, T0 + 0.085, ADD_WAITING_QUEUE, T0 + 0.085),
+        # attempt 2: the arrival and the engine start share the wall-clock millisecond; the
+        # node's own clock stamps the engine start 1 ms after the arrival
+        (api_log, T0 + 0.5, ARRIVAL_P, T0 + 0.5),
+        (engine_log, T0 + 0.5, ENGINE_START_P, T0 + 0.501),
+        (engine_log, T0 + 0.5, ADD_WAITING_QUEUE, T0 + 0.502),
+    ):
+        _add(
+            files,
+            path,
+            moment,
+            f"<<<Action: {action}; Timestamp:{stamp}; RequestID:chatcmpl-ms; Role:prefill_{PREFILL_IP}",
+        )
+    _write_logs(tmp_path, files)
+
+    rows = _rows(_records(parse_logs, tmp_path), "chatcmpl-ms")
+
+    assert len(rows) == 2
+    assert [row["STATUS"] for row in rows] == ["prefill_only", "prefill_only"]  # no api_only row
+    assert rows[1][ARRIVAL_P] == pytest.approx(T0 + 0.5)
+    assert rows[1][ENGINE_START_P] == pytest.approx(T0 + 0.501)

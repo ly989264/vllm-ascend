@@ -105,7 +105,10 @@ Supported fields:
 - `targets[].module`: module path, optionally followed by `:ClassName`.
 - `targets[].function_name`: function or method to wrap.
 - `targets[].entry_operation`: Python snippet executed before the function.
-- `targets[].exit_operation`: Python snippet executed after the function.
+- `targets[].exit_operation`: Python snippet executed after the function returns normally.
+- `targets[].finally_operation`: Python snippet executed after the function returns OR
+  raises / is cancelled; meant for cleanup (releasing a re-entry guard, forgetting a
+  remembered request) that must not be skipped by a failure.
 - `targets[].trace_scope`: optional `platform` or `worker`.
 
 If `trace_scope` is missing, vLLM-Ascend falls back to module-prefix filtering
@@ -146,9 +149,13 @@ the target is skipped with a warning and service startup continues.
   `vllm_ascend.patch.platform.patch_trace:UpstreamScheduler`. `schedule()` is
   installed on every class that overrides it without calling `super()`:
   the default scheduler (`vllm.v1.core.sched.scheduler:Scheduler`),
-  `RecomputeScheduler`, `DyntraLBScheduler`, and
-  `ShortRequestFirstAsyncScheduler`. Every scheduler class therefore runs each
-  hook exactly once per call.
+  `RecomputeScheduler`, and `DyntraLBScheduler`. The upstream entry also covers
+  every scheduler that does not override `schedule()` at all, notably
+  `AsyncScheduler`, `LayerwiseOffloadAsyncScheduler`, and
+  `ShortRequestFirstAsyncScheduler` (never setattr on `AsyncScheduler` itself:
+  it would shadow the `RecomputeScheduler` / `DyntraLBScheduler` entries in a
+  multiple-inheritance MRO). Every scheduler class therefore runs each hook
+  exactly once per call.
 - Mooncake: `MooncakePullConnectorWorker.start_load_kv` /
   `get_transfer_results` produce `Start pull kv` / `Finish pull kv`; this is
   the path vLLM 0.35.0 uses (`get_transfer_results`). The layerwise push
@@ -185,9 +192,10 @@ inside the same worker process.
 
 Limitations:
 
-- Dummy batches, profiling runs, and empty steps do not get a key. A worker
-  that is restarted (or that otherwise misses steps) counts from zero again,
-  so its records no longer join the scheduler records of that engine.
+- Dummy batches, profiling runs, the synthetic steps of the kernel warmup
+  (`_warmup*` / `_dummy_req_*` request ids) and empty steps do not get a key.
+  A worker that is restarted (or that otherwise misses steps) counts from zero
+  again, so its records no longer join the scheduler records of that engine.
 - All TP and PP ranks of one step compute the same key, because they execute
   the same `SchedulerOutput`. The offline tool keeps one record per key.
 - The step start time and the free-block count are carried on the
