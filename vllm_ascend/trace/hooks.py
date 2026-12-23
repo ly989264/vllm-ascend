@@ -238,12 +238,15 @@ def on_update_from_output_exit(self: Any, arguments: dict[str, Any], result: Any
             kv_cache_usage = getattr(engine_core_outputs.scheduler_stats, "kv_cache_usage", 0)
             break
     kv_blocks_num = getattr(getattr(self, "kv_cache_config", None), "num_blocks", 0)
+    # The free block count at the end of the step is read once: the count the line prints and the one its
+    # difference is taken from are the same reading, whatever the block pool does in between.
+    end_free_block_num = _free_blocks(self)
     log_raw(
         f"profile: {get_role()}_{ip_str()}|{engine_step_start}|{engine_step_finish}|"
         f"{(engine_step_finish - engine_step_start) * 1000}|{running_reqs_num_after_step}|"
         f"{total_tokens}|{waiting_reqs_num_after_step}|{request_ids}|{batch_tokens}|{execute_model_start}|"
         f"{execute_model_end}|{(execute_model_end - execute_model_start) * 1000}|{kv_cache_usage}|{kv_blocks_num}|"
-        f"{start_free_block_num}|{_free_blocks(self)}|{start_free_block_num - _free_blocks(self)}|"
+        f"{start_free_block_num}|{end_free_block_num}|{start_free_block_num - end_free_block_num}|"
         f"{_step_key(scheduler_output, f'{os.getpid()}-{engine_step_start}')}"
     )
 

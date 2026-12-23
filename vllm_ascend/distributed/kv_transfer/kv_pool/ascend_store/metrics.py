@@ -40,7 +40,9 @@ class AscendStoreKVConnectorStats(AscendBatchStats, KVConnectorStats):
     """Serializable AscendStore connector metrics, with the pool batch summaries of ``ascend_batch_stats``."""
 
     def reset(self) -> None:
-        self.data.clear()
+        # A new dict, not ``clear``: a shallow copy of these stats (a snapshot) shares the old one and
+        # keeps what it holds.
+        self.data = {}
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if durations := other.data.get("load_get_duration_seconds"):

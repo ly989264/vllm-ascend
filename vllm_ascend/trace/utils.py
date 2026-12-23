@@ -63,17 +63,32 @@ class TraceWriter:
 
     def __init__(self, directory: str):
         self._directory = directory
-        self._queue: queue.Queue[tuple[int, str] | None] = queue.Queue(maxsize=_MAX_PENDING_LINES)
+        # The process that made the writer. A process forked from it inherits the object but not the
+        # writer thread, and writes a file of its own (``_get_writer`` makes it one).
+        self._pid = os.getpid()
+        self._queue: queue.Queue[tuple[int, str] | threading.Event | None] = queue.Queue(maxsize=_MAX_PENDING_LINES)
         self._files: dict[int, Any] = {}
+        self._files_lock = threading.Lock()
         self.dropped_lines = 0
         self.stopped: str | None = None
+        self.closed = False
         self._thread = threading.Thread(target=self._run, name="vllm-ascend-trace-writer", daemon=True)
         self._thread.start()
         atexit.register(self.close)
 
+    @property
+    def in_this_process(self) -> bool:
+        """Whether this is the process that made the writer (threads are not inherited by a forked child)."""
+        return os.getpid() == self._pid
+
     def write(self, line: str) -> None:
-        """Queue one line; returns without waiting for the disk."""
-        if self.stopped is not None:
+        """Queue one line; returns without waiting for the disk.
+
+        A process forked from the one that made the writer inherits the object, not the thread: it
+        writes nothing with it (its lines would sit in a queue nobody in that process reads; the forked
+        process makes a writer of its own in ``_get_writer`` when it records).
+        """
+        if self.stopped is not None or self.closed or not self.in_this_process:
             return
         try:
             self._queue.put((threading.get_ident(), line), block=False)
@@ -83,23 +98,43 @@ class TraceWriter:
             self.dropped_lines += 1
 
     def flush(self) -> None:
-        """Block until every line queued before the call reached its file."""
+        """Block until every line queued before the call reached its file.
+
+        Returns at once when the writer stopped, when the writer was closed, when this is not the
+        process that made it, or when the queue is full (the flush marker would wait behind every line
+        the writer still has to write, and lines are being dropped anyway). A close that starts after
+        the marker was queued is seen by the check behind it: its writer takes the marker before it
+        stops, and one that already finished leaves nobody to set the marker, so the flush returns then
+        instead of waiting the close timeout on it.
+        """
+        if self.stopped is not None or self.closed or not self.in_this_process:
+            return
         done = threading.Event()
-        with suppress(queue.Full):
-            self._queue.put(done, timeout=_CLOSE_TIMEOUT_S)
+        try:
+            self._queue.put(done, block=False)
+        except queue.Full:
+            return
+        if self.closed:
+            return
         done.wait(timeout=_CLOSE_TIMEOUT_S)
 
     def close(self) -> None:
-        """Write what is queued and stop the writer (process exit)."""
+        """Write what is queued and stop the writer (process exit); a second call does nothing.
+
+        The writer of a process that was forked from the one which made it is not this process's to
+        close: its files belong to the parent.
+        """
+        if self.closed or not self.in_this_process:
+            self.closed = True
+            return
+        self.closed = True
         with suppress(queue.Full):
             self._queue.put(None, timeout=_CLOSE_TIMEOUT_S)
         self._thread.join(timeout=_CLOSE_TIMEOUT_S)
-        for file in self._files.values():
-            with suppress(Exception):
-                file.flush()
-                file.close()
+        self._close_files()
 
     def _run(self) -> None:
+        written = 0
         while True:
             # Queue items: a line, an Event whose setter waits for a flush, or None to stop.
             item = self._queue.get()
@@ -110,6 +145,12 @@ class TraceWriter:
                         item.set()
                     else:
                         self._write(item)
+                        written += 1
+                        if written >= _WRITE_BATCH_LINES:
+                            # A burst longer than a batch is not held in the file buffers until the queue
+                            # runs dry: under a sustained load it never does.
+                            self._flush_files()
+                            written = 0
                     try:
                         item = self._queue.get_nowait()
                     except queue.Empty:
@@ -118,6 +159,7 @@ class TraceWriter:
             except Exception as exc:  # the writer outlives a failed line or flush
                 self._stop(exc)
             if item is None:
+                self._close_files()
                 return
 
     def _stop(self, exc: Exception) -> None:
@@ -130,21 +172,35 @@ class TraceWriter:
         if self.stopped is not None:
             return
         try:
-            file = self._files.get(thread_id)
-            if file is None:
-                Path(self._directory).mkdir(parents=True, exist_ok=True)
-                file = open(  # noqa: SIM115
-                    os.path.join(self._directory, f"log_pid_{os.getpid()}_tid_{thread_id}.log"), "a", encoding="utf-8"
-                )
-                self._files[thread_id] = file
-            file.write(line + "\n")
+            with self._files_lock:
+                file = self._files.get(thread_id)
+                if file is None:
+                    Path(self._directory).mkdir(parents=True, exist_ok=True)
+                    file = open(  # noqa: SIM115
+                        os.path.join(self._directory, f"log_pid_{os.getpid()}_tid_{thread_id}.log"),
+                        "a",
+                        encoding="utf-8",
+                    )
+                    self._files[thread_id] = file
+                file.write(line + "\n")
         except OSError as exc:
             self._stop(exc)
 
     def _flush_files(self) -> None:
-        for file in self._files.values():
-            with suppress(OSError):
+        with self._files_lock:
+            for file in self._files.values():
+                with suppress(OSError):
+                    file.flush()
+
+    def _close_files(self) -> None:
+        """Close the files of this process once: whichever of ``close`` and the writer gets here first
+        takes them out of ``_files``, and the other one finds none left."""
+        with self._files_lock:
+            files, self._files = self._files, {}
+        for file in files.values():
+            with suppress(Exception):
                 file.flush()
+                file.close()
 
 
 _writer: TraceWriter | None = None
@@ -154,15 +210,23 @@ _writer_lock = threading.Lock()
 def _get_writer() -> TraceWriter:
     global _writer
     with _writer_lock:
+        if _writer is not None and not _writer.in_this_process:
+            # A process forked from the one that made the writer inherited the object, not its thread.
+            _writer = None
         if _writer is None:
             _writer = TraceWriter(trace_output_directory)
         return _writer
 
 
 def flush_trace() -> None:
-    """Wait until every record written so far reached its file."""
-    if _writer is not None:
-        _writer.flush()
+    """Wait until every record written so far reached its file.
+
+    A process forked from the one that wrote them has no records of its own: it must not make a writer
+    (with a thread of that process) just to flush an empty queue.
+    """
+    writer = _writer  # bound once: the writer of the check is the writer of the call
+    if writer is not None and writer.in_this_process:
+        writer.flush()
 
 
 def _log_line(message: str) -> None:

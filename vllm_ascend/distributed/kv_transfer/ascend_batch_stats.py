@@ -11,11 +11,15 @@ synchronous pool lookups ``[lookup_ms, lookups, longest_lookup_ms]``; one of ``_
 step of the worker ``[load_ms, requests]``.
 """
 
+import contextlib
+import copy
 import threading
 import time
 from collections.abc import Callable, Sequence
 from math import ceil
 from typing import Any
+
+from vllm.logger import logger
 
 ASCEND_KEY_PREFIX = "_ascend_"
 P2P_SLOW_BATCH_KEY = f"{ASCEND_KEY_PREFIX}p2p_slow_batch"
@@ -44,9 +48,12 @@ _SERIES = (
     (POOL_LOAD_KEY, "p90_ms", "ascend_store_pool_load_p90_ms"),
     (POOL_LOAD_KEY, "requests", "ascend_store_pool_load_requests"),
 )
-# Stat objects are recorded into, swapped and cloned under this lock: worker threads record their batches
-# while the statistics interval hands them out.
-BATCH_STATS_LOCK = threading.RLock()
+# Each stat object has a lock of its own (``AscendBatchStats.batch_lock``): its recordings, its hand-out and
+# its merge run under it, so the pull worker of one connector never waits for the statistics interval of
+# another. The lock is made on first use and left out when the object is pickled to the engine core and the
+# logger process; this lock guards the making only.
+_LOCK_MAKER = threading.Lock()
+_LOCK_ATTR = "_ascend_batch_lock"
 
 
 def new_batch_stats(key: str) -> dict[str, Any]:
@@ -57,25 +64,27 @@ def new_batch_stats(key: str) -> dict[str, Any]:
 
 
 def record_sample(key: str, stats: dict[str, Any], sample: Sequence[float]) -> None:
-    """Count one observation of ``key`` into its raw ``stats``: its samples and its figures."""
-    with BATCH_STATS_LOCK:
-        samples = stats.setdefault(_SAMPLES, [])
-        samples.append(list(sample))
-        del samples[:-MAX_SAMPLES]
-        duration = sample[0]
-        if key == P2P_SLOW_BATCH_KEY:
-            # Every bucket counts here; the slow batches alone feed the figures below.
-            stats["buckets"] += 1
-            stats["bucket_max_ms"] = max(stats["bucket_max_ms"], duration)
-            if duration <= SLOW_BATCH_THRESHOLD_MS and not sample[2]:
-                return
-            stats["slow_bytes"] += sample[1]
-            stats["slow_failed"] += sample[2]
-        stats["count"] += 1
-        stats["total_ms"] += duration
-        stats["max_ms"] = max(stats["max_ms"], duration)
-        for name, column in _POOL_FIGURES.get(key, {}).items():
-            stats[name] = max(stats[name], sample[column]) if name.endswith("_ms") else stats[name] + sample[column]
+    """Count one observation of ``key`` into its raw ``stats``: its samples and its figures.
+
+    The caller holds the lock of the stat object the raw figures belong to (``AscendBatchStats.record_batch``).
+    """
+    samples = stats.setdefault(_SAMPLES, [])
+    samples.append(list(sample))
+    del samples[:-MAX_SAMPLES]
+    duration = sample[0]
+    if key == P2P_SLOW_BATCH_KEY:
+        # Every bucket counts here; the slow batches alone feed the figures below.
+        stats["buckets"] += 1
+        stats["bucket_max_ms"] = max(stats["bucket_max_ms"], duration)
+        if duration <= SLOW_BATCH_THRESHOLD_MS and not sample[2]:
+            return
+        stats["slow_bytes"] += sample[1]
+        stats["slow_failed"] += sample[2]
+    stats["count"] += 1
+    stats["total_ms"] += duration
+    stats["max_ms"] = max(stats["max_ms"], duration)
+    for name, column in _POOL_FIGURES.get(key, {}).items():
+        stats[name] = max(stats[name], sample[column]) if name.endswith("_ms") else stats[name] + sample[column]
 
 
 def batch_observed(key: str, stats: dict[str, Any] | None) -> bool:
@@ -109,7 +118,7 @@ def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str,
 def summarize_batch_stats(key: str, stats: dict[str, Any] | None) -> dict[str, Any]:
     """The figures a consumer reads for ``key``: those of every observation and the percentiles of the kept samples."""
     if stats and _SAMPLES not in stats:
-        return stats  # a summary that reached the logger process
+        return dict(stats)  # a summary that reached the logger process: a copy, the consumer keeps it
     figures = dict(stats or new_batch_stats(key))
     samples = figures.pop(_SAMPLES)
     summary = {name: value if isinstance(value, int) else round(float(value), 3) for name, value in figures.items()}
@@ -142,8 +151,31 @@ class AscendBatchStats:
     """The ``_ascend_`` keys in the ``data`` of a connector's stat class: recording, the payload without the
     samples and the merge; the other series of the stat class stay its own."""
 
+    @property
+    def batch_lock(self) -> threading.RLock:
+        """The lock of this stat object, made on first use.
+
+        The stat classes are dataclasses whose ``__init__`` does not call this mixin, so the lock cannot be
+        made there; it is made under ``_LOCK_MAKER`` the first time the object records, is handed out or
+        merges, and stays with the object from then on.
+        """
+        lock = self.__dict__.get(_LOCK_ATTR)
+        if lock is None:
+            with _LOCK_MAKER:
+                lock = self.__dict__.setdefault(_LOCK_ATTR, threading.RLock())
+        return lock
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A lock is meaningless in the process that restores the object (the engine core, the logger): it is
+        # left out here, and the restored object makes one of its own.
+        state = self.__dict__.copy()
+        state.pop(_LOCK_ATTR, None)
+        return state
+
     def record_batch(self, key: str, *sample: float) -> None:
-        with BATCH_STATS_LOCK:  # the stat dict is taken under the lock a swap hands it out with
+        # A worker thread records its batches while the statistics interval hands the object out: both
+        # take the lock of this object.
+        with self.batch_lock:
             record_sample(key, self.data.setdefault(key, new_batch_stats(key)), sample)
 
     def record_bucket_transfer(self, elapsed_ms: float, bytes_transferred: int, failed: bool) -> None:
@@ -161,38 +193,84 @@ class AscendBatchStats:
             self.record_batch(POOL_LOAD_KEY, load_ms, requests)
 
     def is_empty(self) -> bool:
-        # Content is an observed batch key, a non-empty list (a series) or a value of another type: a counter
-        # is content even when it is zero, so that a gauge which went back to zero is still reported.
-        return not any(
-            batch_observed(key, value) if isinstance(value, dict) else bool(value) if isinstance(value, list) else True
-            for key, value in self.data.items()
-        )
+        """Whether ``data`` holds nothing to report.
+
+        Content is an observed batch key, a non-empty list (a series) or a value of another type: a counter
+        is content even when it is zero, so that a gauge which went back to zero is still reported. A batch
+        key that is ``None`` or an empty batch dict holds no observation and is not content. A worker thread
+        may be recording into this object while the question is asked: the answer is taken under the lock.
+        """
+        with self.batch_lock:
+            for key, value in self.data.items():
+                if value is None:
+                    continue  # a batch key with nothing behind it
+                if isinstance(value, dict):
+                    if key in ASCEND_BATCH_STATS_KEYS:
+                        if batch_observed(key, value):
+                            return False
+                    elif value:
+                        return False
+                elif isinstance(value, list):
+                    if value:
+                        return False
+                else:
+                    return False  # a counter or a gauge, zero included
+            return True
 
     def to_dict(self) -> dict[str, Any]:
-        """The payload of these stats: every batch key that holds observations, as its summary."""
-        data = dict(self.data)
-        summaries = {
-            key: summarize_batch_stats(key, data.pop(key))
-            for key in ASCEND_BATCH_STATS_KEYS
-            if batch_observed(key, data.get(key))
-        }
-        return data | summaries
+        """The payload of these stats: every batch key that holds observations, as its summary; no samples.
+
+        A batch key without an observation is left out: its raw figures (with the empty sample list) are
+        the business of the process that recorded them and do not travel. The payload is one moment of
+        the object: it is taken under the lock, so no figure of it belongs to two, and every mutable
+        value of it is a copy, so no series of the object is shared with a consumer or a recording
+        thread.
+        """
+        with self.batch_lock:
+            data = dict(self.data)
+            for key, value in data.items():
+                if key not in ASCEND_BATCH_STATS_KEYS:
+                    data[key] = copy.deepcopy(value)
+            for key in ASCEND_BATCH_STATS_KEYS:
+                stats = data.pop(key, None)
+                if batch_observed(key, stats):
+                    data[key] = summarize_batch_stats(key, stats)
+            return data
 
     def merge_ascend_batch_stats(self, other: Any) -> Any:
-        """Add the batch observations of ``other`` to these stats; returns ``self``."""
-        for key in ASCEND_BATCH_STATS_KEYS:
-            if key in other.data:
-                self.data[key] = merge_batch_stats(key, self.data.get(key), other.data[key])
-        return self
+        """Add the batch observations of ``other`` to these stats; returns ``self``.
+
+        A key only ``other`` carries is added, one only these stats carry stays as it is; a key neither
+        side observed stays out of ``data`` (the merge of two empty sides is nothing, not ``None``). An
+        ``other`` without this mixin (the plain upstream stats the logger aggregates) carries no
+        ``batch_lock`` and is merged under the lock of this object alone. Both objects are locked for
+        the merge, and in one order: a recording that runs against it is counted, and two merges that
+        run against each other (each one merging the other) cannot deadlock. An object merged into
+        itself takes its lock once.
+        """
+        first = self.batch_lock
+        second = getattr(other, "batch_lock", None)
+        if second is None or second is first:
+            second = contextlib.nullcontext()  # no second object to lock: the one lock is taken once
+        elif id(second) < id(first):
+            first, second = second, first
+        with first, second:
+            for key in ASCEND_BATCH_STATS_KEYS:
+                if key in other.data:
+                    merged = merge_batch_stats(key, self.data.get(key), other.data[key])
+                    if merged is not None:
+                        self.data[key] = merged
+            return self
 
 
 class SyncPoolBatchStats:
     """The lookups of the scheduler side and the loads of the worker side of a connector whose synchronous pool
     keeps the step waiting. ``time_lookups`` and ``time_loads`` switch a side on; the batches go into stat
-    objects of the connector's own stat class, and ``take`` hands out the one recorded since its last call."""
+    objects of the connector's own stat class, and ``take`` hands out what was recorded since its last call."""
 
     def __init__(self, new_stats: Callable[[], Any]) -> None:
         self._new_stats = new_stats
+        self._lock = threading.RLock()
         self._interval = [0.0, 0, 0.0]  # lookup_ms, lookups, longest_lookup_ms of the current scheduler interval
         self._lookups: Any | None = None
         self._loads: Any | None = None
@@ -203,15 +281,24 @@ class SyncPoolBatchStats:
     def time_loads(self) -> None:
         self._loads = self._new_stats()
 
-    @staticmethod
-    def _timed(call: Callable[..., Any], args: tuple, note: Callable[..., None]) -> Any:
-        """Run ``call(*args)``; ``note`` gets the duration in ms and ``args``, also when the call raises."""
+    def _timed(self, call: Callable[..., Any], args: tuple, note: Callable[..., None]) -> Any:
+        """Run ``call(*args)``; ``note`` gets the duration in ms and ``args``, also when the call raises.
+
+        The note is statistics: when it fails, its error is reported once and never replaces the exception
+        or the result of the call.
+        """
         started = time.perf_counter()
         try:
             return call(*args)
         finally:
-            with BATCH_STATS_LOCK:
-                note((time.perf_counter() - started) * 1000, *args)
+            try:
+                with self._lock:
+                    note((time.perf_counter() - started) * 1000, *args)
+            except Exception as exc:
+                logger.error_once(
+                    "ascend_batch_stats: the duration of a synchronous pool lookup or load is not recorded (%s)",
+                    type(exc).__name__,
+                )
 
     def time_lookup(self, lookup: Callable[..., Any], *args: Any) -> Any:
         """Run ``lookup(*args)``; its duration is one lookup of the current scheduler interval."""
@@ -233,12 +320,50 @@ class SyncPoolBatchStats:
         self._loads.record_pool_load_step(load_ms, requests)
 
     def take(self) -> Any | None:
-        """The stat object of the lookups or the loads since the last call, or ``None`` without observations."""
-        with BATCH_STATS_LOCK:
+        """The stat object of the lookups and the loads since the last call, or ``None`` without observations.
+
+        Lookups and loads are timed in different processes in production (the scheduler's and the
+        worker's), so one call usually returns one of the two; a process that times both gets both, in
+        one stat object.
+        """
+        with self._lock:
             lookups, self._lookups = self._lookups, None if self._lookups is None else self._new_stats()
             loads, self._loads = self._loads, None if self._loads is None else self._new_stats()
             if lookups is not None:
                 lookups.record_pool_lookup_interval(*self._interval)
                 self._interval = [0.0, 0, 0.0]
-        stats = lookups if lookups is not None else loads
-        return None if stats is None or stats.is_empty() else stats
+        if lookups is None:
+            return None if loads is None or loads.is_empty() else loads
+        if loads is not None and not loads.is_empty():
+            lookups.aggregate(loads)
+        return None if lookups.is_empty() else lookups
+
+
+class _NoPoolBatchStats(SyncPoolBatchStats):
+    """The pool batch statistics of a connector whose ``__init__`` switched no side on (a shell built
+    without it): nothing is timed and nothing is handed out, whatever a holder of the object does.
+
+    It is the class default of the AscendStore connectors, so it is shared by every such connector and
+    must carry no state a holder could change: every method that would record or hand out does nothing.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(new_stats=None)
+
+    def time_lookups(self) -> None:
+        return None
+
+    def time_loads(self) -> None:
+        return None
+
+    def time_lookup(self, lookup: Callable[..., Any], *args: Any) -> Any:
+        return lookup(*args)
+
+    def time_load(self, load: Callable[[Any], Any], metadata: Any) -> Any:
+        return load(metadata)
+
+    def take(self) -> Any | None:
+        return None
+
+
+NO_POOL_BATCH_STATS = _NoPoolBatchStats()

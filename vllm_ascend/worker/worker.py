@@ -1089,13 +1089,11 @@ class NPUWorker(GPUWorker):
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
-        # get_output is guarded by the fault barrier. An output whose step the model runner timed carries
-        # that barrier in its class already (step_timing.attach_step_timing).
-        if (
-            self.parallel_config.enable_fault_tolerance
-            and isinstance(output, AsyncOutput)
-            and not isinstance(output, AscendAsyncOutput)
-        ):
+        # get_output is guarded by the fault barrier. The exact class is matched: AsyncOutput itself
+        # defines get_output, so a class-level test for it would match every output and drop the barrier
+        # of the plain ones. A subclass of it (the step timing attaches one with a get_output of its
+        # own) keeps its class: overwriting it would drop that get_output.
+        if self.parallel_config.enable_fault_tolerance and type(output) is AsyncOutput:
             output.__class__ = AscendAsyncOutput
         return output
 

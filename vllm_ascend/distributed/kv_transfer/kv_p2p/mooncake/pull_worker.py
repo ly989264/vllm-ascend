@@ -38,7 +38,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import BATCH_STATS_LOCK
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
@@ -1456,11 +1455,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_start_time = time.perf_counter()
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
         bucket_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
-        # Read and recorded under the lock the worker swaps the object with: a bucket never lands in a handed-out one.
-        with BATCH_STATS_LOCK:
-            bucket_stats = getattr(self, "bucket_stats", None)
-            if bucket_stats is not None:
-                bucket_stats.record_bucket_transfer(bucket_elapsed_ms, int(lengths.sum()), failed=ret < 0)
+        # The object is read, then the bucket is recorded under the lock of that object, the one the worker
+        # swaps it out under: a bucket never lands in an object that was handed out already.
+        bucket_stats = getattr(self, "bucket_stats", None)
+        if bucket_stats is not None:
+            bucket_stats.record_bucket_transfer(bucket_elapsed_ms, int(lengths.sum()), failed=ret < 0)
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(
@@ -1653,14 +1652,16 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """The worker's transfer statistics plus the transfer buckets of its receiving thread."""
         stats = super().get_kv_connector_stats()
-        # The receiving thread is read by name: a build that renamed it is reported once, not on every interval.
-        thread = getattr(self, "_recving_thread", None)
-        if thread is None:
+        # The receiving thread is read by name: a build that renamed it (the attribute is gone) is reported
+        # once, not on every interval. A worker that only produces has no receiving thread (``None``): that is
+        # by design and no report.
+        if not hasattr(self, "_recving_thread"):
             logger.error_once(
                 "ascend_diag_selfcheck item=mooncake.receiving_thread result=missing: %s has no _recving_thread "
                 "in this build; the transfer buckets of its receiving thread are not reported",
                 type(self).__name__,
             )
+        thread = getattr(self, "_recving_thread", None)
         # The thread records its buckets under the lock clone_and_reset swaps them with.
         buckets = thread.bucket_stats.clone_and_reset() if getattr(thread, "bucket_stats", None) else None
         return (

@@ -33,7 +33,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import SyncPoolBatchStats
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import NO_POOL_BATCH_STATS, SyncPoolBatchStats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
 )
@@ -182,7 +182,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     shared_pool_enabled = False
     # Neither side is switched on until ``__init__`` does it for a synchronous pool.
-    _pool_batch_stats = SyncPoolBatchStats(AscendStoreKVConnectorStats)
+    _pool_batch_stats = NO_POOL_BATCH_STATS
 
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:

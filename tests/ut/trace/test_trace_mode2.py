@@ -376,8 +376,9 @@ def test_closing_the_wrapped_stream_closes_the_stream_of_the_serving_layer():
 
 
 def _owner(target):
-    module = importlib.import_module(target.module)
-    return getattr(module, target.class_name) if target.class_name else module
+    """The module or class the patcher wraps a target on: for a class whose module-level name a patch
+    rebound (``Scheduler``), the upstream class that name's ``__mro__`` leads to."""
+    return patcher._resolve_owner(target)
 
 
 @pytest.mark.parametrize("scope", ["platform", "worker"])

@@ -51,7 +51,7 @@ class MooncakeKVConnectorStats(batch.AscendBatchStats, KVConnectorStats):
         self.data["num_failed_transfers"].append(1)
 
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
-        with batch.BATCH_STATS_LOCK:  # a worker thread may be recording a transfer bucket
+        with self.batch_lock:  # a worker thread may be recording a transfer bucket into this object
             previous = copy.copy(self)
             self.reset()
         return previous
