@@ -139,7 +139,12 @@ def _patch_chat_stream_generator() -> None:
     logger.info("Trace patched OpenAIServingChat.chat_completion_stream_generator")
 
 
-def chat_trace_request_id(request: Any, raw_request: Any = None) -> str | None:
+# Sentinel for "no raw_request argument at all": a direct call create_chat_completion(request,
+# raw_request=None) must still fall back to request.request_id like vLLM's _base_request_id.
+_UNSET: Any = object()
+
+
+def chat_trace_request_id(request: Any, raw_request: Any = _UNSET) -> str | None:
     """Return the request id vLLM 0.35.0 uses for ``request``, without touching the request.
 
     ``create_chat_completion`` builds ``chatcmpl-<X-Request-Id header or request.request_id>``
@@ -149,9 +154,9 @@ def chat_trace_request_id(request: Any, raw_request: Any = None) -> str | None:
     response carries, and the exit operation of ``create_chat_completion`` writes the
     arrival record from ``request_id_from_response``.
     """
-    if raw_request is None:
+    if raw_request is _UNSET:
         return _CURRENT_CHAT_TRACE_REQUEST.get()
-    headers = getattr(raw_request, "headers", None)
+    headers = None if raw_request is None else getattr(raw_request, "headers", None)
     try:
         base_id = headers.get("X-Request-Id") if headers is not None else None
     except Exception:

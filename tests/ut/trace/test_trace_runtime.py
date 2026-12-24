@@ -24,6 +24,7 @@ import importlib
 import logging
 import os
 import re
+import signal
 import threading
 import time
 from contextlib import contextmanager
@@ -391,10 +392,11 @@ def test_threads_share_one_file_per_process(trace_dir):
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - <<<Action: .*", content.splitlines()[0])
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="nowhere to count fds")
+@pytest.mark.skipif(not any(os.path.isdir(d) for d in ("/proc/self/fd", "/dev/fd")), reason="nowhere to count fds")
 def test_fd_count_is_stable_across_thread_churn(trace_dir):
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"  # macOS uses /dev/fd
     trace_utils.log_action("warmup", "req-0")
-    baseline = len(os.listdir("/proc/self/fd"))
+    baseline = len(os.listdir(fd_dir))
 
     for _ in range(3):
         threads = [threading.Thread(target=lambda: trace_utils.log_action("a", "r")) for _ in range(8)]
@@ -402,7 +404,7 @@ def test_fd_count_is_stable_across_thread_churn(trace_dir):
             thread.start()
             thread.join()
 
-    assert len(os.listdir("/proc/self/fd")) == baseline
+    assert len(os.listdir(fd_dir)) == baseline
 
 
 def test_close_trace_writers_closes_and_reopens_the_same_file(trace_dir):
@@ -440,6 +442,23 @@ def test_forked_child_writes_to_its_own_file(trace_dir):
         f"log_pid_{os.getpid()}.log",
         f"log_pid_{child_pid}.log",
     }
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_fork_while_locks_are_held_does_not_deadlock_the_child(trace_dir):
+    with trace_utils._HANDLERS_LOCK, _step_key()._LOCK:
+        child_pid = os.fork()  # the child rebinds both locks instead of taking the inherited ones
+    if child_pid == 0:
+        trace_utils.log_action("child", "req-1")
+        _step_key().worker_step_key(_new_request_step())
+        os._exit(0)
+    deadline = time.monotonic() + 10
+    while (reaped := os.waitpid(child_pid, os.WNOHANG)) == (0, 0) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if reaped == (0, 0):  # regression: do not leave the hung child around
+        os.kill(child_pid, signal.SIGKILL)
+        reaped = os.waitpid(child_pid, 0)
+    assert os.waitstatus_to_exitcode(reaped[1]) == 0
 
 
 def test_role_is_unknown_and_underscore_free(monkeypatch):

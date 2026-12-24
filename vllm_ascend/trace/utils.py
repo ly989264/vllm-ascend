@@ -43,9 +43,10 @@ _LOGGER_FORMAT = "%(asctime)s - %(message)s"
 
 
 def _reset_handlers_after_fork() -> None:
-    """In a forked child the inherited handlers hold the parent's file descriptors."""
-    with _HANDLERS_LOCK:
-        _HANDLERS.clear()
+    """In a forked child rebind the registry and the lock: the inherited one may be held."""
+    global _HANDLERS, _HANDLERS_LOCK
+    _HANDLERS_LOCK = threading.Lock()
+    _HANDLERS = {}
 
 
 if hasattr(os, "register_at_fork"):
@@ -57,11 +58,14 @@ def close_trace_writers() -> None:
     with _HANDLERS_LOCK:
         handlers = list(_HANDLERS.values())
         _HANDLERS.clear()
-    for _, logger in handlers:
-        for handler in list(logger.handlers):
-            with suppress(Exception):
-                handler.close()
-            logger.removeHandler(handler)
+        detached = []
+        for _, logger in handlers:
+            for handler in list(logger.handlers):
+                logger.removeHandler(handler)
+                detached.append(handler)
+    for handler in detached:
+        with suppress(Exception):
+            handler.close()
 
 
 def _logger_for(directory: str) -> logging.Logger | None:

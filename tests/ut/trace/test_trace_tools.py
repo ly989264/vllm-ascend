@@ -119,6 +119,7 @@ def test_rows_keep_single_sided_requests_with_a_status(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir()
     _write_request(logs, "full.log", "req-full")  # both sides
+    _write_raw(logs / "p_only.log", "<<<Action: Act; Timestamp:1.2.3; RequestID:bad; Role:p_1")  # malformed on purpose
     _write_request(logs, "p_only.log", "req-p", decode=False)
     _write_request(logs, "d_only.log", "req-d", prefill=False)
     # both API servers saw it, but it never reached an engine on either side
@@ -189,6 +190,7 @@ def test_report_has_no_newline_in_cells_and_ignores_profile_stages(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir()
     _write_request(logs, "full.log", "req-full")
+    _write_raw(logs / "full.log", f"profile_mainmodel: decode_{DECODE_IP}|bad|1.4|400.0|nope")  # malformed on purpose
     # one scheduler step of the decode node (``[]`` reqs_ids -> decode line) and its worker timing
     _write_raw(logs / "full.log", _step_line(f"decode_{DECODE_IP}", "[]"))
     _write_raw(logs / "full.log", f"profile_mainmodel: decode_{DECODE_IP}|1.0|1.4|400.0|{STEP_KEY}")

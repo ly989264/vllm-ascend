@@ -25,6 +25,11 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         source_sheet = config["source_sheet"]
         target_sheet = config["target_sheet"]
 
+        # a single-sided log set writes only one of the two sheets: skip what is missing
+        if not os.path.exists(src_engine) or source_sheet not in pd.ExcelFile(src_engine).sheet_names:
+            print(f"[{target_sheet}] Skipped: {source_sheet!r} sheet not found in {src_engine}")
+            continue
+
         df = pd.read_excel(src_engine, sheet_name=source_sheet)
 
         # numeric columns may carry "-" or "None" placeholders (a decode step without main

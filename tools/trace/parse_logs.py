@@ -106,9 +106,9 @@ def _collect_engine_core_timing(root_dir):
             with open(log_file_path, encoding="latin1") as file:
                 for line in file:
                     if "profile_mainmodel:" in line:
-                        _get_main_model_info(engine_core_info, line)
+                        _record_model_info(engine_core_info, line, "main")
                     elif "profile_mtpmodel:" in line:
-                        _get_mtp_model_info(engine_core_info, line)
+                        _record_model_info(engine_core_info, line, "mtp")
         except Exception as e:
             print(f"Error reading {log_file_path} in timing pre-scan: {str(e)}")
             print(traceback.print_exc())
@@ -131,7 +131,13 @@ def _scan_action_lines(root_dir):
                     if match:
                         action, timestamp, request_id, role = match.groups()
                         role, ip = _split_role(role)
-                        events.append((float(timestamp), request_id.strip(), action.strip(), role, ip))
+                        try:
+                            event_ts = float(timestamp)
+                        except ValueError:
+                            # "1.2.3" passes the regex but is not a float: skip this one
+                            # line instead of aborting the rest of the file
+                            continue
+                        events.append((event_ts, request_id.strip(), action.strip(), role, ip))
         except Exception as e:
             print(f"Error reading {log_file_path}: {str(e)}")
             print(traceback.print_exc())
@@ -149,10 +155,10 @@ def _scan_step_lines(root_dir, engine_core_info):
                 for line in file:
                     # main model info
                     if "profile_mainmodel:" in line:
-                        _get_main_model_info(engine_core_info, line)
+                        _record_model_info(engine_core_info, line, "main")
                     # mtp model info
                     elif "profile_mtpmodel:" in line:
-                        _get_mtp_model_info(engine_core_info, line)
+                        _record_model_info(engine_core_info, line, "mtp")
                     # mode 2 per-stage lines carry no request-level information
                     elif "profile_stages:" in line:
                         continue
@@ -357,7 +363,9 @@ def _decode_engine_step_sheet(pd, decode_engine_step_lines, engine_step_path, wr
             decode_data.append(row)
 
         df_decode = pd.DataFrame(decode_data, columns=decode_engine_step_headers)
-        df_decode["prefix"] = df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False)
+        df_decode["prefix"] = (
+            df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False).fillna("unknown")
+        )
         df_decode.to_excel(writer, sheet_name="decode_engine_step", index=False)
 
         print(f"Successfully parsed decode engine step logs. Added 'decode_engine_step' sheet to {engine_step_path}.")
@@ -411,6 +419,8 @@ def _decode_die_load_sheet(pd, engine_step_path, writer, df_decode):
 
         # Reset index for alignment and add to list
         wide_blocks.append(filtered.reset_index(drop=True))
+    if not wide_blocks:  # every engine_core_str lacked a digit: nothing to pivot
+        return
     final_df = pd.concat(wide_blocks, axis=1)
     final_df.to_excel(writer, sheet_name="decode_die_load", index=False)
     print(f"Successfully parsed decode die load. Added 'decode_die_load' sheet to {engine_step_path}.")
@@ -465,75 +475,47 @@ def _get_action_map() -> dict:
     }
 
 
+_MODEL_TIMING_KEYS = (
+    "main_model_start_time",
+    "main_model_end_time",
+    "execute_main_model_cost_time",
+    "mtp_model_start_time",
+    "mtp_model_end_time",
+    "execute_mtp_model_cost_time",
+)
+
+
 def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
-    # Key must match _get_main_model_info / _get_mtp_model_info: last "|" field is
-    # engine_core_str (the step key of the decode step). Regex search is unsafe
-    # because reqs_ids / lists may contain digit-dash patterns.
+    # Key must match _record_model_info: last "|" field is engine_core_str (the step key of
+    # the decode step). Regex search is unsafe because reqs_ids / lists may contain digit-dash
+    # patterns. An empty key still gets the six timing fields (0.0): the row keeps its shape.
     parts = line.rstrip("\n").split("|")
-    core_str = parts[-1].strip() if parts else ""
-    if core_str:
-        info = engine_core_info.get(
-            core_str,
-            {
-                "main_model_start_time": 0.0,
-                "main_model_end_time": 0.0,
-                "execute_main_model_cost_time": 0.0,
-                "mtp_model_start_time": 0.0,
-                "mtp_model_end_time": 0.0,
-                "execute_mtp_model_cost_time": 0.0,
-            },
-        )
-        line = (
-            line.strip()
-            + "|"
-            + "|".join(
-                str(info.get(key))
-                for key in (
-                    "main_model_start_time",
-                    "main_model_end_time",
-                    "execute_main_model_cost_time",
-                    "mtp_model_start_time",
-                    "mtp_model_end_time",
-                    "execute_mtp_model_cost_time",
-                )
-            )
-        )
+    core_str = parts[-1].strip()
+    info = engine_core_info.get(core_str, dict.fromkeys(_MODEL_TIMING_KEYS, 0.0))
+    line = line.strip() + "|" + "|".join(str(info.get(key)) for key in _MODEL_TIMING_KEYS)
     decode_engine_step_lines.append(line)
     return line
 
 
-def _get_mtp_model_info(engine_core_info, line):
+def _record_model_info(engine_core_info, line, prefix):
+    """Merge one ``profile_mainmodel`` / ``profile_mtpmodel`` timing line into ``engine_core_info``.
+
+    A line whose numbers do not parse is skipped: one malformed line must not abort the
+    rest of the file."""
     parts = line.split("|")
     if len(parts) >= 5:
         core_str = parts[-1].strip()
-        mtp_start = float(parts[1])
-        mtp_end = float(parts[2])
-        mtp_cost = float(parts[3])
+        try:
+            start, end, cost = float(parts[1]), float(parts[2]), float(parts[3])
+        except ValueError:
+            return
         if core_str not in engine_core_info:
             engine_core_info[core_str] = {}
         engine_core_info[core_str].update(
             {
-                "mtp_model_start_time": mtp_start,
-                "mtp_model_end_time": mtp_end,
-                "execute_mtp_model_cost_time": mtp_cost,
-            }
-        )
-
-
-def _get_main_model_info(engine_core_info, line):
-    parts = line.split("|")
-    if len(parts) >= 5:
-        core_str = parts[-1].strip()
-        main_start = float(parts[1])
-        main_end = float(parts[2])
-        main_cost = float(parts[3])
-        if core_str not in engine_core_info:
-            engine_core_info[core_str] = {}
-        engine_core_info[core_str].update(
-            {
-                "main_model_start_time": main_start,
-                "main_model_end_time": main_end,
-                "execute_main_model_cost_time": main_cost,
+                f"{prefix}_model_start_time": start,
+                f"{prefix}_model_end_time": end,
+                f"execute_{prefix}_model_cost_time": cost,
             }
         )
 

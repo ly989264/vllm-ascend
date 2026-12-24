@@ -26,6 +26,7 @@ index nor lock a stream tag the scheduler never sees.
 """
 
 import hashlib
+import os
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -42,6 +43,18 @@ _WORKER_CURRENT_KEY: list[str | None] = [None]
 # ``_context_warmup*``, ``_v2_mixed_warmup*``). ``compile_or_warm_up_model`` runs them through
 # ``execute_model`` on the worker side only; counting them would desynchronise every later key.
 _SYNTHETIC_ID_PREFIXES = ("_dummy_req_", "_warmup", "_context_warmup", "_v2_mixed_warmup")
+
+
+def _reset_after_fork() -> None:
+    """Rebind the state of a forked child: an inherited lock may be held by a dead thread."""
+    global _LOCK, _STEP_STATE, _WORKER_CURRENT_KEY
+    _LOCK = threading.Lock()
+    _STEP_STATE = {side: [None, 0] for side in _SIDES}
+    _WORKER_CURRENT_KEY = [None]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def reset_step_keys() -> None:
@@ -77,7 +90,7 @@ def is_synthetic_step(scheduler_output: Any) -> bool:
     Recognised by an explicit ``is_dummy`` flag or by request ids that all carry a synthetic
     prefix: a step with only ``_warmup*`` / ``_dummy_req_*`` ids never went through a real
     ``schedule()``. A step that mixes a real id with synthetic ones is not synthetic."""
-    if getattr(scheduler_output, "is_dummy", False):
+    if _get(scheduler_output, "is_dummy", False):
         return True
     ids = _step_request_ids(scheduler_output)
     return bool(ids) and all(is_synthetic_id(request_id) for request_id in ids)
