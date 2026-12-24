@@ -27,6 +27,20 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
 
         df = pd.read_excel(src_engine, sheet_name=source_sheet)
 
+        # numeric columns may carry "-" or "None" placeholders (a decode step without main
+        # model timing writes "None"); arithmetic and means must not fail on them
+        numeric_source_cols = [
+            "execute time(ms)",
+            "execute_model_cost_time(ms)",
+            "execute_model_start_time",
+            "execute_model_end_time",
+            "engine_step start",
+            "engine_step end",
+        ]
+        for col in numeric_source_cols:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+
         result = pd.DataFrame()
         result["node"] = df["node"]
         result["total_tokens"] = df["total_tokens"]
@@ -49,7 +63,11 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         avg_rows.append(avg_row)
 
     df_ta = pd.read_excel(src_time, sheet_name="time_analysis")
-    df_ta = df_ta[df_ta["RequestID"].notna()]
+    # drop the Chinese header row the parser prepends, then reset the index: a filtered frame
+    # keeps its old labels, and appending "平均值" with .loc[len(df)] would overwrite the last
+    # request row instead of adding one
+    df_ta = df_ta[df_ta["RequestID"].notna() & (df_ta["RequestID"] != "")]
+    df_ta = df_ta.reset_index(drop=True)
 
     time_cols = [
         "PD api server get request",
