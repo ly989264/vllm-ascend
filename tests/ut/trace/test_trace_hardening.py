@@ -633,3 +633,150 @@ def test_the_profile_line_reads_the_free_block_count_once(monkeypatch):
     #          execute ms|kv usage|kv blocks|start free|end free|freed in the step|step key
     assert int(fields[14]) == 10 and int(fields[15]) == 9
     assert int(fields[16]) == 10 - 9
+
+
+# ---- audit fixes: MTP step key, RecomputeScheduler dedup, BalanceScheduler, sanitization, O_NOFOLLOW, FD cap -
+
+
+def test_profile_mtpmodel_inherits_step_key_from_execute_model(monkeypatch):
+    """[P0-4] InputBatch passed to speculator.propose() has no engine_core_str; on_propose_exit must
+    read the active step key stashed by on_execute_model_enter."""
+    monkeypatch.setenv("ROLE", "decode")
+    monkeypatch.setattr(hooks, "ip_str", lambda: "10.0.0.1")
+    lines = []
+    monkeypatch.setattr(hooks, "log_raw", lines.append)
+    clock = iter([10.0, 10.2, 10.3, 10.4])
+    monkeypatch.setattr(hooks, "now", lambda: next(clock))
+
+    runner = SimpleNamespace()
+    speculator = SimpleNamespace()
+    sched_output = SimpleNamespace(engine_core_str="42-10.0", total_num_scheduled_tokens=4)
+    input_batch = SimpleNamespace(num_tokens=4, req_ids=["r1"])  # no engine_core_str
+
+    hooks.on_execute_model_enter(runner, {"scheduler_output": sched_output})
+    hooks.on_execute_model_exit(runner, {"scheduler_output": sched_output}, None)
+    hooks.on_propose_enter(speculator, {"input_batch": input_batch})
+    hooks.on_propose_exit(speculator, {"input_batch": input_batch}, None)
+
+    assert len(lines) == 2
+    assert lines[0].startswith("profile_mainmodel: decode_10.0.0.1|") and lines[0].endswith("|42-10.0")
+    assert lines[1].startswith("profile_mtpmodel: decode_10.0.0.1|") and lines[1].endswith("|42-10.0")
+
+
+def test_recompute_scheduler_update_from_output_is_not_duplicated_in_platform_targets():
+    """[P0-4] RecomputeScheduler.update_from_output delegates to super().update_from_output(), so only
+    Scheduler.update_from_output should be wrapped (no double-firing)."""
+    target_keys = [(t.class_name, t.function) for t in hooks.PLATFORM_TARGETS]
+    assert ("RecomputeScheduler", "schedule") in target_keys
+    assert ("RecomputeScheduler", "update_from_output") not in target_keys
+    assert ("Scheduler", "update_from_output") in target_keys
+    assert ("BalanceScheduler", "schedule") in target_keys
+
+
+def test_balance_scheduler_schedule_fires_once_when_enabled_and_once_when_disabled(monkeypatch):
+    """[P0-4] BalanceScheduler.schedule runs its own body when _balance_enabled=True and delegates to
+    super().schedule() when _balance_enabled=False; hooks must fire exactly once in both modes."""
+    monkeypatch.setenv("ROLE", "prefill")
+    actions = []
+    monkeypatch.setattr(hooks, "log_action", lambda action, request_id, role=None: actions.append((action, request_id)))
+
+    output = SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="r1")], scheduled_cached_reqs=None)
+    sched = SimpleNamespace(
+        _balance_enabled=True,
+        waiting=[SimpleNamespace(request_id="w1")],
+        kv_cache_manager=SimpleNamespace(block_pool=SimpleNamespace(get_num_free_blocks=lambda: 5)),
+    )
+
+    hooks.on_balance_schedule_enter(sched, {})
+    hooks.on_balance_schedule_exit(sched, {}, output)
+    assert actions == [
+        ("try to schedule in waiting queue", "w1"),
+        ("success add to seq groups", "r1"),
+        ("Prefill start execute_model", "r1"),
+    ]
+
+    # When _balance_enabled is False, BalanceScheduler hooks are a no-op because super().schedule() fires.
+    actions.clear()
+    sched._balance_enabled = False
+    hooks.on_balance_schedule_enter(sched, {})
+    hooks.on_balance_schedule_exit(sched, {}, output)
+    assert actions == []
+
+
+def test_trace_fields_sanitize_delimiters_newlines_and_cap_length(trace_dir, monkeypatch):
+    """[P1-7] Malicious X-Request-Id / request_id / action / role values cannot inject forged trace lines."""
+    monkeypatch.setattr(trace_utils, "ip_str", lambda: "10.0.0.1")
+    injected = "req-1\n<<<Action: Fake; Timestamp:0; RequestID:victim; Role:prefill_1.2.3.4\r;a|b"
+    normalized = trace_utils.normalize_request_id(injected)
+    assert "\n" not in normalized and "\r" not in normalized and ";" not in normalized and "|" not in normalized
+    assert len(trace_utils.normalize_request_id("x" * 500)) == trace_utils._MAX_FIELD_LEN
+
+    req = SimpleNamespace(request_id=None)
+    raw_req = SimpleNamespace(headers={"X-Request-Id": "bad\n;id|here"})
+    chat_id = trace_utils.get_or_set_chat_request_id(req, raw_req)
+    assert "\n" not in chat_id and ";" not in chat_id and "|" not in chat_id
+
+    trace.log_action("Act;\n|ion", injected, role="pre;\n|fill")
+    trace.flush_trace()
+    lines = [line for path in trace_dir.glob("log_pid_*.log") for line in path.read_text().splitlines()]
+    assert len(lines) == 1  # no injected second line
+    # Parser regex sees exactly one record with sanitized action/request_id/role (never a forged Fake/victim record).
+    import regex as re
+
+    matches = re.findall(r"<<<Action: (.*?); Timestamp:([\d.]+); RequestID:([^;]+)(?:; Role:(\S+))?", lines[0])
+    assert len(matches) == 1
+    assert matches[0][0] == "Act_ion"
+    assert matches[0][2] == normalized
+    assert matches[0][3] == "pre_fill_10.0.0.1"
+
+
+def test_trace_writer_refuses_symlinks_and_sets_restrictive_permissions(tmp_path, monkeypatch):
+    """[P1-4] TraceWriter creates directories with 0o700, log files with 0o600, and refuses symlinks."""
+    out_dir = tmp_path / "secure_trace"
+    monkeypatch.setattr(trace_utils, "trace_output_directory", str(out_dir))
+    monkeypatch.setattr(trace_utils, "_writer", None)
+    try:
+        trace.log_action("Start pull kv", "req-1")
+        trace.flush_trace()
+        assert (out_dir.stat().st_mode & 0o777) == 0o700
+        log_files = list(out_dir.glob("log_pid_*.log"))
+        assert len(log_files) == 1
+        assert (log_files[0].stat().st_mode & 0o777) == 0o600
+    finally:
+        if trace_utils._writer is not None:
+            trace_utils._writer.close()
+            monkeypatch.setattr(trace_utils, "_writer", None)
+
+    # Pre-placed symlink at the target log filename must not be followed.
+    sym_dir = tmp_path / "sym_trace"
+    sym_dir.mkdir(mode=0o700)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched")
+    target = sym_dir / f"log_pid_{os.getpid()}_tid_{threading.get_ident()}.log"
+    target.symlink_to(victim)
+
+    monkeypatch.setattr(trace_utils, "trace_output_directory", str(sym_dir))
+    monkeypatch.setattr(trace_utils, "_writer", None)
+    try:
+        trace.log_action("Start pull kv", "req-2")
+        writer = trace_utils._writer
+        _wait_until(lambda: writer.stopped is not None)
+        assert victim.read_text() == "untouched"
+    finally:
+        if trace_utils._writer is not None:
+            trace_utils._writer.close()
+            monkeypatch.setattr(trace_utils, "_writer", None)
+
+
+def test_trace_writer_bounds_open_file_descriptors_across_many_threads(trace_dir):
+    """[P1-4] Writing from more threads than _MAX_OPEN_FILES evicts old handles so FDs stay bounded."""
+    writer = trace_utils._get_writer()
+    num_tids = trace_utils._MAX_OPEN_FILES + 20
+    for tid in range(1, num_tids + 1):
+        writer._queue.put((tid, f"line-from-tid-{tid}"))
+    writer.flush()
+
+    assert len(writer._files) <= trace_utils._MAX_OPEN_FILES
+    written_files = list(trace_dir.glob("log_pid_*.log"))
+    assert len(written_files) == num_tids
+    assert sum(len(f.read_text().splitlines()) for f in written_files) == num_tids

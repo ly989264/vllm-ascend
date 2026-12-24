@@ -111,13 +111,19 @@ def _make_timed(segment: int, on_self: bool = False, reentrant: bool = False) ->
                     _IN_LOOKUP.reset(token)
             try:
                 request = self if on_self else _arg(args, kwargs, 0, "request")
+                elapsed_us = round((time.monotonic_ns() - start_ns) / 1000)
                 pending = getattr(request, "_ascend_sched_pending", None)
                 if pending is None:
                     pending = request._ascend_sched_pending = [0, 0, 0]
-                pending[segment] += round((time.monotonic_ns() - start_ns) / 1000)
+                pending[segment] += elapsed_us
                 timed = _TIMED.get()
                 if timed is not None:
                     timed.append(request)
+                else:
+                    # Work timed outside schedule() (e.g. Request.__init__ or append_output_token_ids
+                    # block hashing) must also credit outer so schedule.other reflects only true
+                    # in-schedule() residual time.
+                    request._ascend_sched_out_us = getattr(request, "_ascend_sched_out_us", 0) + elapsed_us
             except Exception as exc:
                 _report(original.__qualname__, exc)
             return result
@@ -145,7 +151,7 @@ def _fold_schedule(scheduler: Any, scheduler_output: Any, outer_us: int, timed: 
         index = 0 if first else 1
         if groups[index] is None:
             groups[index] = [0, 0, 0, 0]
-        groups[index][0] += outer_us
+        groups[index][0] += outer_us + request.__dict__.pop("_ascend_sched_out_us", 0)
         for segment, value in enumerate(request.__dict__.pop("_ascend_sched_pending", ())):
             groups[index][segment + 1] += value
 
@@ -158,6 +164,8 @@ def _drop_pending(request: Any) -> None:
     """
     with contextlib.suppress(Exception):
         del request._ascend_sched_pending
+    with contextlib.suppress(Exception):
+        del request._ascend_sched_out_us
 
 
 def _wrap_scheduler_init(original: Any) -> Any:
@@ -264,14 +272,16 @@ def _build_diag(request: Any) -> dict[str, Any]:
     rest = getattr(request, "_ascend_rest", None)
     sched = getattr(request, "_ascend_sched", None) or (None, None)
     kv = getattr(request, "_ascend_kv", None)
+    if rest is not None:
+        rest_row = [rest[stage] for stage in _STAGES] + [rest["steps"], rest["tokens"]]
+    elif first is not None:
+        rest_row = [None] * len(_STAGES) + [0, 0]
+    else:
+        rest_row = [None] * (len(_STAGES) + 2)
     return {
         "v": 1,
         "first": [first[stage] for stage in _STAGES] if first is not None else [None] * len(_STAGES),
-        "rest": (
-            [rest[stage] for stage in _STAGES] + [rest["steps"], rest["tokens"]]
-            if rest is not None
-            else [None] * len(_STAGES) + [0, 0]
-        ),
+        "rest": rest_row,
         "sched": [value for group in sched for value in _sched_group(group)],
         "kv": list(kv[2:]) if kv is not None else [None] * 3,
     }
@@ -352,10 +362,13 @@ def _wrap_add_request(original: Any) -> Any:
     return wrapper
 
 
-def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
+def _record_finished(self: Any, args: tuple, kwargs: dict, *, before: int | None = None) -> None:
     # Keyed by the index of the request's ``FinishedRequestStats``, so the children of an n > 1 request keep one each.
     iteration_stats = _arg(args, kwargs, 2, "iteration_stats", default=None)
     if iteration_stats is None:  # vLLM passes None when it does not collect stats
+        return
+    after = len(iteration_stats.finished_requests)
+    if after == 0 or (before is not None and after <= before):
         return
     req_state = _arg(args, kwargs, 0, "req_state")
     sidecar = getattr(req_state, "_ascend_frontend", None) or {}
@@ -363,7 +376,7 @@ def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
     finished = getattr(iteration_stats, "_ascend_finished", None)
     if finished is None:
         finished = iteration_stats._ascend_finished = {}
-    finished[len(iteration_stats.finished_requests) - 1] = {
+    finished[after - 1] = {
         "engine": getattr(req_state, "_ascend_diag", None),
         "num_local_cached_tokens": sidecar.get("num_local_cached_tokens"),
         "num_external_cached_tokens": sidecar.get("num_external_cached_tokens"),
@@ -377,11 +390,32 @@ def _record_finished(self: Any, args: tuple, kwargs: dict) -> None:
     }
 
 
-def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
+def _wrap_update_stats_from_finished(original: Any) -> Any:
+    @functools.wraps(original)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        before: int | None = None
+        try:
+            iteration_stats = _arg(args, kwargs, 2, "iteration_stats", default=None)
+            if iteration_stats is not None:
+                before = len(iteration_stats.finished_requests)
+        except Exception as exc:
+            _report(wrapper.__qualname__, exc)
+        result = original(self, *args, **kwargs)
+        try:
+            _record_finished(self, args, kwargs, before=before)
+        except Exception as exc:
+            _report(wrapper.__qualname__, exc)
+        return result
+
+    return wrapper
+
+
+def _unwrap(self: Any, args: tuple, kwargs: dict, outputs: Sequence[Any] | None = None) -> None:
     # Pops the carrier of every output first, then keeps on the ``RequestState`` what the finished request needs.
-    # The outputs are read twice: they are materialized here, because a caller may pass a one-shot
-    # iterator whose second pass would see nothing.
-    outputs = list(_arg(args, kwargs, 0, "engine_core_outputs"))
+    # The outputs are read twice: materialize only if the caller passed a non-Sequence (e.g. a one-shot iterator).
+    if outputs is None:
+        raw_outputs = _arg(args, kwargs, 0, "engine_core_outputs")
+        outputs = raw_outputs if isinstance(raw_outputs, Sequence) else list(raw_outputs)
     # Pass one: strip the carrier of every output, whatever else goes wrong below. The carrier is the engine's
     # own; it must never leave with an output, whether or not its request state can be read.
     carriers: dict[int, Any] = {}
@@ -411,9 +445,15 @@ def _unwrap(self: Any, args: tuple, kwargs: dict) -> None:
             stats = req_state.stats
             # Read before IterationStats.update_from_output overwrites last_token_ts. An empty frame has no interval.
             has_output = bool(output.new_token_ids or getattr(output, "pooling_output", None) is not None)
-            if has_output and stats is not None and engine_core_timestamp is not None and not req_state.is_prefilling:
+            if (
+                has_output
+                and stats is not None
+                and engine_core_timestamp is not None
+                and not req_state.is_prefilling
+                and stats.last_token_ts > 0
+            ):
                 itl = engine_core_timestamp - stats.last_token_ts
-                if sidecar.get("max_itl") is None or itl > sidecar["max_itl"]:
+                if itl >= 0 and (sidecar.get("max_itl") is None or itl > sidecar["max_itl"]):
                     sidecar["max_itl"] = itl
         except Exception as exc:
             _report("OutputProcessor.process_outputs", exc)
@@ -434,7 +474,7 @@ def _wrap_process_outputs(original: Any) -> Any:
                     args = (outputs, *args[1:])
                 else:
                     kwargs["engine_core_outputs"] = outputs
-            _unwrap(self, args, kwargs)
+            _unwrap(self, args, kwargs, outputs=outputs)
         except Exception as exc:
             _report(wrapper.__qualname__, exc)
         return original(self, *args, **kwargs)
@@ -478,12 +518,10 @@ _CMPL = functools.partial(_make_render_async, prompt_key="prompts", engine_input
 # (sub-item, class, method, wrapper factory). None: ``schedule()``, timed through the ``Scheduler.__init__`` wrap.
 MOUNTS = (
     ("B", OutputProcessor, "add_request", _wrap_add_request),
-    ("B", OutputProcessor, "_update_stats_from_finished", functools.partial(_guarded, _record_finished, after=True)),
-    ("C", OutputProcessor, "_update_stats_from_finished", functools.partial(_guarded, _record_finished, after=True)),
+    ("C", OutputProcessor, "_update_stats_from_finished", _wrap_update_stats_from_finished),
     ("D", BaseRenderer, "render_chat_async", _CHAT),
     ("D", BaseRenderer, "render_cmpl_async", _CMPL),
     ("D", AsyncLLM, "add_request", _make_async_llm_add_request),
-    ("D", OutputProcessor, "add_request", _wrap_add_request),
     ("F", Request, "update_block_hashes", _make_timed(0, on_self=True)),
     ("F", KVCacheManager, "get_computed_blocks", _make_timed(1, reentrant=True)),
     ("F", KVCacheManager, "get_computed_blocks_for_connector", _make_timed(1, reentrant=True)),

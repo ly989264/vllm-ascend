@@ -599,3 +599,121 @@ def test_the_payload_of_an_already_summarized_key_is_a_copy():
     assert payload[LOOKUP] is not stats.data[LOOKUP]
     payload[LOOKUP]["count"] = 9
     assert stats.data[LOOKUP]["count"] == 1
+
+
+# ---- audit fixes: TPxPP gating, merge sample preservation, invalid durations, Mooncake aggregate -----------
+
+
+def test_is_pool_load_stats_rank_gates_on_tp0_and_pp0_with_uninitialized_fallback():
+    """[P0-3] Only TP rank 0 of PP rank 0 records synchronous pool load batches; falls back to True
+    when distributed groups are not initialized."""
+    assert batch.is_pool_load_stats_rank() is True  # uninitialized distributed groups in UT
+
+    def _group(rank):
+        return SimpleNamespace(rank_in_group=rank)
+
+    with (
+        patch("vllm.distributed.parallel_state.get_tp_group", return_value=_group(0)),
+        patch("vllm.distributed.parallel_state.get_pp_group", return_value=_group(0)),
+    ):
+        assert batch.is_pool_load_stats_rank() is True
+
+    with (
+        patch("vllm.distributed.parallel_state.get_tp_group", return_value=_group(1)),
+        patch("vllm.distributed.parallel_state.get_pp_group", return_value=_group(0)),
+    ):
+        assert batch.is_pool_load_stats_rank() is False
+
+    with (
+        patch("vllm.distributed.parallel_state.get_tp_group", return_value=_group(0)),
+        patch("vllm.distributed.parallel_state.get_pp_group", return_value=_group(1)),
+    ):
+        assert batch.is_pool_load_stats_rank() is False
+
+
+def test_store_connector_does_not_arm_pool_load_stats_on_non_zero_tp_or_pp_rank():
+    """[P0-3] Non-zero TP/PP workers must not arm sync pool load timing, avoiding TP x PP overcounting."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+    config = MagicMock()
+    config.kv_transfer_config.kv_connector_extra_config = {"load_async": False}
+    config.parallel_config.rank = 1
+    cache = SimpleNamespace(kv_cache_groups=[])
+    pool = SimpleNamespace(load_async=False, start_load_kv=MagicMock(), get_stats=lambda: None)
+
+    with (
+        patch(f"{module}.create_kv_pool_worker", return_value=pool),
+        patch(f"{module}.is_pool_load_stats_rank", return_value=False),
+    ):
+        worker = AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+
+    worker._get_connector_metadata = lambda: SimpleNamespace(
+        requests=[
+            SimpleNamespace(
+                req_id="a",
+                load_spec=SimpleNamespace(can_load=True, vllm_cached_tokens=0, kvpool_cached_tokens=0),
+            )
+        ]
+    )
+    worker.start_load_kv(None)
+    pool.start_load_kv.assert_called_once()
+    assert worker.get_kv_connector_stats() is None
+
+
+def test_merge_batch_stats_retains_lower_rank_samples_across_eight_tp_ranks():
+    """[P0-3] Merging 8 TP ranks x 60 samples (480 > MAX_SAMPLES=256) must retain samples from lower
+    ranks (rank 0) proportionally rather than discarding ranks 0..3 with ``[-256:]``."""
+    ranks = []
+    for rank in range(8):
+        stats = MooncakeKVConnectorStats()
+        duration = 500.0 if rank == 0 else 10.0
+        for _ in range(60):
+            stats.record_bucket_transfer(duration, MIB, failed=False)
+        ranks.append(stats)
+
+    merged = ranks[0]
+    for other in ranks[1:]:
+        merged.aggregate(other)
+
+    samples = merged.data[SLOW]["samples"]
+    rank0_samples = [s for s in samples if s[0] == 500.0]
+    assert len(samples) == batch.MAX_SAMPLES
+    # 1/8 of 256 is 32; rank 0 must retain proportional representation (not 0 as with [-256:]).
+    assert 20 <= len(rank0_samples) <= 45
+    summary = merged.to_dict()[SLOW]
+    assert summary["buckets"] == 480
+    assert summary["count"] == 60
+    assert summary["p90_ms"] == 500.0  # 12.5% slow samples from rank 0 appear in p90
+
+
+@pytest.mark.parametrize("bad_duration", [float("nan"), float("inf"), float("-inf"), -1.0, True, False])
+def test_record_sample_ignores_non_finite_bool_and_negative_durations(bad_duration):
+    """[P2] Invalid durations must not poison counts, sums, maxima, or sample lists."""
+    stats = AscendStoreKVConnectorStats()
+    stats.record_pool_load_step(bad_duration, 2)
+    stats.record_pool_lookup_interval(bad_duration, 1, 5.0)
+    stats.record_pool_lookup_interval(5.0, 1, bad_duration)
+
+    assert stats.is_empty() is True
+    assert stats.to_dict() == {}
+
+    p2p = MooncakeKVConnectorStats()
+    p2p.record_bucket_transfer(bad_duration, MIB, failed=True)
+    assert p2p.is_empty() is True
+    assert SLOW not in p2p.to_dict()
+
+
+def test_mooncake_aggregate_skips_all_ascend_batch_stats_keys_in_list_loop():
+    """[P2] MooncakeKVConnectorStats.aggregate must treat all ASCEND_BATCH_STATS_KEYS as batch dicts,
+    not attempt list.extend() on them."""
+    stats = MooncakeKVConnectorStats()
+    other = MooncakeKVConnectorStats()
+    other.record_pool_load_step(25.0, 1)
+
+    stats.aggregate(other)
+
+    assert stats.to_dict()[LOAD]["count"] == 1
+    assert stats.to_dict()[LOAD]["max_ms"] == 25.0

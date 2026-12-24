@@ -30,7 +30,11 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder
 
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import NO_POOL_BATCH_STATS, SyncPoolBatchStats
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
+    NO_POOL_BATCH_STATS,
+    SyncPoolBatchStats,
+    is_pool_load_stats_rank,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.config_data import (
     AscendStoreKVConnectorWorkerMetadata,
     get_store_cache_group_ids,
@@ -138,7 +142,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if role == KVConnectorRole.SCHEDULER:
                 if self.kv_role != "kv_consumer" or pool.consumer_is_to_load:
                     self._pool_batch_stats.time_lookups()
-            else:
+            elif is_pool_load_stats_rank():
                 self._pool_batch_stats.time_loads()
 
     ############################################################

@@ -62,51 +62,29 @@ def apply_trace_patches(scope: str) -> None:
     )
 
 
-def _positional_names(original: Callable[..., Any]) -> tuple[str, ...]:
-    """The parameters of ``original`` that a positional argument of a call lands on, in order.
-
-    These are the positional-only and the positional-or-keyword parameters, up to ``*args``: the positional
-    arguments beyond them belong to ``*args`` and must not be named after a keyword-only parameter that
-    follows it in the parameter list. A keyword-only parameter is named only when the call passed it as one.
-    """
-    try:
-        parameters = inspect.signature(original).parameters.values()
-    except (TypeError, ValueError):
-        return ()
-    names = []
-    for parameter in parameters:
-        if parameter.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            break
-        names.append(parameter.name)
-    return tuple(names)
-
-
 def _named_arguments(original: Callable[..., Any]) -> Callable[[tuple, dict], dict[str, Any]]:
-    """Name the arguments of a call of ``original`` by its parameter names, which are read once, here."""
-    names = _positional_names(original)
+    """Name the arguments of a call of ``original`` by its positional parameter names, read once here."""
+    names: tuple[str, ...] = ()
+    try:
+        positional = []
+        for parameter in inspect.signature(original).parameters.values():
+            if parameter.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                break
+            positional.append(parameter.name)
+        names = tuple(positional)
+    except (TypeError, ValueError):
+        pass
 
     def named(args: tuple, kwargs: dict) -> dict[str, Any]:
-        # The positional arguments of the call, the instance of a class target first, meet the parameters
-        # that take one; what was passed by keyword is added by its name.
         arguments = dict(zip(names, args))
         arguments.update(kwargs)
         return arguments
 
     return named
-
-
-def _instance_and_arguments(instance_first: bool, args: tuple) -> Any:
-    """The instance the hooks receive as ``self``: the first positional argument of a call to the function
-    of a class target, or ``None`` for a static method or a module-level function, which has none. The
-    arguments of the call are passed on to the function as they are either way.
-    """
-    if instance_first and args:
-        return args[0]
-    return None
 
 
 def wrap_call(
@@ -129,7 +107,7 @@ def wrap_call(
 
         @functools.wraps(original)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            self = _instance_and_arguments(instance_first, args)
+            self = args[0] if instance_first and args else None
             arguments = named(args, kwargs)
             safe_hook(label, on_enter, self, arguments)
             result = await original(*args, **kwargs)
@@ -140,7 +118,7 @@ def wrap_call(
 
     @functools.wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        self = _instance_and_arguments(instance_first, args)
+        self = args[0] if instance_first and args else None
         arguments = named(args, kwargs)
         safe_hook(label, on_enter, self, arguments)
         result = original(*args, **kwargs)
@@ -163,7 +141,7 @@ def wrap_generator(
 
     @functools.wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        self = _instance_and_arguments(instance_first, args)
+        self = args[0] if instance_first and args else None
         arguments = named(args, kwargs)
         position = 0
         async with contextlib.aclosing(original(*args, **kwargs)) as stream:

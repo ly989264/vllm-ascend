@@ -19,7 +19,7 @@ import importlib
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import Any
+from typing import Any, Optional
 
 from vllm.logger import logger
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -45,7 +45,7 @@ _EMPTY_READS_WARNING = (
     "consecutive steps; the forward_start hook or the event read has moved in this vLLM build (they stay untimed)"
 )
 
-StepUs = list[int | None] | None
+StepUs = Optional[list[Optional[int]]]  # noqa: UP045
 
 
 @dataclass(slots=True)

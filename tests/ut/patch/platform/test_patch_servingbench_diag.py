@@ -464,7 +464,7 @@ def _run_candidate_step_scenario(monkeypatch, *, max_tokens=1, stalled=0):
     def spy(scheduler, scheduler_output, outer_us, timed):
         scheduled = request.request_id in scheduler_output.num_scheduled_tokens
         if request in timed or scheduled:
-            calls.append((outer_us, scheduled))
+            calls.append((outer_us, getattr(request, "_ascend_sched_out_us", 0), scheduled))
         return fold(scheduler, scheduler_output, outer_us, timed)
 
     monkeypatch.setattr(diag, "_fold_schedule", spy)
@@ -510,21 +510,22 @@ def test_scheduling_groups_split_where_the_request_is_first_scheduled(
 
     # One entry per schedule() call that timed or scheduled the request: the
     # calls that did not schedule it, then one per step of the request.
-    assert [was_scheduled for _, was_scheduled in calls] == scheduled
+    assert [was_scheduled for _, _, was_scheduled in calls] == scheduled
     assert all(value is None or (isinstance(value, int) and value >= 0) for value in sched), (sched, calls)
     # The first-step group is the request's first step, like the first of the
     # two step buckets: every call up to and including the one that first
-    # schedules the request goes there. Each call carries its outer duration,
-    # so "other" is neither negative nor clamped to 0 in either group.
+    # schedules the request goes there. Each call carries its outer duration plus
+    # any out-of-schedule() hashing time credited to it, so "other" is true
+    # in-schedule() residual time and never negative or clamped to 0.
     first = scheduled.index(True)
-    assert sum(sched[:4]) == sum(outer for outer, _ in calls[: first + 1]), (sched, calls)
+    assert sum(sched[:4]) == sum(outer + out_us for outer, out_us, _ in calls[: first + 1]), (sched, calls)
     assert sched[3] > 0, (sched, calls)
     if max_tokens == 1:
         # A request with one step has no later-steps group.
         assert sched[4:] == [None] * 4, (sched, calls)
     else:
         # The later-steps group holds the calls after the first scheduled one, nothing else.
-        assert sum(sched[4:]) == sum(outer for outer, _ in calls[first + 1 :]), (sched, calls)
+        assert sum(sched[4:]) == sum(outer + out_us for outer, out_us, _ in calls[first + 1 :]), (sched, calls)
         assert sched[7] > 0, (sched, calls)
     # No remainder came out negative, so nothing was clamped and no warning was raised.
     assert _diag_warnings(caplog) == []

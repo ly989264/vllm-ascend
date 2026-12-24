@@ -59,7 +59,7 @@ class MooncakeKVConnectorStats(batch.AscendBatchStats, KVConnectorStats):
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for key, values in other.data.items():
-                if key != batch.P2P_SLOW_BATCH_KEY:
+                if key not in batch.ASCEND_BATCH_STATS_KEYS:
                     accumulator = self.data.setdefault(key, [])
                     assert isinstance(accumulator, list)
                     accumulator.extend(values)

@@ -1573,6 +1573,9 @@ class NPUModelRunner(GPUModelRunner):
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
+        # Match GPUModelRunner.sample: mark SAMPLING_START right after logits computation,
+        # before masked_token_ids and apply_grammar_bitmask.
+        timing.mark(step_timing.SAMPLING_START)
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
@@ -1587,8 +1590,6 @@ class NPUModelRunner(GPUModelRunner):
                 grammar_output.grammar_bitmask,
             )
 
-        # lmhead TP computes the logits here, so the sampling boundary is here too.
-        timing.mark(step_timing.SAMPLING_START)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)

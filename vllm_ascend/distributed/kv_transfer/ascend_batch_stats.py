@@ -13,6 +13,7 @@ step of the worker ``[load_ms, requests]``.
 
 import contextlib
 import copy
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -63,15 +64,24 @@ def new_batch_stats(key: str) -> dict[str, Any]:
     return {_SAMPLES: [], **dict.fromkeys(names, 0)}
 
 
+def _is_valid_duration(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
 def record_sample(key: str, stats: dict[str, Any], sample: Sequence[float]) -> None:
     """Count one observation of ``key`` into its raw ``stats``: its samples and its figures.
 
     The caller holds the lock of the stat object the raw figures belong to (``AscendBatchStats.record_batch``).
     """
+    if not sample or not _is_valid_duration(sample[0]):
+        return
+    duration = sample[0]
+    for name, column in _POOL_FIGURES.get(key, {}).items():
+        if name.endswith("_ms") and not _is_valid_duration(sample[column]):
+            return
     samples = stats.setdefault(_SAMPLES, [])
     samples.append(list(sample))
     del samples[:-MAX_SAMPLES]
-    duration = sample[0]
     if key == P2P_SLOW_BATCH_KEY:
         # Every bucket counts here; the slow batches alone feed the figures below.
         stats["buckets"] += 1
@@ -85,6 +95,48 @@ def record_sample(key: str, stats: dict[str, Any], sample: Sequence[float]) -> N
     stats["max_ms"] = max(stats["max_ms"], duration)
     for name, column in _POOL_FIGURES.get(key, {}).items():
         stats[name] = max(stats[name], sample[column]) if name.endswith("_ms") else stats[name] + sample[column]
+
+
+def _downsample_samples(samples: list[Any], limit: int) -> list[Any]:
+    """Select ``limit`` evenly spaced samples across ``samples`` when it exceeds ``limit``."""
+    n = len(samples)
+    if n <= limit:
+        return list(samples)
+    if limit <= 0:
+        return []
+    return [samples[(i * n) // limit] for i in range(limit)]
+
+
+def _merge_samples(
+    target: dict[str, Any],
+    source: dict[str, Any],
+    limit: int = MAX_SAMPLES,
+) -> list[Any]:
+    """Combine raw sample lists proportionally across both sides when total exceeds ``limit``.
+
+    Preserves samples evenly from both ``target`` and ``source`` (weighted by their total observation
+    counts) so merging many ranks does not drop earlier/lower ranks as ``[-MAX_SAMPLES:]`` would.
+    """
+    t_samples = target[_SAMPLES]
+    s_samples = source[_SAMPLES]
+    if len(t_samples) + len(s_samples) <= limit:
+        return t_samples + s_samples
+    if not t_samples:
+        return _downsample_samples(s_samples, limit)
+    if not s_samples:
+        return _downsample_samples(t_samples, limit)
+    t_obs = max(target.get("buckets", target.get("count", len(t_samples))), len(t_samples))
+    s_obs = max(source.get("buckets", source.get("count", len(s_samples))), len(s_samples))
+    keep_t = round(limit * t_obs / (t_obs + s_obs))
+    keep_t = max(1, min(len(t_samples), keep_t))
+    keep_s = limit - keep_t
+    if keep_s > len(s_samples):
+        keep_s = len(s_samples)
+        keep_t = limit - keep_s
+    elif keep_s == 0:
+        keep_s = 1
+        keep_t = limit - 1
+    return _downsample_samples(t_samples, keep_t) + _downsample_samples(s_samples, keep_s)
 
 
 def batch_observed(key: str, stats: dict[str, Any] | None) -> bool:
@@ -111,7 +163,7 @@ def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str,
         if name != _SAMPLES
     }
     if _SAMPLES in target:
-        merged[_SAMPLES] = (target[_SAMPLES] + source[_SAMPLES])[-MAX_SAMPLES:]
+        merged[_SAMPLES] = _merge_samples(target, source, MAX_SAMPLES)
     return merged
 
 
@@ -230,7 +282,10 @@ class AscendBatchStats:
             data = dict(self.data)
             for key, value in data.items():
                 if key not in ASCEND_BATCH_STATS_KEYS:
-                    data[key] = copy.deepcopy(value)
+                    if isinstance(value, list):
+                        data[key] = value.copy()
+                    elif isinstance(value, (dict, set)):
+                        data[key] = copy.deepcopy(value)
             for key in ASCEND_BATCH_STATS_KEYS:
                 stats = data.pop(key, None)
                 if batch_observed(key, stats):
@@ -263,12 +318,27 @@ class AscendBatchStats:
             return self
 
 
+def is_pool_load_stats_rank() -> bool:
+    """Whether this worker rank should record synchronous pool load stats.
+
+    Only TP rank 0 of PP rank 0 records per-step synchronous pool load batches so that aggregating
+    across TP x PP workers does not overcount the same step. Falls back to ``True`` when the
+    distributed groups are not initialized (e.g. standalone unit tests).
+    """
+    try:
+        from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+
+        return get_tp_group().rank_in_group == 0 and get_pp_group().rank_in_group == 0
+    except Exception:
+        return True
+
+
 class SyncPoolBatchStats:
     """The lookups of the scheduler side and the loads of the worker side of a connector whose synchronous pool
     keeps the step waiting. ``time_lookups`` and ``time_loads`` switch a side on; the batches go into stat
     objects of the connector's own stat class, and ``take`` hands out what was recorded since its last call."""
 
-    def __init__(self, new_stats: Callable[[], Any]) -> None:
+    def __init__(self, new_stats: Callable[[], Any] | None) -> None:
         self._new_stats = new_stats
         self._lock = threading.RLock()
         self._interval = [0.0, 0, 0.0]  # lookup_ms, lookups, longest_lookup_ms of the current scheduler interval
@@ -276,10 +346,12 @@ class SyncPoolBatchStats:
         self._loads: Any | None = None
 
     def time_lookups(self) -> None:
-        self._lookups = self._new_stats()
+        if self._new_stats is not None:
+            self._lookups = self._new_stats()
 
     def time_loads(self) -> None:
-        self._loads = self._new_stats()
+        if self._new_stats is not None:
+            self._loads = self._new_stats()
 
     def _timed(self, call: Callable[..., Any], args: tuple, note: Callable[..., None]) -> Any:
         """Run ``call(*args)``; ``note`` gets the duration in ms and ``args``, also when the call raises.
@@ -326,6 +398,8 @@ class SyncPoolBatchStats:
         worker's), so one call usually returns one of the two; a process that times both gets both, in
         one stat object.
         """
+        if self._lookups is None and self._loads is None:
+            return None
         with self._lock:
             lookups, self._lookups = self._lookups, None if self._lookups is None else self._new_stats()
             loads, self._loads = self._loads, None if self._loads is None else self._new_stats()
@@ -339,31 +413,4 @@ class SyncPoolBatchStats:
         return None if lookups.is_empty() else lookups
 
 
-class _NoPoolBatchStats(SyncPoolBatchStats):
-    """The pool batch statistics of a connector whose ``__init__`` switched no side on (a shell built
-    without it): nothing is timed and nothing is handed out, whatever a holder of the object does.
-
-    It is the class default of the AscendStore connectors, so it is shared by every such connector and
-    must carry no state a holder could change: every method that would record or hand out does nothing.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(new_stats=None)
-
-    def time_lookups(self) -> None:
-        return None
-
-    def time_loads(self) -> None:
-        return None
-
-    def time_lookup(self, lookup: Callable[..., Any], *args: Any) -> Any:
-        return lookup(*args)
-
-    def time_load(self, load: Callable[[Any], Any], metadata: Any) -> Any:
-        return load(metadata)
-
-    def take(self) -> Any | None:
-        return None
-
-
-NO_POOL_BATCH_STATS = _NoPoolBatchStats()
+NO_POOL_BATCH_STATS = SyncPoolBatchStats(None)
