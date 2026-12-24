@@ -33,7 +33,11 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import NO_POOL_BATCH_STATS, SyncPoolBatchStats
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import (
+    NO_POOL_BATCH_STATS,
+    SyncPoolBatchStats,
+    is_pool_load_stats_rank,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
 )
@@ -301,7 +305,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config,
             )
             assert self.connector_worker is not None
-            if not getattr(self.connector_worker, "load_async", load_async):
+            if not getattr(self.connector_worker, "load_async", load_async) and is_pool_load_stats_rank():
                 self._pool_batch_stats.time_loads()
             if (not self.use_layerwise or self.shared_pool_enabled) and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)

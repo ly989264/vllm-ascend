@@ -580,3 +580,21 @@ def test_making_the_timing_binds_the_exits_of_a_step_and_reports_a_missing_one(m
         "ascend_diag_selfcheck item=step.publishers result=missing: no.such.publisher.record_nothing cannot be "
         "imported in this build; the step timing will not reach the nothing"
     ]
+
+
+def test_step_us_type_alias_uses_typing_optional_for_py39_compat():
+    """[P1-5] Runtime type alias StepUs must not use Python 3.10+ ``|`` union syntax."""
+    import typing
+
+    assert typing.get_origin(st.StepUs) is typing.Union
+
+
+def test_lmhead_tp_marks_sampling_start_before_apply_grammar_bitmask():
+    """[P2] Under lmhead_tp_enable(), SAMPLING_START must be marked before apply_grammar_bitmask,
+    matching GPUModelRunner.sample."""
+    import inspect
+
+    src = inspect.getsource(NPUModelRunner.sample)
+    assert src.index("timing.mark(step_timing.SAMPLING_START)") < src.index(
+        "self.structured_outputs_worker.apply_grammar_bitmask"
+    )

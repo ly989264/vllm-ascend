@@ -385,27 +385,30 @@ def _owner(target):
 def test_apply_trace_patches_mounts_each_scope_once_and_restores(monkeypatch, scope):
     monkeypatch.setenv("VLLM_ASCEND_TRACE", "1")
     monkeypatch.setattr(patcher, "_APPLIED_SCOPES", set())
-    targets = [target for target in hooks.TARGETS_BY_SCOPE[scope] if not target.optional]
-    # The function each owner had, and whether it was defined on the owner itself,
-    # so the restore leaves an inherited method inherited.
-    originals = {
-        target: (getattr(_owner(target), target.function), target.function in vars(_owner(target)))
-        for target in targets
-    }
+    all_targets = hooks.TARGETS_BY_SCOPE[scope]
+    required_targets = [target for target in all_targets if not target.optional]
+    # Save every target owner (including optional ones) so cleanup leaves no wrapped methods behind.
+    originals = {}
+    for target in all_targets:
+        try:
+            owner = _owner(target)
+            originals[target] = (owner, getattr(owner, target.function), target.function in vars(owner))
+        except (ImportError, AttributeError):
+            continue
 
     try:
         apply_trace_patches(scope)
         apply_trace_patches(scope)
-        for target in targets:
+        for target in required_targets:
             wrapped = getattr(_owner(target), target.function)
             assert getattr(wrapped, _WRAPPED_ATTR, False) is True
-            assert wrapped.__wrapped__ is originals[target][0]
+            assert wrapped.__wrapped__ is originals[target][1]
     finally:
-        for target, (original, owned) in originals.items():
+        for target, (owner, original, owned) in originals.items():
             if owned:
-                setattr(_owner(target), target.function, original)
+                setattr(owner, target.function, original)
             else:
-                delattr(_owner(target), target.function)
+                delattr(owner, target.function)
 
 
 def test_trace_off_mounts_nothing(monkeypatch):

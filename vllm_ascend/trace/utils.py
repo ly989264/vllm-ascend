@@ -29,6 +29,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -40,10 +41,25 @@ PREFILL = "prefill"
 _MAX_PENDING_LINES = 65536
 # Lines the writer takes from the queue before it flushes the files.
 _WRITE_BATCH_LINES = 1024
+# Maximum concurrent per-thread log file descriptors kept open by one TraceWriter.
+_MAX_OPEN_FILES = 32
 _CLOSE_TIMEOUT_S = 5.0
+# Cap and sanitize user-supplied trace fields so HTTP headers/request IDs cannot forge trace lines.
+_MAX_FIELD_LEN = 256
+_UNSAFE_FIELD_CHARS_RE = re.compile(r"[\r\n;|]+")
 
 _logger = logging.getLogger(__name__)
 _VLLM_INTERNAL_REQUEST_ID_RE = re.compile(r"^(?P<external>.+)-[0-9a-fA-F]{8}$")
+
+
+def _open_nofollow(path: str, flags: int) -> int:
+    """Open a trace log file with 0o600 permissions without following symlinks."""
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+
+def _sanitize_field(value: Any, *, max_len: int = _MAX_FIELD_LEN) -> str:
+    """Replace record delimiters/newlines and cap length so untrusted input cannot forge trace lines."""
+    return _UNSAFE_FIELD_CHARS_RE.sub("_", str(value))[:max_len]
 
 trace_output_directory = os.getenv("TRACE_OUTPUT_DIRECTORY", "/tmp/trace_output_directory")
 
@@ -67,7 +83,7 @@ class TraceWriter:
         # writer thread, and writes a file of its own (``_get_writer`` makes it one).
         self._pid = os.getpid()
         self._queue: queue.Queue[tuple[int, str] | threading.Event | None] = queue.Queue(maxsize=_MAX_PENDING_LINES)
-        self._files: dict[int, Any] = {}
+        self._files: OrderedDict[int, Any] = OrderedDict()
         self._files_lock = threading.Lock()
         self.dropped_lines = 0
         self.stopped: str | None = None
@@ -167,6 +183,22 @@ class TraceWriter:
             self.stopped = f"{type(exc).__name__}: {exc}"
             _logger.warning("Trace output stopped: the log files cannot be written (%s)", self.stopped)
 
+    def _evict_files_if_needed(self) -> None:
+        """Bound open per-thread file descriptors by closing exited threads first, then LRU."""
+        if len(self._files) < _MAX_OPEN_FILES:
+            return
+        alive_tids = {thread.ident for thread in threading.enumerate()}
+        for tid in [tid for tid in self._files if tid not in alive_tids]:
+            evicted = self._files.pop(tid)
+            with suppress(Exception):
+                evicted.flush()
+                evicted.close()
+        while len(self._files) >= _MAX_OPEN_FILES:
+            _, evicted = self._files.popitem(last=False)
+            with suppress(Exception):
+                evicted.flush()
+                evicted.close()
+
     def _write(self, item: tuple[int, str]) -> None:
         thread_id, line = item
         if self.stopped is not None:
@@ -174,12 +206,16 @@ class TraceWriter:
         try:
             with self._files_lock:
                 file = self._files.get(thread_id)
-                if file is None:
-                    Path(self._directory).mkdir(parents=True, exist_ok=True)
+                if file is not None:
+                    self._files.move_to_end(thread_id)
+                else:
+                    self._evict_files_if_needed()
+                    Path(self._directory).mkdir(mode=0o700, parents=True, exist_ok=True)
                     file = open(  # noqa: SIM115
                         os.path.join(self._directory, f"log_pid_{os.getpid()}_tid_{thread_id}.log"),
                         "a",
                         encoding="utf-8",
+                        opener=_open_nofollow,
                     )
                     self._files[thread_id] = file
                 file.write(line + "\n")
@@ -196,7 +232,7 @@ class TraceWriter:
         """Close the files of this process once: whichever of ``close`` and the writer gets here first
         takes them out of ``_files``, and the other one finds none left."""
         with self._files_lock:
-            files, self._files = self._files, {}
+            files, self._files = self._files, OrderedDict()
         for file in files.values():
             with suppress(Exception):
                 file.flush()
@@ -268,7 +304,9 @@ def normalize_request_id(request_id: Any, default: str = "unknown") -> str:
         fallback = str(request_id) if default == "unknown" else default
         request_id = _request_id_from_attrs(request_id, fallback)
     match = _VLLM_INTERNAL_REQUEST_ID_RE.fullmatch(request_id)
-    return match.group("external") if match else request_id
+    if match:
+        request_id = match.group("external")
+    return _sanitize_field(request_id)
 
 
 def request_id_from_obj(obj: Any, default: str = "unknown") -> str:
@@ -277,8 +315,10 @@ def request_id_from_obj(obj: Any, default: str = "unknown") -> str:
 
 def log_action(action: str, request_id: Any, role: str | None = None) -> None:
     """Queue one action record of a request, in the format the ``tools/trace`` parser reads."""
-    request_id = normalize_request_id(request_id)
-    _log_line(f"<<<Action: {action}; Timestamp:{now()}; RequestID:{request_id}; Role:{role or get_role()}_{ip_str()}")
+    safe_action = _sanitize_field(action)
+    safe_request_id = normalize_request_id(request_id)
+    safe_role = _sanitize_field(role or get_role())
+    _log_line(f"<<<Action: {safe_action}; Timestamp:{now()}; RequestID:{safe_request_id}; Role:{safe_role}_{ip_str()}")
 
 
 def log_raw(message: str) -> None:
@@ -305,9 +345,9 @@ def get_or_set_chat_request_id(request: Any, raw_request: Any | None = None) -> 
         base_id = uuid.uuid4().hex
         with suppress(Exception):
             request.request_id = base_id
-    request_id = str(base_id)
+    request_id = _sanitize_field(base_id)
     if not request_id.startswith("chatcmpl-"):
-        request_id = f"chatcmpl-{request_id}"
+        request_id = f"chatcmpl-{request_id}"[:_MAX_FIELD_LEN]
     with suppress(Exception):
         request.raw_request_id = request_id
     return request_id

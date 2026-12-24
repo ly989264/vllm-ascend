@@ -358,3 +358,122 @@ def test_a_request_whose_pending_segment_cannot_be_dropped_stops_the_cleanup_qui
     request = _Refusing()
 
     diag._drop_pending(request)  # the cleanup of a failing schedule() never raises into its except path
+
+
+# ---- audit fixes: out-of-schedule hashing, max_itl guards, zero-step abort, _record_finished ----------------
+
+
+def test_out_of_schedule_block_hashing_does_not_corrupt_or_clamp_schedule_other(monkeypatch, caplog):
+    """[P0-2] Block hashing in Request.__init__ runs outside schedule() (_TIMED is None). Even when it
+    takes much longer than schedule()'s outer_us, schedule.other must reflect only in-schedule() residual
+    time without clamping or warning."""
+    from vllm.v1.request import Request
+
+    orig_update = Request.update_block_hashes.__wrapped__
+
+    def slow_update_block_hashes(self, *args, **kwargs):
+        time.sleep(0.02)
+        return orig_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(Request, "update_block_hashes", diag._make_timed(0, on_self=True)(slow_update_block_hashes))
+    scheduler = _make_scheduler(diag._SCHEDULER)
+    _warm_up(scheduler)
+    logger_module._print_warning_once.cache_clear()
+
+    request = create_request(request_id=42, num_tokens=32, max_tokens=1, block_size=BLOCK_SIZE)
+    out_us = getattr(request, "_ascend_sched_out_us", 0)
+    assert out_us >= 15_000  # 20ms hashed outside schedule()
+    scheduler.add_request(request)
+
+    recorded_outer = []
+    orig_fold = diag._fold_schedule
+
+    def spy_fold(sched, sched_out, outer_us, timed):
+        if request.request_id in sched_out.num_scheduled_tokens:
+            recorded_outer.append(outer_us)
+        return orig_fold(sched, sched_out, outer_us, timed)
+
+    monkeypatch.setattr(diag, "_fold_schedule", spy_fold)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        scheduler_output = scheduler.schedule()
+        model_runner_output = _StepOutput(
+            req_ids=list(scheduler_output.num_scheduled_tokens),
+            sampled_token_ids=[[1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            ascend_step_us=[1, 2, 3, 4, None],
+        )
+        outputs = scheduler.update_from_output(scheduler_output, model_runner_output)
+
+    sched = outputs[0].outputs[0].kv_transfer_params[DIAG_KEY]["sched"]
+    block_hash, lookup, alloc, other = sched[:4]
+    assert block_hash >= out_us
+    assert recorded_outer and recorded_outer[0] < out_us  # outer_us alone was smaller than out-of-schedule hash
+    assert other > 0  # not clamped to 0!
+    assert block_hash + lookup + alloc + other == recorded_outer[0] + out_us
+    assert not [r for r in caplog.records if "clamped to 0" in r.getMessage()]
+
+
+def test_max_itl_ignores_zero_last_token_ts_and_negative_clock_skew():
+    """[P1-5] Uninitialized last_token_ts == 0.0 or negative clock skew must not corrupt max_itl."""
+    from vllm.v1.engine import EngineCoreOutput
+
+    processor = OutputProcessor(None, collect_stats=True)
+    processor.add_request(_engine_request("id-itl-zero"), "prompt", queue=_queue("id-itl-zero"))
+    state_zero = processor.request_states["id-itl-zero"]
+    state_zero.is_prefilling = False
+    state_zero.stats.last_token_ts = 0.0  # uninitialized timestamp
+
+    diag._unwrap(processor, ([EngineCoreOutput("id-itl-zero", [5])], 1_700_000_000.0), {})
+    assert state_zero._ascend_frontend.get("max_itl") is None
+
+    processor.add_request(_engine_request("id-itl-skew"), "prompt", queue=_queue("id-itl-skew"))
+    state_skew = processor.request_states["id-itl-skew"]
+    state_skew.is_prefilling = False
+    state_skew.stats.last_token_ts = 100.0
+
+    # Valid positive interval first, then negative skew must not overwrite it.
+    diag._unwrap(processor, ([EngineCoreOutput("id-itl-skew", [5])], 100.5), {})
+    assert state_skew._ascend_frontend.get("max_itl") == pytest.approx(0.5)
+    diag._unwrap(processor, ([EngineCoreOutput("id-itl-skew", [6])], 99.0), {})
+    assert state_skew._ascend_frontend.get("max_itl") == pytest.approx(0.5)
+
+    # Negative skew as the very first interval must leave max_itl None.
+    processor.add_request(_engine_request("id-itl-neg"), "prompt", queue=_queue("id-itl-neg"))
+    state_neg = processor.request_states["id-itl-neg"]
+    state_neg.is_prefilling = False
+    state_neg.stats.last_token_ts = 100.0
+    diag._unwrap(processor, ([EngineCoreOutput("id-itl-neg", [5])], 99.5), {})
+    assert state_neg._ascend_frontend.get("max_itl") is None
+
+
+def test_zero_step_aborted_request_emits_none_for_rest_steps_and_tokens():
+    """[P1-6] A request freed before executing any step has rest_steps=None and rest_tokens=None."""
+    from types import SimpleNamespace
+
+    zero_step = SimpleNamespace()
+    built_zero = diag._build_diag(zero_step)
+    assert built_zero["first"] == [None] * 5
+    assert built_zero["rest"] == [None] * 7
+
+    # When first step ran (first is not None) but rest is None, rest_steps=0 and rest_tokens=0.
+    one_step_no_rest = SimpleNamespace(_ascend_first=dict.fromkeys(diag._STAGES, 10))
+    built_one = diag._build_diag(one_step_no_rest)
+    assert built_one["first"] == [10] * 5
+    assert built_one["rest"] == [None] * 5 + [0, 0]
+
+
+def test_record_finished_skips_when_original_does_not_append_finished_request():
+    """[P2] If _update_stats_from_finished did not append a FinishedRequestStats, do not write index -1
+    or overwrite a previous request's entry."""
+    processor = OutputProcessor(None, collect_stats=True)
+    processor.add_request(_engine_request("id-noop"), "prompt", queue=_queue("id-noop"))
+    state = processor.request_states["id-noop"]
+    stats = IterationStats()
+
+    noop_wrapped = diag._wrap_update_stats_from_finished(lambda self, req_state, finish_reason, it_stats=None: None)
+    noop_wrapped(processor, state, FinishReason.ABORT, stats)
+
+    assert getattr(stats, "_ascend_finished", None) is None
+    assert -1 not in (getattr(stats, "_ascend_finished", None) or {})

@@ -23,6 +23,7 @@ not wrap, so requests it schedules produce no points of that boundary (F-40).
 
 import logging
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +56,9 @@ _STREAM_TOKEN_ACTIONS = {
 _STREAM_DONE_CHUNK = "data: [DONE]\n\n"
 _logger = logging.getLogger(__name__)
 _reported: set[tuple[str, int]] = set()
+# Active step's engine_core_str on the current worker thread, set on execute_model entry so
+# speculator.propose() (which receives InputBatch without engine_core_str) logs the same step key.
+_worker_state = threading.local()
 
 
 def safe_hook(label: str, hook: Callable[..., None], *args: Any) -> None:
@@ -202,6 +206,18 @@ def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
             log_action("Start to send output", request_id)
 
 
+def on_balance_schedule_enter(self: Any, arguments: dict[str, Any]) -> None:
+    """Trace BalanceScheduler.schedule only when balance scheduling is active; otherwise it calls super()."""
+    if getattr(self, "_balance_enabled", False):
+        on_schedule_enter(self, arguments)
+
+
+def on_balance_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
+    """Trace BalanceScheduler.schedule exit only when balance scheduling is active."""
+    if getattr(self, "_balance_enabled", False):
+        on_schedule_exit(self, arguments, result)
+
+
 def on_update_from_output_enter(self: Any, arguments: dict[str, Any]) -> None:
     self.execute_model_end_time = now()
     if _is_prefill():
@@ -322,8 +338,10 @@ def on_output_async(self: Any, arguments: dict[str, Any], result: Any) -> None:
 
 def on_execute_model_enter(self: Any, arguments: dict[str, Any]) -> None:
     self._trace_main_model_start_time = now()
+    scheduler_output = arguments.get("scheduler_output")
+    _worker_state.step_key = _step_key(scheduler_output)
     if _is_prefill():
-        for request_id in _request_ids(getattr(arguments.get("scheduler_output"), "scheduled_new_reqs", None)):
+        for request_id in _request_ids(getattr(scheduler_output, "scheduled_new_reqs", None)):
             log_action("Prefill start execute main model", request_id)
 
 
@@ -360,7 +378,8 @@ def on_propose_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
     start = getattr(self, "_trace_mtp_model_start_time", None)
     if start is not None and not _is_prefill() and getattr(batch, "num_tokens", 0):
         end = now()
-        log_raw(f"profile_mtpmodel: {get_role()}_{ip_str()}|{start}|{end}|{(end - start) * 1000}|{_step_key(batch)}")
+        step_key = _step_key(batch) or getattr(_worker_state, "step_key", "")
+        log_raw(f"profile_mtpmodel: {get_role()}_{ip_str()}|{start}|{end}|{(end - start) * 1000}|{step_key}")
 
 
 def on_start_load_kv(self: Any, arguments: dict[str, Any]) -> None:
@@ -409,18 +428,34 @@ WORKER_TARGETS: tuple[TraceTarget, ...] = (
     TraceTarget(_HYBRID, "start_load_kv", "MooncakeConnectorWorker", on_enter=on_start_load_kv, optional=True),
     TraceTarget(_HYBRID, "get_finished", "MooncakeConnectorWorker", on_exit=on_get_finished, optional=True),
 )
-# The scheduler of vLLM and the recompute scheduler of vllm-ascend, which is not part of every build.
-for _module, _class in ((_SCHEDULER, "Scheduler"), ("vllm_ascend.core.recompute_scheduler", "RecomputeScheduler")):
-    PLATFORM_TARGETS += (
-        TraceTarget(_module, "schedule", _class, on_schedule_enter, on_schedule_exit, optional=_class != "Scheduler"),
-        TraceTarget(
-            _module,
-            "update_from_output",
-            _class,
-            on_update_from_output_enter,
-            on_update_from_output_exit,
-            optional=_class != "Scheduler",
-        ),
-    )
+# vLLM's base Scheduler plus vllm-ascend schedulers that override schedule() without delegating to super().
+# RecomputeScheduler.update_from_output calls super().update_from_output(), so wrapping only Scheduler avoids
+# double-firing. BalanceScheduler.schedule delegates to super() when disabled, guarded in its hooks.
+PLATFORM_TARGETS += (
+    TraceTarget(_SCHEDULER, "schedule", "Scheduler", on_schedule_enter, on_schedule_exit),
+    TraceTarget(
+        _SCHEDULER,
+        "update_from_output",
+        "Scheduler",
+        on_update_from_output_enter,
+        on_update_from_output_exit,
+    ),
+    TraceTarget(
+        "vllm_ascend.core.recompute_scheduler",
+        "schedule",
+        "RecomputeScheduler",
+        on_schedule_enter,
+        on_schedule_exit,
+        optional=True,
+    ),
+    TraceTarget(
+        "vllm_ascend.patch.platform.patch_balance_schedule",
+        "schedule",
+        "BalanceScheduler",
+        on_balance_schedule_enter,
+        on_balance_schedule_exit,
+        optional=True,
+    ),
+)
 
 TARGETS_BY_SCOPE = {PLATFORM: PLATFORM_TARGETS, WORKER: WORKER_TARGETS}

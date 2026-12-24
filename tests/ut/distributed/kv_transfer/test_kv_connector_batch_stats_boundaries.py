@@ -227,9 +227,10 @@ def test_the_keys_are_produced_by_three_stat_modules_only():
         )
 
     # The stat classes that carry the keys, the one place a bucket is recorded, the connectors that time a pool.
+    # cann/metrics.py re-exports AscendStoreKVConnectorStats from ascend_store/metrics.py.
+    assert CannStoreStats is AscendStoreKVConnectorStats
     assert users("AscendBatchStats") == [
         "kv_p2p/mooncake/stats.py",
-        "kv_pool/ascend_store/cann/metrics.py",
         "kv_pool/ascend_store/metrics.py",
     ]
     assert users("record_bucket_transfer") == ["kv_p2p/mooncake/pull_worker.py"]
