@@ -6,6 +6,8 @@ Besides the connector's own per-transfer series, ``MooncakeKVConnectorStats`` ca
 of the pull worker's transfer buckets under ``_ascend_p2p_slow_batch`` (see ``ascend_batch_stats``).
 """
 
+from __future__ import annotations
+
 import copy
 from dataclasses import dataclass
 from typing import Any
@@ -50,7 +52,7 @@ class MooncakeKVConnectorStats(batch.AscendBatchStats, KVConnectorStats):
     def record_failed_transfer(self) -> None:
         self.data["num_failed_transfers"].append(1)
 
-    def clone_and_reset(self) -> "MooncakeKVConnectorStats":
+    def clone_and_reset(self) -> MooncakeKVConnectorStats:
         with self.batch_lock:  # a worker thread may be recording a transfer bucket into this object
             previous = copy.copy(self)
             self.reset()

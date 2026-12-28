@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import zlib
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
@@ -109,6 +110,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._masked_runs_cache: dict[tuple[str, str, int, int, int], list[tuple[int, int]]] = {}
         self._dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_prefix_cache: DSparkPrefixCache | None = None
+        self._step_layerwise_load_ms: float = 0.0
+        self._step_layerwise_load_reqs: int = 0
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
@@ -649,7 +652,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if scheduler_lease is not None:
             self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
             meta.scheduler_gva_read_lease = None
+        self._flush_layerwise_load_batch_stats()
         return super().get_finished(finished_req_ids, meta)
+
+    def _flush_layerwise_load_batch_stats(self) -> None:
+        load_reqs = getattr(self, "_step_layerwise_load_reqs", 0)
+        load_ms = getattr(self, "_step_layerwise_load_ms", 0.0)
+        self._step_layerwise_load_reqs = 0
+        self._step_layerwise_load_ms = 0.0
+        if load_reqs <= 0 or not getattr(self, "_record_pool_load_batch_stats", False):
+            return
+        kv_stats = getattr(self, "_kv_stats", None)
+        kv_stats_lock = getattr(self, "_kv_stats_lock", None)
+        if kv_stats is None or kv_stats_lock is None:
+            return
+        try:
+            with kv_stats_lock:
+                kv_stats.record_pool_load_step(load_ms, load_reqs)
+        except Exception as exc:
+            logger.warning_once(
+                "Failed to record layerwise AscendStore pool load batch stats (%s: %s)", type(exc).__name__, exc
+            )
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         if self._completed_scheduler_read_leases:
@@ -698,6 +721,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.current_layer = 0
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
+        self._step_layerwise_load_ms = 0.0
+        self._step_layerwise_load_reqs = sum(
+            1 for r in metadata.requests if r.load_spec is not None and r.load_spec.can_load
+        )
         self.next_layer_to_submit = 0
         reset_attention_load_gate()
         if self.use_kvpp:
@@ -1856,10 +1883,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     boundary.synchronize()
             self._submit_ready_layer_loads(compute_boundary)
             if should_wait:
-                while not self.layer_load_finished_events[self.current_layer].wait(timeout=10):
+                wait_start = time.perf_counter()
+                try:
+                    while not self.layer_load_finished_events[self.current_layer].wait(timeout=10):
+                        self.kv_recv_thread.raise_if_failed()
+                        logger.info("Layerwise %d load not done, keep waiting", self.current_layer)
                     self.kv_recv_thread.raise_if_failed()
-                    logger.info("Layerwise %d load not done, keep waiting", self.current_layer)
-                self.kv_recv_thread.raise_if_failed()
+                finally:
+                    self._step_layerwise_load_ms = getattr(self, "_step_layerwise_load_ms", 0.0) + (
+                        (time.perf_counter() - wait_start) * 1000.0
+                    )
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):

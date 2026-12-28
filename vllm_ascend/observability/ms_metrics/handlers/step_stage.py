@@ -6,6 +6,8 @@ There is no wrapped symbol here: the step stage event ring of the model runner h
 ``record_step_stage_handler`` once it read them. One histogram series per stage, at detail level only.
 """
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from typing import Any
 

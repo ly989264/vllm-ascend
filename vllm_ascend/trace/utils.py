@@ -21,6 +21,8 @@ counted when the queue is full, and the writer stops after one warning when
 the files cannot be written. Nothing is created before the first record.
 """
 
+from __future__ import annotations
+
 import atexit
 import logging
 import os
@@ -49,7 +51,11 @@ _MAX_FIELD_LEN = 256
 _UNSAFE_FIELD_CHARS_RE = re.compile(r"[\r\n;|]+")
 
 _logger = logging.getLogger(__name__)
-_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(r"^(?P<external>.+)-[0-9a-fA-F]{8}$")
+# Only strip vLLM's internal "-<8 hex>" suffix from vLLM-prefixed request IDs so plain user IDs
+# such as "order-deadbeef" or "bench-00000001" are never truncated.
+_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(
+    r"^(?P<external>(?:\d+_)?(?:chatcmpl|cmpl|batch|embd|rerank|score|classify|pool|resp)[-_].+)-[0-9a-fA-F]{8}$"
+)
 
 
 def _open_nofollow(path: str, flags: int) -> int:
@@ -243,6 +249,27 @@ _writer: TraceWriter | None = None
 _writer_lock = threading.Lock()
 
 
+def _after_fork_in_child() -> None:
+    """Reset process-local writer lock and close inherited fds in a forked child without flushing parent buffers."""
+    global _writer, _writer_lock
+    old_writer = _writer
+    _writer = None
+    _writer_lock = threading.Lock()
+    if old_writer is not None:
+        old_writer.closed = True
+        files = getattr(old_writer, "_files", None)
+        if isinstance(files, dict):
+            for file in list(files.values()):
+                with suppress(Exception):
+                    os.close(file.fileno())
+            with suppress(Exception):
+                files.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 def _get_writer() -> TraceWriter:
     global _writer
     with _writer_lock:
@@ -287,8 +314,8 @@ def ip_str() -> str:
 
 
 def get_role() -> str:
-    """The role of this process (``prefill`` or ``decode``) from ``ROLE``."""
-    return os.getenv("ROLE", "unknown_role")
+    """The role of this process (``prefill`` or ``decode``) from ``ROLE`` (default ``unknown`` without underscores)."""
+    return os.getenv("ROLE", "unknown")
 
 
 def _request_id_from_attrs(obj: Any, default: str = "unknown") -> str:
@@ -299,8 +326,11 @@ def _request_id_from_attrs(obj: Any, default: str = "unknown") -> str:
 
 
 def normalize_request_id(request_id: Any, default: str = "unknown") -> str:
-    """The external request ID used to aggregate trace records; vLLM's internal suffix is dropped."""
+    """The external request ID used to aggregate trace records; vLLM's internal suffix is dropped safely."""
     if not isinstance(request_id, str):
+        external = getattr(request_id, "external_req_id", None)
+        if external is not None:
+            return _sanitize_field(external)
         fallback = str(request_id) if default == "unknown" else default
         request_id = _request_id_from_attrs(request_id, fallback)
     match = _VLLM_INTERNAL_REQUEST_ID_RE.fullmatch(request_id)
@@ -310,7 +340,7 @@ def normalize_request_id(request_id: Any, default: str = "unknown") -> str:
 
 
 def request_id_from_obj(obj: Any, default: str = "unknown") -> str:
-    return normalize_request_id(_request_id_from_attrs(obj, default))
+    return normalize_request_id(obj, default)
 
 
 def log_action(action: str, request_id: Any, role: str | None = None) -> None:
@@ -328,29 +358,41 @@ def log_raw(message: str) -> None:
 
 def _headers_get(raw_request: Any, key: str) -> str | None:
     try:
-        return getattr(raw_request, "headers", None).get(key)
+        headers = getattr(raw_request, "headers", None)
+        if headers is None:
+            return None
+        value = headers.get(key)
+        if value is not None:
+            return value
+        lowered = key.lower()
+        for h_key, h_val in headers.items():
+            if str(h_key).lower() == lowered:
+                return h_val
+        return None
     except Exception:
         return None
 
 
 def get_or_set_chat_request_id(request: Any, raw_request: Any | None = None) -> str:
-    """The request ID the timeline of a chat request is aggregated under.
+    """Resolve the request ID a chat request is aggregated under without mutating ``request``.
 
-    ``X-Request-Id`` of the HTTP request comes first, then the ID of the engine
-    request, then a new one. The ID is written back to the request, with the
-    ``chatcmpl-`` prefix vLLM gives its own request IDs.
+    Mirrors upstream ``OpenAIServingChat.create_chat_completion``:
+    ``f"chatcmpl-{_base_request_id(raw_request, request.request_id)}"``, preferring
+    ``raw_request.state.request_metadata.request_id`` if already assigned, then the
+    ``X-Request-Id`` header (case-insensitive), then ``request.request_id``, then a fresh UUID.
     """
-    base_id = _headers_get(raw_request, "X-Request-Id") or getattr(request, "request_id", None)
+    state = getattr(raw_request, "state", None)
+    metadata = getattr(state, "request_metadata", None)
+    meta_request_id = getattr(metadata, "request_id", None)
+    if isinstance(meta_request_id, str) and meta_request_id:
+        return _sanitize_field(meta_request_id)
+    base_id = _headers_get(raw_request, "X-Request-Id")
+    if base_id is None:
+        base_id = getattr(request, "request_id", None)
     if base_id is None:
         base_id = uuid.uuid4().hex
-        with suppress(Exception):
-            request.request_id = base_id
-    request_id = _sanitize_field(base_id)
-    if not request_id.startswith("chatcmpl-"):
-        request_id = f"chatcmpl-{request_id}"[:_MAX_FIELD_LEN]
-    with suppress(Exception):
-        request.raw_request_id = request_id
-    return request_id
+    safe_base = _sanitize_field(base_id)
+    return f"chatcmpl-{safe_base}"[:_MAX_FIELD_LEN]
 
 
 def record_step_stages(step_us: Any, step_key: Any = None) -> None:

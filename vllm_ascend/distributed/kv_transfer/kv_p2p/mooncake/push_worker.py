@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise Push: proxy-provided destinations, P WRITE pool and D DONE listener."""
 
+from __future__ import annotations
+
 import queue
 import threading
 import time
@@ -37,6 +39,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import is_pool_load_stats_rank
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -86,7 +89,7 @@ class _ReceiveState:
 class MooncakeDecodeListenerThread(threading.Thread):
     """Listen for P worker DONE messages on D; acknowledge and queue results."""
 
-    def __init__(self, worker: "MooncakePushConnectorWorker") -> None:
+    def __init__(self, worker: MooncakePushConnectorWorker) -> None:
         super().__init__(daemon=True, name="MooncakeDecodeListenerThread")
         self.stop_event = worker._stop_event
         self.ready_event = threading.Event()
@@ -296,6 +299,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def __init__(self, vllm_config, engine_id, kv_cache_config) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._record_bucket_stats = self.tp_rank == 0 and self.pp_rank == 0 and is_pool_load_stats_rank()
         self._stop_event = threading.Event()
         self._result_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._reqs_recv_state: dict[str, _ReceiveState] = {}
@@ -326,7 +330,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def supports_layerwise_buffer_reuse(self) -> bool:
         return bool(self._shared_layer_indices)
 
-    def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         super().register_kv_caches(kv_caches)
         self._transfer_partition_cache.clear()
         self.__dict__.pop("_supports_write_arrays", None)
@@ -967,11 +971,27 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             batch.event.synchronize()
             if src.size:
                 session = f"{worker.local_ip}:{worker.te_rpc_port}"
+                transfer_start = time.perf_counter()
                 if self._supports_write_arrays:
                     validate_uint64_transfer_columns(src, dst, lengths)
                     ret = self.engine.batch_transfer_sync_write_arrays(session, src, dst, lengths)
                 else:
                     ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
+                if getattr(self, "_record_bucket_stats", False):
+                    xfer_stats = getattr(self, "xfer_stats", None)
+                    if xfer_stats is not None:
+                        try:
+                            xfer_stats.record_bucket_transfer(
+                                (time.perf_counter() - transfer_start) * 1000.0,
+                                int(lengths.sum()),
+                                failed=ret < 0,
+                            )
+                        except Exception as exc:
+                            logger.warning_once(
+                                "Failed to record Mooncake push transfer bucket stats (%s: %s)",
+                                type(exc).__name__,
+                                exc,
+                            )
                 if ret < 0:
                     return f"Mooncake WRITE failed: session={session}, ret={ret}"
         except Exception as exc:

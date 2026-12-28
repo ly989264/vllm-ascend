@@ -1,5 +1,7 @@
 # mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
 import contextlib
 import copy
 import hashlib
@@ -32,6 +34,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
+)
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
@@ -57,6 +65,11 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
+)
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import is_pool_load_stats_rank
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
+    MooncakeKVConnectorStats,
+    MooncakePromMetrics,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
@@ -170,7 +183,7 @@ class SendReqInfo:
     local_block_ids: list[list[int]]
     local_transferred_tokens: int
     local_computed_tokens: int
-    request: "Request"
+    request: Request
 
     def extend_local_block_ids(self, new_block_ids: list[list[int]]) -> None:
         """extend local block ids for this step"""
@@ -253,6 +266,9 @@ class KVCacheSendingLayerThread(threading.Thread):
         )
         self.tp_size = tp_size
         self.tp_rank = tp_rank
+        self.bucket_stats: MooncakeKVConnectorStats | None = (
+            MooncakeKVConnectorStats() if tp_rank == 0 and is_pool_load_stats_rank() else None
+        )
         self.pd_head_ratio = pd_head_ratio
         self.num_head_replica = num_head_replica
         self.layer_metadata = layer_metadata
@@ -560,6 +576,22 @@ class KVCacheSendingLayerThread(threading.Thread):
                 ret = self.engine.batch_transfer_sync_write(
                     session_id, transfer_meta.src, transfer_meta.dst, transfer_meta.length
                 )
+                req_end_time = time.perf_counter()
+                req_transfer_elapsed = (req_end_time - req_start_time) * 1000
+                bucket_stats = getattr(self, "bucket_stats", None)
+                if bucket_stats is not None:
+                    try:
+                        bucket_stats.record_bucket_transfer(
+                            req_transfer_elapsed,
+                            int(sum(transfer_meta.length)),
+                            failed=ret < 0,
+                        )
+                    except Exception as exc:
+                        logger.warning_once(
+                            "Failed to record Mooncake layerwise transfer bucket stats (%s: %s)",
+                            type(exc).__name__,
+                            exc,
+                        )
                 if ret < 0:
                     self.failed_reqs.update(transfer_meta.req_ids)
                     transfer_errors.append(
@@ -567,9 +599,7 @@ class KVCacheSendingLayerThread(threading.Thread):
                         f"req_ids={transfer_meta.req_ids}, destination={session_id}, ret={ret}"
                     )
                 else:
-                    req_end_time = time.perf_counter()
                     total_transfer_size = sum(transfer_meta.length) / 1024
-                    req_transfer_elapsed = (req_end_time - req_start_time) * 1000
                     logger.debug(
                         "Layer%d KV cache transfer task %dKB to remote_session_id [%s] took %.3f ms.",
                         send_task.layer_idx,
@@ -779,17 +809,17 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = None
             self.connector_worker = MooncakeLayerwiseConnectorWorker(vllm_config, kv_cache_config, str(self.engine_id))
 
-    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
         # vLLM main's scheduler uses this for skip_zeroing_group_ids and for
         # the DSV4.1 SWA replay-window check; a P/D transfer restores the
         # request's own blocks, i.e. every transfer group.
         return self._kv_cache_config.transfer_group_ids
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
@@ -802,7 +832,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished(
         self,
-        request: "Request",
+        request: Request,
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -810,7 +840,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -833,6 +863,25 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_kv_connector_stats()
+
+    @classmethod
+    def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:
+        return MooncakeKVConnectorStats(data=data or {})
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics:
+        return MooncakePromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         assert isinstance(connector_metadata, MooncakeLayerwiseConnectorMetadata)
@@ -841,7 +890,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         # Layerwise writes need the step's counters and send mappings beforehand.
         self.connector_worker.prepare_layerwise_step(connector_metadata)
 
-    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+    def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, MooncakeLayerwiseConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
@@ -866,7 +915,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker.on_kv_cache_written(layer_name)
 
     def save_kv_layer(
-        self, layer_name: str, kv_layer: list[torch.Tensor], attn_metadata: "AttentionMetadata", **kwargs
+        self, layer_name: str, kv_layer: list[torch.Tensor], attn_metadata: AttentionMetadata, **kwargs
     ) -> None:
         """MooncakeLayerwiseConnector does not save explicitly."""
         assert self.connector_worker is not None
@@ -947,7 +996,7 @@ class MooncakeLayerwiseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_hybrid_prefill(self, request: "Request") -> None:
+    def _truncate_request_for_hybrid_prefill(self, request: Request) -> None:
         params = request.kv_transfer_params
         if (
             params is None
@@ -981,7 +1030,7 @@ class MooncakeLayerwiseConnectorScheduler:
                 trimmed_block_ids.append(list(group_block_ids))
         return tuple(trimmed_block_ids)
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
@@ -1016,7 +1065,7 @@ class MooncakeLayerwiseConnectorScheduler:
         # No remote prefill for this request.
         return 0, False
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         params = request.kv_transfer_params
         logger.debug(
             "MooncakeLayerwiseConnector update_state_after_alloc: num_external_tokens=%s, kv_transfer_params=%s",
@@ -1192,7 +1241,7 @@ class MooncakeLayerwiseConnectorScheduler:
 
     def request_finished(
         self,
-        request: "Request",
+        request: Request,
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """
@@ -1204,7 +1253,7 @@ class MooncakeLayerwiseConnectorScheduler:
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """
@@ -1632,6 +1681,13 @@ class MooncakeLayerwiseConnectorWorker:
         self._invalid_block_ids = set()
         return result
 
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        thread = getattr(self, "kv_send_layer_thread", None)
+        bucket_stats = getattr(thread, "bucket_stats", None)
+        if bucket_stats is None or bucket_stats.is_empty():
+            return None
+        return bucket_stats.clone_and_reset()
+
     # {(ip, port)]: {local_block_ids: [], remote_block_ids: {}}}
     def _get_kv_split_metadata(self, req_meta: ReqMeta, req_idx: int, req_id: str, group_idx: int):
         remote_pcp_size = req_meta.remote_pcp_size
@@ -1923,7 +1979,7 @@ class MooncakeLayerwiseConnectorWorker:
         self,
         layer_name: str,
         kv_layer: list[torch.Tensor],
-        attn_metadata: "AttentionMetadata",
+        attn_metadata: AttentionMetadata,
         connector_metadata: MooncakeLayerwiseConnectorMetadata,
         **kwargs,
     ) -> None:

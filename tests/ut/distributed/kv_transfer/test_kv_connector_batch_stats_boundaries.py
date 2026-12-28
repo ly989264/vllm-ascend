@@ -233,7 +233,13 @@ def test_the_keys_are_produced_by_three_stat_modules_only():
         "kv_p2p/mooncake/stats.py",
         "kv_pool/ascend_store/metrics.py",
     ]
-    assert users("record_bucket_transfer") == ["kv_p2p/mooncake/pull_worker.py"]
+    assert users("record_bucket_transfer") == [
+        "kv_p2p/cann_mooncake_layerwise_connector.py",
+        "kv_p2p/mooncake/pull_worker.py",
+        "kv_p2p/mooncake/push_worker.py",
+        "kv_p2p/mooncake_hybrid_connector.py",
+        "kv_p2p/mooncake_layerwise_connector.py",
+    ]
     assert users("SyncPoolBatchStats") == [
         "kv_pool/ascend_store/ascend_store_connector.py",
         "kv_pool/ascend_store/cann/ascend_store_connector.py",

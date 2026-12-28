@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
 import contextlib
 import hashlib
 import math
@@ -30,6 +32,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
+)
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_pp_group,
@@ -50,6 +58,11 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import is_pool_load_stats_rank
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
+    MooncakeKVConnectorStats,
+    MooncakePromMetrics,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -488,7 +501,7 @@ class KVCacheRecvingThread(threading.Thread):
         tp_rank: int,
         tp_size: int,
         _prefill_pp_size: int,
-        engine: "TransferEngine",
+        engine: TransferEngine,
         local_engine_id: str,
         local_handshake_port: int,
         side_channel_port: int,
@@ -510,6 +523,9 @@ class KVCacheRecvingThread(threading.Thread):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
         self.tp_size = tp_size
+        self.bucket_stats: MooncakeKVConnectorStats | None = (
+            MooncakeKVConnectorStats() if tp_rank == 0 and is_pool_load_stats_rank() else None
+        )
         self._prefill_pp_size = _prefill_pp_size
         self.local_engine_id = local_engine_id
         self.local_handshake_port = local_handshake_port
@@ -895,7 +911,20 @@ class KVCacheRecvingThread(threading.Thread):
                     dst_list.append(dst)
                     length_list.append(length)
 
+        transfer_start_time = time.perf_counter()
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        bucket_stats = getattr(self, "bucket_stats", None)
+        if bucket_stats is not None:
+            try:
+                bucket_stats.record_bucket_transfer(
+                    (time.perf_counter() - transfer_start_time) * 1000.0,
+                    int(sum(length_list)),
+                    failed=ret < 0,
+                )
+            except Exception as exc:
+                logger.warning_once(
+                    "Failed to record Mooncake hybrid transfer bucket stats (%s: %s)", type(exc).__name__, exc
+                )
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance:
                 invalidate_cached_metadata(
@@ -1040,7 +1069,20 @@ class KVCacheRecvingThread(threading.Thread):
                 dst_list.append(dst)
                 length_list.append(length)
 
+        transfer_start_time = time.perf_counter()
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+        bucket_stats = getattr(self, "bucket_stats", None)
+        if bucket_stats is not None:
+            try:
+                bucket_stats.record_bucket_transfer(
+                    (time.perf_counter() - transfer_start_time) * 1000.0,
+                    int(sum(length_list)),
+                    failed=ret < 0,
+                )
+            except Exception as exc:
+                logger.warning_once(
+                    "Failed to record Mooncake hybrid transfer bucket stats (%s: %s)", type(exc).__name__, exc
+                )
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance:
                 invalidate_cached_metadata(
@@ -1398,20 +1440,20 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = None
             self.connector_worker = MooncakeConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
-    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
         # vLLM main's scheduler uses this for skip_zeroing_group_ids.
         # Mooncake restores the request's own transfer blocks.
         return self._kv_cache_config.transfer_group_ids
 
-    def on_new_request(self, request: "Request") -> None:
+    def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
@@ -1424,7 +1466,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -1447,7 +1489,26 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 
-    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_kv_connector_stats()
+
+    @classmethod
+    def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:
+        return MooncakeKVConnectorStats(data=data or {})
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics:
+        return MooncakePromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+
+    def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
@@ -1457,7 +1518,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def save_kv_layer(
-        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: "AttentionMetadata", **kwargs
+        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: AttentionMetadata, **kwargs
     ) -> None:
         """MooncakeConnector does not save explicitly."""
         pass
@@ -1584,7 +1645,7 @@ class MooncakeConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
+    def _truncate_request_for_prefill(self, request: Request) -> None:
         """P-side only: drop the last prompt token so the prefiller computes
         h(N-1) instead of h(N). The decoder recomputes the last token to
         derive h(N) correctly.
@@ -1633,14 +1694,14 @@ class MooncakeConnectorScheduler:
                 transfer_block_ids.append([])
         return tuple(transfer_block_ids)
 
-    def on_new_request(self, request: "Request") -> None:
+    def on_new_request(self, request: Request) -> None:
         # The scheduler looks up local KV before asking connectors for hits.
         # Truncate first so both lookups use the same prompt length.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
@@ -1674,7 +1735,7 @@ class MooncakeConnectorScheduler:
         # No remote prefill for this request.
         return 0, False
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         params = request.kv_transfer_params
         logger.debug(
             "MooncakeConnector update_state_after_alloc: num_external_tokens=%s, kv_transfer_params=%s",
@@ -1727,7 +1788,7 @@ class MooncakeConnectorScheduler:
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
         """
@@ -2134,6 +2195,13 @@ class MooncakeConnectorWorker:
         if self.kv_role == "kv_consumer" and self.kv_recv_thread is not None:
             return self.kv_recv_thread.get_and_clear_invalid_block_ids()
         return set()
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        thread = getattr(self, "kv_recv_thread", None)
+        bucket_stats = getattr(thread, "bucket_stats", None)
+        if bucket_stats is None or bucket_stats.is_empty():
+            return None
+        return bucket_stats.clone_and_reset()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""

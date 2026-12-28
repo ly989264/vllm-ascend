@@ -117,7 +117,7 @@ def test_record_waits_for_no_disk_and_reaches_the_file(trace_dir, monkeypatch):
     assert len(lines) == 1
     assert re.fullmatch(
         r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - <<<Action: PD api server get request; Timestamp:[\d.]+; "
-        r"RequestID:chatcmpl-req; Role:unknown_role_.+",
+        r"RequestID:chatcmpl-req; Role:unknown_.+",
         lines[0],
     )
 
@@ -146,7 +146,7 @@ def test_step_stage_line_is_written_only_while_tracing(trace_dir, monkeypatch, f
     trace.record_step_stages(None, "42-1234.5")
 
     line = _lines(trace_dir)[0]
-    assert line.endswith("profile_stages: unknown_role_10.0.0.1|42-1234.5|120|5000|-|300|800")
+    assert line.endswith("profile_stages: unknown_10.0.0.1|42-1234.5|120|5000|-|300|800")
 
 
 def test_trace_output_parses_with_tools_trace_and_ignores_stage_lines(trace_dir, monkeypatch, fixed_ip):
@@ -240,9 +240,15 @@ def test_writer_drops_lines_when_the_queue_is_full_and_never_blocks(trace_dir, m
 
 def test_normalize_request_id_keeps_the_engine_suffix_rule():
     assert normalize_request_id("chatcmpl-abc-0123abcd") == "chatcmpl-abc"
-    assert normalize_request_id("abc-0123abcd") == "abc"
+    # Non-prefixed user request IDs ending in -<8hex> (e.g. order-deadbeef) must NOT be truncated.
+    assert normalize_request_id("abc-0123abcd") == "abc-0123abcd"
+    assert normalize_request_id("order-deadbeef") == "order-deadbeef"
     assert normalize_request_id("abc-XYZ") == "abc-XYZ"
-    assert normalize_request_id(SimpleNamespace(req_id="r-0123abcd")) == "r"
+    assert normalize_request_id(SimpleNamespace(req_id="chatcmpl-r-0123abcd")) == "chatcmpl-r"
+    assert (
+        normalize_request_id(SimpleNamespace(external_req_id="order-deadbeef", req_id="chatcmpl-r-0123abcd"))
+        == "order-deadbeef"
+    )
 
 
 class _Model:
@@ -632,7 +638,7 @@ def test_platform_trace_leaves_request_status_and_scheduler_running_as_vllm_defi
         # Request.status is the instance attribute vLLM defines, not a logging property.
         assert "status" not in vars(Request)
         assert not hasattr(Request, "_vllm_ascend_trace_status_patched")
-        request = _engine_request("req-0123abcd")
+        request = _engine_request("chatcmpl-req-0123abcd")
         request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
         assert "_vllm_ascend_trace_status" not in vars(request)
@@ -659,7 +665,7 @@ def test_platform_trace_leaves_request_status_and_scheduler_running_as_vllm_defi
 
     # The timeline point the Request.status property used to produce comes from the scheduler state.
     lines = _lines(trace_dir)
-    assert any("<<<Action: Add need pulling sequence; " in line and "RequestID:req;" in line for line in lines)
+    assert any("<<<Action: Add need pulling sequence; " in line and "RequestID:chatcmpl-req;" in line for line in lines)
     assert any("<<<Action: try to schedule in waiting queue; " in line for line in lines)
 
 

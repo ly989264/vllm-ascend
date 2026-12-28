@@ -7,13 +7,15 @@
 import os
 import sys
 import traceback
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import openpyxl  # noqa: F401
 import pandas as pd
 import regex as re
 
-_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(r"^(?P<external>.+)-[0-9a-fA-F]{8}$")
+_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(
+    r"^(?P<external>(?:\d+_)?(?:chatcmpl|cmpl|batch|embd|rerank|score|classify|pool|resp)[-_].+)-[0-9a-fA-F]{8}$"
+)
 
 # Map role-sensitive actions to the field name used in time_analysis.xlsx.
 # Actions not listed here keep their original names for every role.
@@ -38,13 +40,14 @@ def _collect_engine_core_timing(root_dir):
     First pass: scan ALL .log files under root_dir and merge profile_mainmodel /
     profile_mtpmodel timing into engine_core_info keyed by engine_core_str.
 
-    Decode `profile:` lines and scheduler main/mtp lines are often in different
-    processes and therefore different log files; a single linear pass would
-    see `profile:` before worker lines and leave main/mtp timing as 0.
+    Uses a FIFO deque per key so rare duplicate fingerprints (e.g. recompute/retry
+    steps with identical token state) are matched sequentially rather than letting
+    later occurrences overwrite earlier ones.
     """
-    engine_core_info = {}
-    for dirpath, _, filenames in os.walk(root_dir):
-        for filename in filenames:
+    engine_core_info = defaultdict(deque)
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames.sort()
+        for filename in sorted(filenames):
             if not filename.endswith(".log"):
                 continue
             log_file_path = os.path.join(dirpath, filename)
@@ -81,8 +84,9 @@ def parse_trace_logs(root_dir):
     time_analysis_path = os.path.join(root_dir, "time_analysis.xlsx")
     engine_step_path = os.path.join(root_dir, "engine_step.xlsx")
     try:
-        for dirpath, _, filenames in os.walk(root_dir):
-            for filename in filenames:
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames.sort()
+            for filename in sorted(filenames):
                 _get_step_line(
                     pattern,
                     data_by_request,
@@ -93,6 +97,7 @@ def parse_trace_logs(root_dir):
                     engine_core_info,
                     dirpath,
                     filename,
+                    pre_scanned=True,
                 )
 
         # process time analysis
@@ -183,6 +188,7 @@ def _get_step_line(
     engine_core_info,
     dirpath,
     filename,
+    pre_scanned=False,
 ):
     if filename.endswith(".log"):
         log_file_path = os.path.join(dirpath, filename)
@@ -192,11 +198,13 @@ def _get_step_line(
                 for line in file:
                     # main model info
                     if "profile_mainmodel:" in line:
-                        _get_main_model_info(engine_core_info, line)
+                        if not pre_scanned:
+                            _get_main_model_info(engine_core_info, line)
                         continue
                     # mtp model info
                     if "profile_mtpmodel:" in line:
-                        _get_mtp_model_info(engine_core_info, line)
+                        if not pre_scanned:
+                            _get_mtp_model_info(engine_core_info, line)
                         continue
                     # for engine step
                     if "profile: " in line:
@@ -216,7 +224,10 @@ def _get_step_line(
                         if match:
                             action, timestamp, request_id, role = match.groups()
                             request_id = _normalize_request_id(request_id.strip())
-                            role, ip = role.split("_")
+                            if role and "_" in role:
+                                role, ip = role.rsplit("_", 1)
+                            else:
+                                role, ip = (role or "unknown"), ""
                             action = action.strip()
                             timestamp = float(timestamp)
                             request_role[request_id][role] = ip
@@ -239,6 +250,19 @@ def _get_step_line(
             print(traceback.print_exc())
 
 
+def _extract_core_group_id(series):
+    """Extract a stable EngineCore/DP identifier from ``engine_core_str``.
+
+    Prefers explicit ``dp<N>-step-...`` / ``core<N>-step-...`` prefixes, falls back to
+    legacy ``<pid>-<ts>`` keys (ignoring ``step-<hex>`` fingerprints so random hex digits
+    never explode into fake PID columns), and fills any remaining missing values with ``"0"``.
+    """
+    cleaned = series.fillna("").astype(str).str.strip()
+    from_fp = cleaned.str.extract(r"^(?:dp|core)(\d+)-step-", expand=False)
+    from_legacy = cleaned.str.extract(r"^(?!step-).*?(\d+)", expand=False)
+    return from_fp.fillna(from_legacy).fillna("0")
+
+
 def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer, engine_step_headers):
     if len(decode_engine_step_lines) != 0:
         mtp_model_main_model_headers = _get_mtp_model_main_model_headers()
@@ -251,7 +275,7 @@ def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer
             decode_data.append(row)
 
         df_decode = pd.DataFrame(decode_data, columns=decode_engine_step_headers)
-        df_decode["prefix"] = df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False)
+        df_decode["prefix"] = df_decode["node"] + "_" + _extract_core_group_id(df_decode["engine_core_str"])
         df_decode.to_excel(writer, sheet_name="decode_engine_step", index=False)
 
         print(f"Successfully parsed decode engine step logs. Added 'decode_engine_step' sheet to {engine_step_path}.")
@@ -305,6 +329,8 @@ def _decode_die_load_sheet(engine_step_path, writer, df_decode):
 
         # Reset index for alignment and add to list
         wide_blocks.append(filtered.reset_index(drop=True))
+    if not wide_blocks:
+        return
     final_df = pd.concat(wide_blocks, axis=1)
     final_df.to_excel(writer, sheet_name="decode_die_load", index=False)
     print(f"Successfully parsed decode die load. Added 'decode_die_load' sheet to {engine_step_path}.")
@@ -359,29 +385,55 @@ def _get_action_map() -> dict:
     }
 
 
+_DEFAULT_TIMING_INFO = {
+    "main_model_start_time": 0.0,
+    "main_model_end_time": 0.0,
+    "execute_main_model_cost_time": 0.0,
+    "mtp_model_start_time": 0.0,
+    "mtp_model_end_time": 0.0,
+    "execute_mtp_model_cost_time": 0.0,
+}
+
+
+def _ensure_timing_queue(engine_core_info, core_str):
+    existing = engine_core_info.get(core_str)
+    if isinstance(existing, deque):
+        return existing
+    queue = deque()
+    if isinstance(existing, dict):
+        queue.append(existing)
+    engine_core_info[core_str] = queue
+    return queue
+
+
+def _merge_timing_entry(engine_core_info, core_str, sentinel_key, payload):
+    """Pair main/mtp records of the same step occurrence while queueing later duplicates FIFO."""
+    queue = _ensure_timing_queue(engine_core_info, core_str)
+    for entry in queue:
+        if sentinel_key not in entry:
+            entry.update(payload)
+            return
+    queue.append(dict(payload))
+
+
 def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
     # Key must match _get_main_model_info / _get_mtp_model_info: last "|" field is
-    # engine_core_str (f'{pid}-{execute_model_start_time}'). Regex search is unsafe
-    # because reqs_ids / lists may contain digit-dash patterns.
+    # engine_core_str (f'{pid}-{execute_model_start_time}' or '{dp|core}-step-<hex>').
     parts = line.rstrip().split("|")
     core_str = parts[-1].strip() if parts else ""
     if core_str:
-        info = engine_core_info.get(
-            core_str,
-            {
-                "main_model_start_time": 0.0,
-                "main_model_end_time": 0.0,
-                "execute_main_model_cost_time": 0.0,
-                "mtp_model_start_time": 0.0,
-                "mtp_model_end_time": 0.0,
-                "execute_mtp_model_cost_time": 0.0,
-            },
-        )
+        raw_entry = engine_core_info.get(core_str)
+        if isinstance(raw_entry, deque):
+            info = raw_entry.popleft() if raw_entry else _DEFAULT_TIMING_INFO
+        elif isinstance(raw_entry, dict):
+            info = raw_entry
+        else:
+            info = _DEFAULT_TIMING_INFO
         line = (
             line.strip()
             + "|"
             + "|".join(
-                str(info.get(key))
+                str(info.get(key, 0.0))
                 for key in (
                     "main_model_start_time",
                     "main_model_end_time",
@@ -404,14 +456,15 @@ def _get_mtp_model_info(engine_core_info, line):
         mtp_start = float(parts[1])
         mtp_end = float(parts[2])
         mtp_cost = float(parts[3])
-        if core_str not in engine_core_info:
-            engine_core_info[core_str] = {}
-        engine_core_info[core_str].update(
+        _merge_timing_entry(
+            engine_core_info,
+            core_str,
+            "mtp_model_start_time",
             {
                 "mtp_model_start_time": mtp_start,
                 "mtp_model_end_time": mtp_end,
                 "execute_mtp_model_cost_time": mtp_cost,
-            }
+            },
         )
 
 
@@ -422,14 +475,15 @@ def _get_main_model_info(engine_core_info, line):
         main_start = float(parts[1])
         main_end = float(parts[2])
         main_cost = float(parts[3])
-        if core_str not in engine_core_info:
-            engine_core_info[core_str] = {}
-        engine_core_info[core_str].update(
+        _merge_timing_entry(
+            engine_core_info,
+            core_str,
+            "main_model_start_time",
             {
                 "main_model_start_time": main_start,
                 "main_model_end_time": main_end,
                 "execute_main_model_cost_time": main_cost,
-            }
+            },
         )
 
 

@@ -319,18 +319,17 @@ def test_a_step_read_again_after_the_draft_completed_reports_the_draft_once():
 
 def test_the_draft_a_step_left_running_is_given_up_with_a_discarded_step():
     """A step that is never read (its output is not one the engine consumes) ends the interval of the draft
-    the step before left running. On the baseline the discard left the draft pending: the events of it were
-    handed to a step of a later interval and its duration was reported as that step's draft."""
+    the step before left running: the pending draft is dropped and its completed events return to the pool."""
     ring = _ring()
     assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
-    pending = ring._pending_draft
-    assert pending is not None
+    assert len(ring._pending_drafts) == 1
+    pending = ring._pending_drafts[0]
 
     discarded = _record_step(ring, [10.0, 20.0, 30.0, 40.0], with_draft=False)
     _DEVICE.complete_to(_event_us(discarded, st.SAMPLING_END))
     ring.discard(discarded)
 
-    assert ring._pending_draft is None
+    assert ring._pending_drafts == []
     # The draft of the step before, complete by now, went back with the step, and nothing is pooled twice.
     assert pending.events[st.SAMPLING_END] in ring._free_events[st.SAMPLING_END]
     assert pending.events[st.DRAFT_END] in ring._free_events[st.DRAFT_END]
@@ -350,8 +349,9 @@ def test_an_incomplete_event_of_a_read_step_is_returned_by_a_later_read_not_lost
     step = _record_step(ring, [100.0, 5000.0, 200.0, 300.0, 800.0])
 
     assert ring.read(step) == [None] * 5  # nothing completed: every stage is untimed
-    # The event of the prepare start completed the moment it was recorded; the others stay with the step.
-    assert all(event not in free for free, event in zip(ring._free_events[1:], step.events[1:]))
+    # The event of the prepare start completed the moment it was recorded; the marked incomplete ones
+    # (FORWARD_START..DRAFT_END) stay with the step.
+    assert all(event not in free for free, event in zip(ring._free_events[1:6], step.events[1:6]))
 
     _DEVICE.complete_to(_event_us(step, st.DRAFT_END))
     ring.read(step)  # the same step again, its events completed by now
@@ -366,14 +366,12 @@ def test_an_incomplete_event_of_a_read_step_is_returned_by_a_later_read_not_lost
 
 @pytest.mark.parametrize("interval", ["skipped step", "capture", "trip"])
 def test_the_draft_a_step_left_running_does_not_cross_an_interval_without_a_timed_step(interval):
-    """The draft of a step that still ran when its output was read is reported with the next step, as its
-    own duration was not complete yet. When no timed step follows at once (a dummy or idle step, an ACL graph
-    capture, or the timing tripping), the draft belongs to an interval the next step is not part of: it is
-    dropped there, with its events returned, instead of being reported as the draft of that later step."""
+    """When no timed step follows at once (a dummy or idle step, an ACL graph capture, or the timing tripping),
+    any unfinished pending draft belongs to an interval the next step is not part of and is dropped."""
     ring = _ring()
     assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
-    pending = ring._pending_draft
-    assert pending is not None
+    assert len(ring._pending_drafts) == 1
+    pending = ring._pending_drafts[0]
     assert pending.events[st.DRAFT_END] not in ring._free_events[st.DRAFT_END]
 
     if interval == "skipped step":
@@ -385,7 +383,7 @@ def test_the_draft_a_step_left_running_does_not_cross_an_interval_without_a_time
     else:
         ring.trip("test", RuntimeError("device error"))
 
-    assert ring._pending_draft is None
+    assert ring._pending_drafts == []
     # The event of the sampling end completed and is back in the pool; the draft event, still running, is
     # given up with the draft: nobody reports it, however long the device takes to finish it.
     assert pending.events[st.SAMPLING_END] in ring._free_events[st.SAMPLING_END]

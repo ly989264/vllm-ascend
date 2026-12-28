@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from __future__ import annotations
+
 import inspect
 import logging
 from collections.abc import Mapping
@@ -185,7 +187,7 @@ class NPUModelRunner(GPUModelRunner):
     supports_standardized_shared_kv_backing = True
 
     execute_model_state: ExecuteModelState | None
-    attn_groups: list[list["AttentionGroup"]]
+    attn_groups: list[list[AttentionGroup]]
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
@@ -411,7 +413,7 @@ class NPUModelRunner(GPUModelRunner):
         return ring
 
     def _finish_step_timing(self, output: Any) -> Any:
-        """End the timed step on ``output``, what ``sample_tokens`` returned.
+        """End the timed step on ``output``, what ``sample_tokens`` or ``pool`` returned.
 
         ``output`` itself is returned when no step is timed. Beyond the ``ascend_step_us`` field the timing
         never changes the value the caller gets, and an error inside it only switches the timing off.
@@ -423,15 +425,32 @@ class NPUModelRunner(GPUModelRunner):
             if getattr(self, "speculator", None) is not None:
                 ring.mark(step_timing.DRAFT_END)
             step = ring.take_step()
-            inner = getattr(output, "model_runner_output", None)
-            if isinstance(inner, ModelRunnerOutput):
+            holder = step_timing.find_output_holder(output)
+            if holder is not None:
+                target, attr, inner = holder
                 # The output is read after get_output() waited for the step, or now when the output cannot.
-                output.model_runner_output = inner = step_timing.AscendModelRunnerOutput.from_output(inner, None)
+                wrapped = step_timing.AscendModelRunnerOutput.from_output(inner, None)
+                setattr(target, attr, wrapped)
                 if not step_timing.attach_step_timing(output, ring, step, getattr(self, "_step_guarded", False)):
-                    inner.ascend_step_us = ring.read(step)
+                    req_ids = tuple(getattr(wrapped, "req_ids", ()) or ())
+                    wrapped.ascend_step_us, wrapped.ascend_backfilled_drafts = ring.read_with_backfills(
+                        step, req_ids=req_ids
+                    )
             elif isinstance(output, ModelRunnerOutput):
-                return step_timing.AscendModelRunnerOutput.from_output(output, ring.read(step))
+                req_ids = tuple(getattr(output, "req_ids", ()) or ())
+                step_us, backfills = ring.read_with_backfills(step, req_ids=req_ids)
+                return step_timing.AscendModelRunnerOutput.from_output(output, step_us, backfills)
+            elif output is not None and hasattr(type(output), "get_output") and step_timing.attach_step_timing(
+                output, ring, step, getattr(self, "_step_guarded", False)
+            ):
+                pass
             else:
+                if output is not None:
+                    logger.warning_once(
+                        "Ascend step stage timing discarded step: unsupported runner output type %s; "
+                        "expected ModelRunnerOutput or an async wrapper exposing model_runner_output/output.",
+                        type(output).__qualname__,
+                    )
                 ring.discard(step)
         except Exception as exc:
             ring.trip("finish_step", exc)
@@ -543,8 +562,27 @@ class NPUModelRunner(GPUModelRunner):
             mirror.join_pending()
         return output
 
+    @contextmanager
+    def draft_context(self):
+        """Wrap upstream ``draft_context()`` to bound ``draft`` tightly around ``speculator.propose()``."""
+        timing = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
+        with super().draft_context():
+            timing.mark(step_timing.DRAFT_START)
+            try:
+                yield
+            finally:
+                timing.mark(step_timing.DRAFT_END)
+
     def pool(self):
-        output = super().pool()
+        ring = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
+        try:
+            output = super().pool()
+        except BaseException:
+            if ring.active:
+                ring.discard(ring.take_step())
+            raise
+        if ring.active:
+            output = self._finish_step_timing(output)
         # Pooling models never go through sample_tokens() in the v2
         # architecture: the worker calls pool() directly, and the engine skips
         # sampling whenever execute_model()/pool() returns a non-None output.
@@ -984,9 +1022,15 @@ class NPUModelRunner(GPUModelRunner):
     ):
         timing = getattr(self, "_step_ring", step_timing.NO_STEP_TIMING)
         timing.begin_step(
-            skip=dummy_run or is_profile or not scheduler_output.total_num_scheduled_tokens,
-            tag=getattr(scheduler_output, "engine_core_str", None),
+            skip=dummy_run
+            or is_profile
+            or bool(getattr(self, "is_pooling_model", False))
+            or not scheduler_output.total_num_scheduled_tokens,
+            tag=step_timing.resolve_step_tag(scheduler_output, owner=self),
+            req_ids=step_timing.resolve_step_req_ids(scheduler_output),
         )
+        if timing.active:
+            step_timing.bind_kv_connector_boundaries(getattr(self, "kv_connector", None), timing)
         timing.mark(step_timing.PREPARE_START)
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
@@ -1045,6 +1089,8 @@ class NPUModelRunner(GPUModelRunner):
                 forward_failed = False
                 timing.mark(step_timing.FORWARD_END)
             finally:
+                if forward_failed and timing.active:
+                    timing.discard(timing.take_step())
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)

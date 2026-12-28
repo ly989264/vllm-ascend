@@ -386,14 +386,22 @@ def test_out_of_schedule_block_hashing_does_not_corrupt_or_clamp_schedule_other(
     scheduler.add_request(request)
 
     recorded_outer = []
+    flushed_out = []
     orig_fold = diag._fold_schedule
+    orig_flush = diag._flush_pending_sched
 
     def spy_fold(sched, sched_out, outer_us, timed):
         if request.request_id in sched_out.num_scheduled_tokens:
             recorded_outer.append(outer_us)
         return orig_fold(sched, sched_out, outer_us, timed)
 
+    def spy_flush(req):
+        if req is request:
+            flushed_out.append(getattr(req, "_ascend_sched_out_us", 0))
+        return orig_flush(req)
+
     monkeypatch.setattr(diag, "_fold_schedule", spy_fold)
+    monkeypatch.setattr(diag, "_flush_pending_sched", spy_flush)
     with caplog.at_level(logging.WARNING, logger="vllm"):
         scheduler_output = scheduler.schedule()
         model_runner_output = _StepOutput(
@@ -408,10 +416,12 @@ def test_out_of_schedule_block_hashing_does_not_corrupt_or_clamp_schedule_other(
 
     sched = outputs[0].outputs[0].kv_transfer_params[DIAG_KEY]["sched"]
     block_hash, lookup, alloc, other = sched[:4]
+    total_out_us = out_us + sum(flushed_out)
     assert block_hash >= out_us
+    assert sum(flushed_out) >= 15_000  # final-step update_block_hashes flushed before _free_request (P1-2)
     assert recorded_outer and recorded_outer[0] < out_us  # outer_us alone was smaller than out-of-schedule hash
     assert other > 0  # not clamped to 0!
-    assert block_hash + lookup + alloc + other == recorded_outer[0] + out_us
+    assert block_hash + lookup + alloc + other == recorded_outer[0] + total_out_us
     assert not [r for r in caplog.records if "clamped to 0" in r.getMessage()]
 
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Worker-side implementation entry point for Mooncake pull transfers."""
 
+from __future__ import annotations
+
 import queue
 import threading
 import time
@@ -38,6 +40,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import is_pool_load_stats_rank
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
@@ -104,8 +107,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
         self.vllm_config = vllm_config
-        # One sample per transfer bucket this thread executes (slow batch summary).
-        self.bucket_stats = MooncakeKVConnectorStats()
+        # One sample per transfer bucket this thread executes (slow batch summary), gated to TP/PP rank 0
+        # so EngineCore aggregation across TP x PP workers does not overcount buckets.
+        self.bucket_stats: MooncakeKVConnectorStats | None = (
+            MooncakeKVConnectorStats() if tp_rank == 0 and pp_rank == 0 and is_pool_load_stats_rank() else None
+        )
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
@@ -1459,7 +1465,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # swaps it out under: a bucket never lands in an object that was handed out already.
         bucket_stats = getattr(self, "bucket_stats", None)
         if bucket_stats is not None:
-            bucket_stats.record_bucket_transfer(bucket_elapsed_ms, int(lengths.sum()), failed=ret < 0)
+            try:
+                bucket_stats.record_bucket_transfer(bucket_elapsed_ms, int(lengths.sum()), failed=ret < 0)
+            except Exception as exc:
+                logger.warning_once(
+                    "Failed to record Mooncake pull transfer bucket stats (%s: %s)", type(exc).__name__, exc
+                )
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(

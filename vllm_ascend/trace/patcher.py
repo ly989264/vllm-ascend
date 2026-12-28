@@ -21,6 +21,8 @@ taken from the parameter names of the wrapped function, which are read once
 when it is wrapped, not with a signature binding on every call.
 """
 
+from __future__ import annotations
+
 import contextlib
 import functools
 import importlib
