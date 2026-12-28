@@ -17,17 +17,25 @@ so it reads ``arguments["request"]`` instead of a positional index. The scopes a
 and the engine core processes) and ``worker`` (the model runner and the KV transfer workers). No attribute of
 a vLLM object is replaced by a logging stand-in: ``Request.status`` and ``Scheduler.running`` stay as vLLM
 defines them, and requests that start waiting for a remote KV transfer are logged from the scheduler's own
-state around ``Scheduler.schedule``. ``DyntraLBScheduler`` has a ``schedule()`` of its own that the trace does
-not wrap, so requests it schedules produce no points of that boundary (F-40).
+state around ``Scheduler.schedule``. ``RecomputeScheduler``, ``BalanceScheduler`` and ``DyntraLBScheduler``
+all have their ``schedule()`` boundary covered, and both ``AscendTargetDependentARSpeculator`` and
+``AscendMultiModuleMTPSpeculator`` have their ``propose()`` covered.
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
 import logging
 import os
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
+import msgspec
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.trace.utils import (
@@ -47,18 +55,27 @@ WORKER = "worker"
 EnterHook = Callable[[Any, dict[str, Any]], None]
 ExitHook = Callable[[Any, dict[str, Any], Any], None]
 ItemHook = Callable[[Any, dict[str, Any], int, Any], None]
-# Streamed chunks the timeline counts after the leading role chunk.
+# Streamed token actions keyed by 1-based real token count (ignoring role-only/usage-only/[DONE] frames).
 _STREAM_TOKEN_ACTIONS = {
-    2: "First decode output token",
-    3: "Second decode output token",
-    4: "Third decode output token",
+    1: "First decode output token",
+    2: "Second decode output token",
+    3: "Third decode output token",
 }
 _STREAM_DONE_CHUNK = "data: [DONE]\n\n"
+_MAX_STREAM_COUNTERS = 4096
+_MAX_STEP_META = 512
 _logger = logging.getLogger(__name__)
 _reported: set[tuple[str, int]] = set()
-# Active step's engine_core_str on the current worker thread, set on execute_model entry so
+# Active step's step key on the current worker thread, set on execute_model entry so
 # speculator.propose() (which receives InputBatch without engine_core_str) logs the same step key.
 _worker_state = threading.local()
+# Bounded per-stream emitted token counters keyed by (id(self), request_id).
+_stream_counts_lock = threading.Lock()
+_stream_token_counts: OrderedDict[tuple[int, str], int] = OrderedDict()
+# Bounded in-process step metadata side-table for SchedulerOutput instances that cannot carry dynamic
+# attributes (e.g. msgspec.Struct without engine_core_str in __struct_fields__).
+_step_meta_lock = threading.Lock()
+_step_meta_by_id: OrderedDict[int, dict[str, Any]] = OrderedDict()
 
 
 def safe_hook(label: str, hook: Callable[..., None], *args: Any) -> None:
@@ -106,8 +123,129 @@ def _request_ids(requests: Any) -> list[str]:
     return [getattr(request, "req_id", None) or request_id_from_obj(request) for request in requests or ()]
 
 
+def _is_struct_without_step_key(obj: Any) -> bool:
+    """True when ``obj`` is a ``msgspec.Struct`` whose schema omits ``engine_core_str`` (stripped on IPC)."""
+    if not isinstance(obj, msgspec.Struct):
+        return False
+    struct_fields = getattr(type(obj), "__struct_fields__", ())
+    return "engine_core_str" not in struct_fields
+
+
+def step_fingerprint(scheduler_output: Any) -> str:
+    """Deterministic step identifier derived solely from IPC-preserved ``SchedulerOutput`` fields.
+
+    Used whenever ``engine_core_str`` is absent or cannot survive ``msgspec.Struct`` IPC serialization,
+    so EngineCore and Worker independently compute the exact same step key.
+    """
+    if scheduler_output is None:
+        return ""
+    total = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+    num_sched = getattr(scheduler_output, "num_scheduled_tokens", None)
+    new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+    cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+    finished = getattr(scheduler_output, "finished_req_ids", None)
+    if total is None and num_sched is None and new_reqs is None and cached_reqs is None and finished is None:
+        return ""
+    hasher = hashlib.blake2b(digest_size=8)
+    hasher.update(f"tot={total or 0};".encode())
+    if isinstance(num_sched, dict):
+        for req_id, ntok in sorted(num_sched.items(), key=lambda kv: str(kv[0])):
+            hasher.update(f"s:{req_id}={ntok};".encode())
+    for req in new_reqs or ():
+        rid = getattr(req, "req_id", None) or getattr(req, "request_id", None)
+        comp = getattr(req, "num_computed_tokens", 0)
+        hasher.update(f"n:{rid}:{comp};".encode())
+    if cached_reqs is not None:
+        c_ids = getattr(cached_reqs, "req_ids", None) or ()
+        c_comp = getattr(cached_reqs, "num_computed_tokens", None) or ()
+        for idx, rid in enumerate(c_ids):
+            comp = c_comp[idx] if idx < len(c_comp) else 0
+            hasher.update(f"c:{rid}:{comp};".encode())
+    if finished:
+        for rid in sorted(str(r) for r in finished):
+            hasher.update(f"f:{rid};".encode())
+    return f"step-{hasher.hexdigest()}"
+
+
+def step_key_for(obj: Any, fallback: str = "") -> str:
+    """Resolve the step key for a ``SchedulerOutput`` or ``InputBatch`` across both pickle and msgspec IPC."""
+    if obj is None:
+        return fallback
+    # Prefer in-process metadata side-table if present (handles msgspec.Struct on EngineCore side).
+    with _step_meta_lock:
+        meta = _step_meta_by_id.get(id(obj))
+        if meta is not None and meta.get("obj") is obj and meta.get("engine_core_str"):
+            return meta["engine_core_str"]
+    direct = getattr(obj, "engine_core_str", None)
+    if isinstance(direct, str) and direct:
+        return direct
+    fp = step_fingerprint(obj)
+    return fp or fallback
+
+
 def _step_key(obj: Any, fallback: str = "") -> str:
-    return getattr(obj, "engine_core_str", fallback)
+    return step_key_for(obj, fallback)
+
+
+def _record_step_meta(scheduler_output: Any, meta: dict[str, Any]) -> None:
+    with _step_meta_lock:
+        key = id(scheduler_output)
+        _step_meta_by_id[key] = {"obj": scheduler_output, **meta}
+        _step_meta_by_id.move_to_end(key)
+        while len(_step_meta_by_id) > _MAX_STEP_META:
+            _step_meta_by_id.popitem(last=False)
+
+
+def _pop_step_meta(scheduler_output: Any) -> dict[str, Any]:
+    with _step_meta_lock:
+        meta = _step_meta_by_id.get(id(scheduler_output))
+        if meta is not None and meta.get("obj") is scheduler_output:
+            _step_meta_by_id.pop(id(scheduler_output), None)
+            return meta
+    return {}
+
+
+def _is_token_stream_chunk(item: Any) -> bool:
+    """Return True only when an SSE stream chunk contains an actual generated token/tool delta.
+
+    Ignores leading role-only frames (``{"delta": {"role": "assistant", "content": ""}}``),
+    empty finish frames, trailing ``usage``-only frames (``"choices": []``), SSE keepalives,
+    and ``data: [DONE]``.
+    """
+    if not isinstance(item, str):
+        return False
+    stripped = item.strip()
+    if not stripped or stripped.startswith(":"):
+        return False
+    if stripped == "data: [DONE]":
+        return False
+    if stripped.startswith("data:"):
+        payload_text = stripped[5:].strip()
+        if not payload_text or payload_text == "[DONE]":
+            return False
+        try:
+            payload = json.loads(payload_text)
+        except Exception:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                for field in ("content", "reasoning_content", "reasoning", "tool_calls", "function_call"):
+                    val = delta.get(field)
+                    if val:
+                        return True
+            if choice.get("text"):
+                return True
+        return False
+    # Non-SSE string fallback (legacy unit tests): treat non-empty text other than a bare "role" placeholder as a token.
+    return stripped.lower() != "role"
 
 
 def _waiting_for_remote_kv(scheduler: Any) -> set[str]:
@@ -139,10 +277,27 @@ def on_chat_request(self: Any, arguments: dict[str, Any]) -> None:
 def on_stream_item(self: Any, arguments: dict[str, Any], position: int, item: Any) -> None:
     """One streamed chunk of a chat completion, before it is sent to the client."""
     request_id = arguments.get("request_id") or "unknown"
-    if action := _STREAM_TOKEN_ACTIONS.get(position):
-        log_action(action, request_id)
-    if item == _STREAM_DONE_CHUNK:
+    stream_key = (id(self), str(request_id))
+    if isinstance(item, str) and (item == _STREAM_DONE_CHUNK or item.strip() == "data: [DONE]"):
+        with _stream_counts_lock:
+            _stream_token_counts.pop(stream_key, None)
         log_action("Finish decode pickle and start response", request_id)
+        return
+    with _stream_counts_lock:
+        if position == 1:
+            _stream_token_counts[stream_key] = 0
+        count = _stream_token_counts.get(stream_key, 0)
+        if _is_token_stream_chunk(item):
+            count += 1
+            _stream_token_counts[stream_key] = count
+            _stream_token_counts.move_to_end(stream_key)
+            while len(_stream_token_counts) > _MAX_STREAM_COUNTERS:
+                _stream_token_counts.popitem(last=False)
+            action = _STREAM_TOKEN_ACTIONS.get(count)
+        else:
+            action = None
+    if action:
+        log_action(action, request_id)
 
 
 def on_scheduler_add_request(self: Any, arguments: dict[str, Any]) -> None:
@@ -179,12 +334,40 @@ def on_schedule_enter(self: Any, arguments: dict[str, Any]) -> None:
 def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
     scheduler_output = result
     execute_model_start = now()
-    scheduler_output.engine_core_str = f"{os.getpid()}-{execute_model_start}"
-    scheduler_output.engine_step_start_time = getattr(self, "_trace_step_start", execute_model_start)
-    scheduler_output.start_free_block_num = getattr(self, "_trace_start_free_block_num", 0)
-    # The step carries its own start: under asynchronous scheduling the next step is scheduled before this
-    # step's output is processed.
-    scheduler_output.execute_model_start_time = execute_model_start
+    engine_step_start = getattr(self, "_trace_step_start", execute_model_start)
+    start_free_block_num = getattr(self, "_trace_start_free_block_num", 0)
+    if _is_struct_without_step_key(scheduler_output):
+        # msgspec.Struct drops non-schema dynamic attributes on IPC; use the deterministic
+        # content-derived fingerprint on BOTH EngineCore and Worker so their step keys match.
+        step_key = step_fingerprint(scheduler_output) or f"{os.getpid()}-{execute_model_start}"
+        _record_step_meta(
+            scheduler_output,
+            {
+                "engine_core_str": step_key,
+                "engine_step_start_time": engine_step_start,
+                "start_free_block_num": start_free_block_num,
+                "execute_model_start_time": execute_model_start,
+            },
+        )
+    else:
+        step_key = f"{os.getpid()}-{execute_model_start}"
+        with suppress(Exception):
+            scheduler_output.engine_core_str = step_key
+            scheduler_output.engine_step_start_time = engine_step_start
+            scheduler_output.start_free_block_num = start_free_block_num
+            # The step carries its own start: under asynchronous scheduling the next step is scheduled before this
+            # step's output is processed.
+            scheduler_output.execute_model_start_time = execute_model_start
+        if getattr(scheduler_output, "engine_core_str", None) != step_key:
+            _record_step_meta(
+                scheduler_output,
+                {
+                    "engine_core_str": step_fingerprint(scheduler_output) or step_key,
+                    "engine_step_start_time": engine_step_start,
+                    "start_free_block_num": start_free_block_num,
+                    "execute_model_start_time": execute_model_start,
+                },
+            )
     # Requests that started to wait for a remote KV transfer in this call: only their status is read.
     already_waiting = getattr(self, "_trace_remote_kv_waiting", set())
     for request_id in sorted(_waiting_for_remote_kv(self) - already_waiting):
@@ -231,9 +414,17 @@ def on_update_from_output_exit(self: Any, arguments: dict[str, Any], result: Any
     if not total_tokens:
         return
     engine_step_finish = now()
-    engine_step_start = getattr(scheduler_output, "engine_step_start_time", engine_step_finish)
-    start_free_block_num = getattr(scheduler_output, "start_free_block_num", 0)
-    execute_model_start = getattr(scheduler_output, "execute_model_start_time", engine_step_start)
+    step_meta = _pop_step_meta(scheduler_output)
+    engine_step_start = step_meta.get(
+        "engine_step_start_time", getattr(scheduler_output, "engine_step_start_time", engine_step_finish)
+    )
+    start_free_block_num = step_meta.get(
+        "start_free_block_num", getattr(scheduler_output, "start_free_block_num", 0)
+    )
+    execute_model_start = step_meta.get(
+        "execute_model_start_time", getattr(scheduler_output, "execute_model_start_time", engine_step_start)
+    )
+    step_key = step_meta.get("engine_core_str") or _step_key(scheduler_output, f"{os.getpid()}-{engine_step_start}")
     execute_model_end = getattr(self, "execute_model_end_time", engine_step_finish)
     new_requests = getattr(scheduler_output, "scheduled_new_reqs", [])
     cached_requests = getattr(scheduler_output, "scheduled_cached_reqs", None)
@@ -263,7 +454,7 @@ def on_update_from_output_exit(self: Any, arguments: dict[str, Any], result: Any
         f"{total_tokens}|{waiting_reqs_num_after_step}|{request_ids}|{batch_tokens}|{execute_model_start}|"
         f"{execute_model_end}|{(execute_model_end - execute_model_start) * 1000}|{kv_cache_usage}|{kv_blocks_num}|"
         f"{start_free_block_num}|{end_free_block_num}|{start_free_block_num - end_free_block_num}|"
-        f"{_step_key(scheduler_output, f'{os.getpid()}-{engine_step_start}')}"
+        f"{step_key}"
     )
 
 
@@ -398,6 +589,7 @@ def on_get_finished(self: Any, arguments: dict[str, Any], result: Any) -> None:
 _SERVING = "vllm.entrypoints.openai.chat_completion.serving"
 _SCHEDULER = "vllm.v1.core.sched.scheduler"
 _SPECULATOR = "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator"
+_MULTI_MODULE_MTP_SPECULATOR = "vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator"
 _HYBRID = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"
 PLATFORM_TARGETS: tuple[TraceTarget, ...] = (
     TraceTarget(_SERVING, "create_chat_completion", "OpenAIServingChat", on_enter=on_chat_request),
@@ -424,6 +616,14 @@ WORKER_TARGETS: tuple[TraceTarget, ...] = (
     ),
     TraceTarget(
         _SPECULATOR, "propose", "AscendTargetDependentARSpeculator", on_propose_enter, on_propose_exit, optional=True
+    ),
+    TraceTarget(
+        _MULTI_MODULE_MTP_SPECULATOR,
+        "propose",
+        "AscendMultiModuleMTPSpeculator",
+        on_propose_enter,
+        on_propose_exit,
+        optional=True,
     ),
     TraceTarget(_HYBRID, "start_load_kv", "MooncakeConnectorWorker", on_enter=on_start_load_kv, optional=True),
     TraceTarget(_HYBRID, "get_finished", "MooncakeConnectorWorker", on_exit=on_get_finished, optional=True),
@@ -454,6 +654,14 @@ PLATFORM_TARGETS += (
         "BalanceScheduler",
         on_balance_schedule_enter,
         on_balance_schedule_exit,
+        optional=True,
+    ),
+    TraceTarget(
+        "vllm_ascend.core.dyntra_lb_scheduler",
+        "schedule",
+        "DyntraLBScheduler",
+        on_schedule_enter,
+        on_schedule_exit,
         optional=True,
     ),
 )

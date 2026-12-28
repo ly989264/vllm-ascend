@@ -170,9 +170,9 @@ def test_slow_batch_summary_counts_max_and_percentile():
 
 def test_payload_carries_figures_without_samples_and_summaries_merge_by_them():
     """The scheduler sends ``to_dict()`` with every step: it carries the figures
-    of every observation and no samples. The logger process merges such
-    summaries by their figures; their percentiles keep the larger value,
-    because the samples they come from did not travel (F-34)."""
+    of every observation and compact merge histograms without raw samples. The
+    logger process merges such summaries additively so ``p90_ms`` reflects the
+    combined distribution instead of collapsing to ``max_ms``."""
     stats = _mooncake_with_buckets()
     assert set(stats.to_dict()[SLOW]) == {
         "buckets",
@@ -185,6 +185,8 @@ def test_payload_carries_figures_without_samples_and_summaries_merge_by_them():
         "slow_bytes",
         "slow_failed",
         "threshold_ms",
+        "hist",
+        "slow_hist",
     }
 
     def payload(durations):
@@ -198,8 +200,8 @@ def test_payload_carries_figures_without_samples_and_summaries_merge_by_them():
     assert summary["buckets"] == 10 and summary["count"] == 1  # the 500 ms bucket is the slow one
     assert summary["total_ms"] == 500.0 and summary["max_ms"] == 500.0
     assert summary["slow_bytes"] == MIB  # the slow bucket alone
-    # The percentile of the union is unknown without the samples: the larger one is kept.
-    assert summary["p90_ms"] == 500.0 and summary["slow_p90_ms"] == 500.0
+    # Combined buckets: [1]*5 + [100]*4 + [500]*1 -> true nearest-rank P90 is 100.0 ms, NOT 500.0 ms!
+    assert summary["p90_ms"] == 100.0 and summary["slow_p90_ms"] == 500.0
     assert "samples" not in summary
 
     # Two raw sides merge inside the engine core; their figures are written back, so a later observation adds to them.

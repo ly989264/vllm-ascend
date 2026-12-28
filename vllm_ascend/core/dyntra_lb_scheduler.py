@@ -29,6 +29,12 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
+try:
+    from vllm.v1.metrics.stats import KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
+except ImportError:  # pragma: no cover - older vLLM without KV fetch stages
+    KV_FETCH_WAITING_TO_START = "waiting_to_start"
+    KV_FETCH_IN_PROGRESS = "in_progress"
+
 from vllm_ascend.ascend_config import DyntraLBConfig
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import vllm_version_is
@@ -193,6 +199,10 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             if not load_async or not ext_tokens:
                 continue
 
+            set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+            if set_kv_fetch_stage is not None:
+                set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
+
             new_blocks = self.kv_cache_manager.allocate_slots(
                 request,
                 0,
@@ -215,6 +225,8 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             request.num_computed_tokens = num_new_local_computed_tokens + ext_tokens
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
             self._reserve_parked(request)
+            if set_kv_fetch_stage is not None:
+                set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
             if request in self.waiting:
                 requests_to_move.append(request)
 
@@ -922,6 +934,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START if load_kv_async else None)
                 else:
                     # KVTransfer: WAITING reqs have num_computed_tokens > 0
                     # after async KV recvs are completed. A streaming-input
@@ -1162,6 +1177,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
                     self._reserve_parked(request)
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
                     continue
 
@@ -1187,6 +1205,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                if set_kv_fetch_stage is not None:
+                    set_kv_fetch_stage(request, None)
                 if pad_spec_decode:
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
                 # Keep promoted loads tracked until _update_after_schedule finishes the chunk.

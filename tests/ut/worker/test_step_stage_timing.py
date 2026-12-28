@@ -283,23 +283,44 @@ def test_events_are_reused_while_the_draft_of_each_step_is_still_running():
     assert after_ten_steps == st.NUM_BOUNDARIES + 2  # one set, and a second draft pair
 
 
-def test_draft_still_running_at_output_time_is_reported_with_the_next_step():
-    ring = _ring()
-    assert _read_at_output_time(ring, [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
+def test_draft_still_running_at_output_time_is_backfilled_under_its_own_tag_never_shifted():
+    published = []
+    ring = _ring(on_read=lambda values, tag: published.append((tag, values)))
 
-    # The device finished the first draft on its way to the second step's sampling.
-    assert _read_at_output_time(ring, [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, 500], abs=1)
-    # The second step's draft follows; the first one is not reported twice.
-    assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
-        [100, 200, 300, 400, 700], abs=1
+    def read_tagged(tag, durations):
+        ring.begin_step(tag=tag)
+        ring.mark(st.PREPARE_START)
+        for boundary, us in zip([st.FORWARD_START, st.FORWARD_END, st.SAMPLING_START, st.SAMPLING_END], durations):
+            _DEVICE.enqueue(us)
+            ring.mark(boundary)
+        _DEVICE.enqueue(durations[4])
+        ring.mark(st.DRAFT_END)
+        step = ring.take_step()
+        _DEVICE.complete_to(_event_us(step, st.SAMPLING_END))
+        return ring.read(step)
+
+    assert read_tagged("s1", [1.0, 2.0, 3.0, 4.0, 500.0]) == pytest.approx([1, 2, 3, 4, None], abs=1)
+
+    # Step 1's draft finished before Step 2's sampling, but Step 2 NEVER reports Step 1's draft in values[4];
+    # instead Step 1's draft is backfilled to on_read under tag "s1".
+    assert read_tagged("s2", [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, None], abs=1)
+    assert read_tagged("s3", [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
+        [100, 200, 300, 400, None], abs=1
     )
-    assert _read_at_output_time(ring, [1000.0, 2000.0, 3000.0, 4000.0, 1100.0]) == pytest.approx(
-        [1000, 2000, 3000, 4000, 900], abs=1
+    assert read_tagged("s4", [1000.0, 2000.0, 3000.0, 4000.0, 1100.0]) == pytest.approx(
+        [1000, 2000, 3000, 4000, None], abs=1
     )
+    backfills = [(tag, vals[4]) for tag, vals in published if vals[:4] == [None, None, None, None]]
+    assert backfills == [
+        ("s1", pytest.approx(500, abs=1)),
+        ("s2", pytest.approx(700, abs=1)),
+        ("s3", pytest.approx(900, abs=1)),
+    ]
 
 
-def test_step_whose_draft_runs_reports_none_when_the_previous_draft_was_already_reported():
-    ring = _ring()
+def test_step_whose_draft_runs_reports_none_and_backfills_when_later_step_reads():
+    published = []
+    ring = _ring(on_read=lambda values, tag: published.append((tag, values)))
     first = _record_step(ring, [1.0, 2.0, 3.0, 4.0, 500.0])
     _DEVICE.complete_to(_event_us(first, st.DRAFT_END))
     # Its own draft was complete when the output was read: reported with it.
@@ -307,8 +328,10 @@ def test_step_whose_draft_runs_reports_none_when_the_previous_draft_was_already_
 
     assert _read_at_output_time(ring, [10.0, 20.0, 30.0, 40.0, 700.0]) == pytest.approx([10, 20, 30, 40, None], abs=1)
     assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
-        [100, 200, 300, 400, 700], abs=1
+        [100, 200, 300, 400, None], abs=1
     )
+    backfills = [vals[4] for _, vals in published if vals[:4] == [None, None, None, None]]
+    assert backfills == [pytest.approx(700, abs=1)]
 
 
 def test_a_draft_complete_at_output_time_is_reported_once_and_replaces_the_leftover():
@@ -604,19 +627,31 @@ def test_runner_step_with_mtp_times_the_draft(upstream_model_execution):
     assert result.ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)
 
 
-def test_runner_outputs_carry_the_draft_left_by_the_step_before(upstream_model_execution):
-    runner = _timed_runner({st.DRAFT_END: 700.0})
+def test_runner_outputs_never_misattribute_previous_step_draft_and_backfill_by_tag(upstream_model_execution):
+    published = []
+    runner = _make_runner(ring=_ring(on_read=lambda values, tag: published.append((tag, values))))
+    st.bind_forward_start(runner, runner._step_ring)
+    _load_model(runner)
+    _enqueue_before_mark(runner._step_ring, {st.DRAFT_END: 700.0})
     runner.speculator = SimpleNamespace()
 
     # get_output() is called once the copy of the sampled tokens is done;
     # the draft of the step takes 700 us more on the device.
-    first = _run_step(runner)
+    s1 = _scheduler_output()
+    s1.engine_core_str = "step-1"
+    runner.execute_model(s1)
+    first = runner.sample_tokens(None)
     _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
     assert first.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, None], abs=1)
 
-    second = _run_step(runner)
+    s2 = _scheduler_output()
+    s2.engine_core_str = "step-2"
+    runner.execute_model(s2)
+    second = runner.sample_tokens(None)
     _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
-    assert second.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, 700], abs=1)  # the first step's draft
+    # Step 2 never inherits Step 1's draft; Step 1's draft is backfilled under "step-1".
+    assert second.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, None], abs=1)
+    assert ("step-1", [None, None, None, None, pytest.approx(700, abs=1)]) in published
 
 
 WORKER_TIMING_WORK = {st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLING_END: 650.0}

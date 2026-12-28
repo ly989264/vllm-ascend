@@ -5,10 +5,12 @@
 On the TP rank 0 worker of the last pipeline stage every real step records a chain of NPU events on the compute
 stream, one at each stage boundary; ``ascend_step_us`` holds the five stages of ``STAGE_NAMES`` (draft with MTP
 only). A stage is ``None`` when its boundary was not recorded or its end event had not completed when the step
-was read; the read never waits. A step reports at most one draft duration, its own when complete or else the
-one the step before left unfinished (I1.1, N-2). Nothing here raises into inference: an unexpected error
-switches the ring off for the rest of the process with one warning, and later steps report ``None``. A
-mandatory stage untimed for ``_EMPTY_READS_BEFORE_WARNING`` steps is reported once under ``ascend_diag_selfcheck``.
+was read; the read never waits. Each step's ``ascend_step_us[4]`` reports ONLY that step's own draft duration
+(never a previous step's draft); when a step's draft is still running at output time, its completion is polled
+non-blockingly on later reads and backfilled to ``on_read`` under its original ``step.tag``. Nothing here raises
+into inference: an unexpected error switches the ring off for the rest of the process with one warning, and later
+steps report ``None``. A mandatory stage untimed for ``_EMPTY_READS_BEFORE_WARNING`` steps is reported once under
+``ascend_diag_selfcheck``.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import contextlib
 import functools
 import importlib
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any, Optional
@@ -31,9 +34,12 @@ except ImportError:  # pragma: no cover - a vLLM without the hook stays untimed
     AsyncOutput = None  # type: ignore[assignment, misc]
 
 STAGE_NAMES = ("prepare_inputs", "forward", "lm_head", "sampling", "draft")
-# The boundaries of one step's event chain in host record order; stage ``i`` lies between boundary ``i`` and ``i + 1``.
+# The base boundaries 0..5 keep their indices for compatibility; DRAFT_START (6) isolates speculator.propose()
+# from non-draft work in sample_tokens(), and PREPARE_END (7) isolates prepare_inputs from kv_connector.pre_forward().
 PREPARE_START, FORWARD_START, FORWARD_END, SAMPLING_START, SAMPLING_END, DRAFT_END = range(6)
-NUM_BOUNDARIES = DRAFT_END + 1
+DRAFT_START = 6
+PREPARE_END = 7
+NUM_BOUNDARIES = 8
 # Idle events kept per boundary for reuse; a step that is read late never shares events with a newer one.
 _RING_SLOTS = 4
 # Start-up self-check: the stages every step has (batch-sharded sampling leaves lm_head and sampling untimed)
@@ -103,9 +109,10 @@ class StepStageEventRing:
         self._num_event_sets = num_slots
         self._free_events: list[list[Any]] = [[] for _ in range(NUM_BOUNDARIES)]
         self._current: _StepEvents | None = None
-        # The step whose draft was still running when its output was read; the next step without a complete
-        # draft of its own reports it.
-        self._pending_draft: _StepEvents | None = None
+        # Steps whose own draft was still running when their output was read. Their completion is polled
+        # non-blockingly on subsequent reads and backfilled via ``on_read`` under each step's OWN ``tag``,
+        # never attributed to a different step's ``ascend_step_us[4]``.
+        self._pending_drafts: list[_StepEvents] = []
         # Consecutive steps each mandatory stage read without a duration; ``None`` once that was reported.
         self._empty_reads: list[int] | None = [0] * len(_MANDATORY_STAGES)
 
@@ -117,16 +124,21 @@ class StepStageEventRing:
     def begin_step(self, skip: bool = False, tag: Any = None) -> None:
         """Start timing a step, unless ``skip`` marks a step that is never timed; ``tag`` travels with it.
 
-        A step that is not timed (a dummy or idle step, a capture) ends the interval of the draft a step before
-        left running: that draft is not reported with the next timed step, which belongs to a later interval.
+        If a previous step was left untaken (e.g. a failed ``execute_model`` or bypassed ``sample_tokens``),
+        its events are released so they never leak. A step that is not timed (a dummy or idle step, a capture)
+        ends the interval of any unfinished pending drafts.
         """
-        self._current = None
+        if self._current is not None:
+            stale, self._current = self._current, None
+            with contextlib.suppress(Exception):
+                for boundary in range(NUM_BOUNDARIES):
+                    self._release(stale, boundary)
         if not self.enabled:
             return
         try:
             if skip or self._capturing():
                 # Events recorded inside an ACLGraph capture are no stream markers of a replayed step.
-                self._drop_pending_draft()
+                self._drop_pending_drafts()
                 return
             events = [free.pop() if free else self._new_event() for free in self._free_events]
             self._current = _StepEvents(events, tag)
@@ -144,6 +156,18 @@ class StepStageEventRing:
         except Exception as exc:
             self.trip("mark", exc)
 
+    def remark(self, boundary: int) -> None:
+        """Re-record the event of ``boundary`` for the step being timed (e.g. advancing ``FORWARD_START``
+        past synchronous ``kv_connector.pre_forward()``)."""
+        step = self._current
+        if step is None:
+            return
+        try:
+            step.events[boundary].record(self._current_stream())
+            step.marks |= 1 << boundary
+        except Exception as exc:
+            self.trip("mark", exc)
+
     def take_step(self) -> _StepEvents | None:
         """Detach the step being timed from the ring; the caller reads or discards it."""
         step, self._current = self._current, None
@@ -152,12 +176,11 @@ class StepStageEventRing:
     def discard(self, step: _StepEvents | None) -> None:
         """Give up on ``step`` without reading its stages.
 
-        The step belongs to an interval nothing else of is part of: the draft of the step before, still
-        running, is given up with it, and every boundary of the step is returned, the events that
-        completed now and the ones still recording when the pool has room for them later.
+        The step belongs to an interval nothing else of is part of: unfinished pending drafts are given up
+        with it, and every boundary of the step is returned when completed.
         """
         if step is not None:
-            self._drop_pending_draft()
+            self._drop_pending_drafts()
             for boundary in range(NUM_BOUNDARIES):
                 self._release(step, boundary)
 
@@ -165,20 +188,52 @@ class StepStageEventRing:
         """Read the five stages of ``step`` without waiting; a later ``read`` of it sees events that completed."""
         if step is None or not self.enabled:
             return None
+        backfilled: list[tuple[int, Any]] = []
         try:
-            values = [self._elapsed_us(step, stage, stage + 1) for stage in range(SAMPLING_END)]
-            values.append(self._draft_us(step))
+            prepare_end = PREPARE_END if (step.marks >> PREPARE_END) & 1 else FORWARD_START
+            values: list[int | None] = [
+                self._elapsed_us(step, PREPARE_START, prepare_end),
+                self._elapsed_us(step, FORWARD_START, FORWARD_END),
+                self._elapsed_us(step, FORWARD_END, SAMPLING_START),
+                self._elapsed_us(step, SAMPLING_START, SAMPLING_END),
+                self._own_draft_us(step),
+            ]
+            # Poll earlier steps whose draft was still running at their own output time, without ever
+            # attributing their draft to ``step``'s ``values[4]``.
+            backfilled = self._drain_pending_drafts(exclude=step)
             self._recycle(step)
         except Exception as exc:
             self.trip("read", exc)
             return None
         self._note_read(values)
         if self._on_read is not None:
+            for draft_us, pending_tag in backfilled:
+                try:
+                    self._on_read([None, None, None, None, draft_us], pending_tag)
+                except Exception:
+                    logger.warning("Step stage timing could not publish one backfilled draft", exc_info=True)
             try:
                 self._on_read(values, step.tag)
             except Exception:
                 logger.warning("Step stage timing could not publish one step", exc_info=True)
         return values
+
+    def drain_pending_drafts(self) -> list[tuple[int, Any]]:
+        """Non-blockingly collect and publish any previously pending drafts that have now completed."""
+        if not self.enabled or not self._pending_drafts:
+            return []
+        try:
+            completed = self._drain_pending_drafts()
+        except Exception as exc:
+            self.trip("drain_pending_drafts", exc)
+            return []
+        if self._on_read is not None:
+            for draft_us, pending_tag in completed:
+                try:
+                    self._on_read([None, None, None, None, draft_us], pending_tag)
+                except Exception:
+                    logger.warning("Step stage timing could not publish one backfilled draft", exc_info=True)
+        return completed
 
     def _note_read(self, values: StepUs) -> None:
         """Warn once when a mandatory stage stays untimed for ``_EMPTY_READS_BEFORE_WARNING`` consecutive steps."""
@@ -204,41 +259,79 @@ class StepStageEventRing:
             self.trip("span", exc)
             return None
 
-    def _draft_us(self, step: _StepEvents) -> int | None:
-        """The one draft duration ``step`` reports; see the module doc."""
+    @staticmethod
+    def _draft_start_boundary(step: _StepEvents) -> int:
+        return DRAFT_START if (step.marks >> DRAFT_START) & 1 else SAMPLING_END
+
+    def _own_draft_us(self, step: _StepEvents) -> int | None:
+        """Return ``step``'s own draft duration when complete, else ``None`` (never another step's draft)."""
         if step.draft_reported:
             return step.draft_us  # a later read of the same step repeats its value
-        own = self._elapsed_us(step, SAMPLING_END, DRAFT_END) if (step.marks >> DRAFT_END) & 1 else None
-        leftover, self._pending_draft = self._pending_draft, None
-        value = None
+        if not ((step.marks >> DRAFT_END) & 1):
+            return None
+        own = self._elapsed_us(step, self._draft_start_boundary(step), DRAFT_END)
         if own is not None:
             step.draft_reported, step.draft_us = True, own
-            value = own  # one value per step: a leftover is not reported then
-        elif leftover is not None and leftover is not step:
-            value = self._elapsed_us(leftover, SAMPLING_END, DRAFT_END)
-            leftover.draft_reported, leftover.draft_us = value is not None, value
-        if leftover is not None and leftover is not step:
-            self._release(leftover, SAMPLING_END)
-            self._release(leftover, DRAFT_END)
-        if (step.marks >> DRAFT_END) & 1 and not step.draft_reported:
-            self._pending_draft = step  # still running: the next step reports it, or nothing does
-        return value
+            if step in self._pending_drafts:
+                self._pending_drafts = [s for s in self._pending_drafts if s is not step]
+            return own
+        # Still running on device: keep tracked until completed so it can be backfilled under its own tag.
+        if step not in self._pending_drafts:
+            max_pending = max(self._num_event_sets, 4)
+            while len(self._pending_drafts) >= max_pending:
+                evicted = self._pending_drafts.pop(0)
+                self._release_draft_events(evicted)
+            self._pending_drafts.append(step)
+        return None
 
-    def _drop_pending_draft(self) -> None:
-        """Give up on the draft a step left running; its two events go back to the pool."""
-        leftover, self._pending_draft = self._pending_draft, None
-        if leftover is not None:
-            self._release(leftover, SAMPLING_END)
-            self._release(leftover, DRAFT_END)
+    def _drain_pending_drafts(self, exclude: _StepEvents | None = None) -> list[tuple[int, Any]]:
+        """Collect all completed pending drafts (except ``exclude``) and return their draft events to the pool."""
+        if not self._pending_drafts:
+            return []
+        completed: list[tuple[int, Any]] = []
+        still_pending: list[_StepEvents] = []
+        for pending in self._pending_drafts:
+            if pending is exclude:
+                still_pending.append(pending)
+                continue
+            if pending.draft_reported:
+                self._release_draft_events(pending)
+                continue
+            draft_val = self._elapsed_us(pending, self._draft_start_boundary(pending), DRAFT_END)
+            if draft_val is not None:
+                pending.draft_reported, pending.draft_us = True, draft_val
+                self._release_draft_events(pending)
+                completed.append((draft_val, pending.tag))
+            else:
+                still_pending.append(pending)
+        self._pending_drafts = still_pending
+        return completed
+
+    def _release_draft_events(self, step: _StepEvents) -> None:
+        self._release(step, SAMPLING_END)
+        self._release(step, DRAFT_START)
+        self._release(step, DRAFT_END)
+
+    def _drop_pending_drafts(self) -> None:
+        """Give up on any drafts still running; their completed events go back to the pool."""
+        pending, self._pending_drafts = self._pending_drafts, []
+        for item in pending:
+            self._release_draft_events(item)
 
     def _recycle(self, step: _StepEvents) -> None:
-        # Every completed event goes back to the pool; the two events of a draft that was not reported yet
-        # stay with the step.
-        for boundary in range(SAMPLING_END):
+        # Every completed non-draft event goes back to the pool; the two events of a draft that was not
+        # reported yet stay with the step.
+        for boundary in (PREPARE_START, PREPARE_END, FORWARD_START, FORWARD_END, SAMPLING_START):
             self._release(step, boundary)
-        if step.draft_reported or not (step.marks >> DRAFT_END) & 1:
+        has_draft_start = bool((step.marks >> DRAFT_START) & 1)
+        if step.draft_reported or not ((step.marks >> DRAFT_END) & 1):
+            self._release_draft_events(step)
+        elif has_draft_start:
+            # Draft spans DRAFT_START..DRAFT_END, so SAMPLING_END is no longer needed by the pending draft.
             self._release(step, SAMPLING_END)
-            self._release(step, DRAFT_END)
+        else:
+            # Legacy draft spans SAMPLING_END..DRAFT_END; DRAFT_START was unmarked and can return immediately.
+            self._release(step, DRAFT_START)
 
     def _release(self, step: _StepEvents, boundary: int) -> None:
         # Each boundary of a step is returned once, however often the step is read or discarded: an event
@@ -270,9 +363,9 @@ class StepStageEventRing:
         """Switch the timing off for this process; the first error is logged once."""
         self.enabled = False
         self._current = None
-        # The timing is off: an event of that draft which cannot be queried now is dropped.
+        # The timing is off: pending drafts that cannot be queried now are dropped.
         with contextlib.suppress(Exception):
-            self._drop_pending_draft()
+            self._drop_pending_drafts()
         if self.tripped is None:
             self.tripped = f"{where}: {type(exc).__name__}: {exc}"
             logger.warning(
@@ -309,9 +402,15 @@ def _timed_output_class(base: type, guarded: bool) -> type | None:
             try:
                 if isinstance(result, AscendModelRunnerOutput):
                     result.ascend_step_us = ring.read(step)
+                elif isinstance(result, ModelRunnerOutput):
+                    result = AscendModelRunnerOutput.from_output(result, ring.read(step))
                 else:
                     # The get_output of this output class returned something that is not the step output the
                     # runner timed: nothing can carry the stages of the step.
+                    logger.warning_once(
+                        "Ascend step stage timing discarded step: get_output() returned unexpected type %s.",
+                        result.__class__.__qualname__,
+                    )
                     ring.discard(step)
             except Exception as exc:
                 ring.trip("get_output", exc)  # the timing never raises into the engine
@@ -483,6 +582,93 @@ def bind_logits_boundary(model_state: Any, ring: StepStageEventRing) -> None:
             type(exc).__name__,
             exc,
         )
+
+
+def find_output_holder(output: Any, max_depth: int = 8) -> tuple[Any, str, ModelRunnerOutput] | None:
+    """Locate the holder object and attribute storing ``ModelRunnerOutput`` across async wrapper chains.
+
+    Handles both ``AsyncOutput.model_runner_output`` (vLLM v0.35.0) and ``AsyncKVChecksumOutput.output``
+    (vLLM v0.36.0+), including nested ``AsyncModelRunnerOutput`` wrappers.
+    """
+    seen: set[int] = set()
+    curr = output
+    for _ in range(max_depth):
+        if curr is None or id(curr) in seen:
+            return None
+        seen.add(id(curr))
+        for attr in ("model_runner_output", "output"):
+            inner = getattr(curr, attr, None)
+            if isinstance(inner, ModelRunnerOutput):
+                return curr, attr, inner
+        next_curr = None
+        for attr in ("output", "model_runner_output"):
+            candidate = getattr(curr, attr, None)
+            if candidate is not None and candidate is not curr and hasattr(candidate, "get_output"):
+                next_curr = candidate
+                break
+        if next_curr is None:
+            return None
+        curr = next_curr
+    return None
+
+
+def bind_kv_connector_boundaries(kv_connector: Any, ring: StepStageEventRing) -> None:
+    """Tighten ``prepare_inputs`` and ``forward`` around ``kv_connector.pre_forward`` / ``finish_forward``.
+
+    ``GPUModelRunner.execute_model`` invokes ``kv_connector.pre_forward()`` AFTER ``step_timing.forward_start()``
+    and BEFORE the model forward, and ``kv_connector.finish_forward()`` immediately AFTER the model forward.
+    Marking ``PREPARE_END`` before ``pre_forward``, advancing ``FORWARD_START`` after ``pre_forward``, and marking
+    ``FORWARD_END`` before ``finish_forward`` prevents synchronous KV loading from inflating ``forward`` or
+    ``prepare_inputs``.
+    """
+    if kv_connector is None or getattr(kv_connector, "_ascend_step_timing_bound", False) is True:
+        return
+    try:
+        orig_pre = getattr(kv_connector, "pre_forward", None)
+        orig_finish = getattr(kv_connector, "finish_forward", None)
+        if callable(orig_pre) and getattr(orig_pre, "_ascend_step_timing_bound", False) is not True:
+
+            @functools.wraps(orig_pre)
+            def pre_forward(*args: Any, **kwargs: Any) -> Any:
+                ring.mark(PREPARE_END)
+                result = orig_pre(*args, **kwargs)
+                ring.remark(FORWARD_START)
+                return result
+
+            pre_forward._ascend_step_timing_bound = True  # type: ignore[attr-defined]
+            kv_connector.pre_forward = pre_forward
+        if callable(orig_finish) and getattr(orig_finish, "_ascend_step_timing_bound", False) is not True:
+
+            @functools.wraps(orig_finish)
+            def finish_forward(*args: Any, **kwargs: Any) -> Any:
+                ring.mark(FORWARD_END)
+                return orig_finish(*args, **kwargs)
+
+            finish_forward._ascend_step_timing_bound = True  # type: ignore[attr-defined]
+            kv_connector.finish_forward = finish_forward
+        with contextlib.suppress(Exception):
+            kv_connector._ascend_step_timing_bound = True
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            kv_connector._ascend_step_timing_bound = True
+        logger.warning_once(
+            "Ascend step stage timing could not bind kv_connector boundaries (%s: %s).",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def resolve_step_tag(scheduler_output: Any) -> Any:
+    """Resolve the step tag carried to trace exits, falling back to content fingerprint if IPC stripped it."""
+    tag = getattr(scheduler_output, "engine_core_str", None)
+    if tag:
+        return tag
+    if os.getenv("VLLM_ASCEND_TRACE", "0").strip().lower() in ("1", "true", "on", "yes"):
+        with contextlib.suppress(Exception):
+            from vllm_ascend.trace.hooks import step_key_for
+
+            return step_key_for(scheduler_output)
+    return None
 
 
 def is_step_timing_rank() -> bool:

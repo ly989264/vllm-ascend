@@ -59,7 +59,7 @@ touch configs that don't use it, e.g. PD-disaggregated recompute).
 import time
 from collections import deque
 from functools import wraps
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -74,6 +74,12 @@ from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.engine.core import DPEngineCoreProc
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
+
+try:
+    from vllm.v1.metrics.stats import KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
+except ImportError:  # pragma: no cover - older vLLM without KV fetch stages
+    KV_FETCH_WAITING_TO_START = "waiting_to_start"
+    KV_FETCH_IN_PROGRESS = "in_progress"
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
@@ -261,7 +267,7 @@ class BalanceScheduler(Scheduler):
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
-            publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
+            publication_inputs: Optional[list[int]] = [] if self.is_mm_encoder_only else None  # noqa: UP045
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
@@ -604,6 +610,9 @@ class BalanceScheduler(Scheduler):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START if load_kv_async else None)
                 else:
                     # KVTransfer: WAITING reqs have num_computed_tokens > 0
                     # after async KV recvs are completed. A streaming-input
@@ -824,6 +833,9 @@ class BalanceScheduler(Scheduler):
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
                     self._reserve_parked(request)
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     _skip_request(request_queue)
                     continue
 
@@ -849,6 +861,9 @@ class BalanceScheduler(Scheduler):
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                if set_kv_fetch_stage is not None:
+                    set_kv_fetch_stage(request, None)
                 # Keep promoted loads tracked until _update_after_schedule finishes the chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
                     self._inflight_prefills.add(request)

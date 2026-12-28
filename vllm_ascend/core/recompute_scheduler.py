@@ -42,6 +42,12 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
+try:
+    from vllm.v1.metrics.stats import KV_FETCH_IN_PROGRESS, KV_FETCH_WAITING_TO_START
+except ImportError:  # pragma: no cover - older vLLM without KV fetch stages
+    KV_FETCH_WAITING_TO_START = "waiting_to_start"
+    KV_FETCH_IN_PROGRESS = "in_progress"
+
 from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
@@ -690,6 +696,9 @@ class RecomputeScheduler(Scheduler):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START if load_kv_async else None)
                 else:
                     # KVTransfer: WAITING reqs have num_computed_tokens > 0
                     # after async KV recvs are completed.
@@ -936,6 +945,9 @@ class RecomputeScheduler(Scheduler):
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
                     self._reserve_parked(request)
+                    set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                    if set_kv_fetch_stage is not None:
+                        set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
                     continue
 
@@ -976,6 +988,9 @@ class RecomputeScheduler(Scheduler):
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                set_kv_fetch_stage = getattr(self, "_set_kv_fetch_stage", None)
+                if set_kv_fetch_stage is not None:
+                    set_kv_fetch_stage(request, None)
                 if pad_spec_decode:
                     assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens

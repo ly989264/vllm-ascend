@@ -275,6 +275,7 @@ def test_take_hands_out_the_lookups_and_the_loads_of_one_interval_together():
         "lookups": 1,
         "lookup_max_ms": 20.0,
         "p90_ms": 20.0,
+        "hist": [[20.0, 1]],
     }
     assert stats.to_dict()[LOAD]["count"] == 1 and stats.to_dict()[LOAD]["requests"] == 3
     assert pool.take() is None
@@ -516,6 +517,7 @@ def test_a_merge_takes_an_other_without_the_lock_of_the_batch_statistics():
         "lookups": 2,
         "lookup_max_ms": 10.0,
         "p90_ms": 10.0,
+        "hist": [[10.0, 1]],
     }
 
 

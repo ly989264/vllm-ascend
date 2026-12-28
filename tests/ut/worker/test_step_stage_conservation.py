@@ -168,13 +168,20 @@ def test_layer_two_closure_check_rejects_a_step_with_unaccounted_host_time():
     assert sync_closure_error(values[:4], 0.0) is None
 
 
-def _output_time_step(ring, durations, host_us, overlap):
+def _output_time_step(ring, durations, host_us, overlap, tag=None):
     """One step of asynchronous scheduling with MTP, read once when its output is ready.
 
     The host work of a step and the device chain overlap by ``overlap`` (0:
     fully, 1: not at all); the period between two steps is what is left.
     """
-    step = record_step(ring, durations)
+    ring.begin_step(tag=tag)
+    ring.mark(st.PREPARE_START)
+    for boundary, microseconds in zip(
+        [st.FORWARD_START, st.FORWARD_END, st.SAMPLING_START, st.SAMPLING_END, st.DRAFT_END], durations
+    ):
+        FAKE_DEVICE.enqueue(microseconds)
+        ring.mark(boundary)
+    step = ring.take_step()
     # The output is ready when the device passed sampling; the draft of the
     # step is still running at that time.
     FAKE_DEVICE.complete_to(stamp_us(step, st.SAMPLING_END))
@@ -188,9 +195,9 @@ def _output_time_step(ring, durations, host_us, overlap):
 
 
 def _check_previous_step(output, draft_us):
-    """Check the step whose four stages came with ``output`` and whose draft with the next output.
+    """Check the step whose four stages came with ``output`` and whose draft was backfilled under its tag.
 
-    ``draft_us`` is the draft that next output carries. Returns the envelope
+    ``draft_us`` is the step's own backfilled draft duration. Returns the envelope
     result and the device time of the five stages.
     """
     complete = output[1][:4] + [draft_us]
@@ -206,21 +213,27 @@ def _check_previous_step(output, draft_us):
 def test_layer_two_async_and_mtp_steps_satisfy_the_envelope_at_output_time(overlap):
     rng = random.Random(11)
     for host_us in (3000.0, 20000.0, 200000.0):
-        ring = make_ring()
+        backfilled = {}
+
+        def on_read(values, tag, _bf=backfilled):
+            if values[:4] == [None, None, None, None] and values[4] is not None:
+                _bf[tag] = values[4]
+
+        ring = make_ring(on_read=on_read)
         FAKE_DEVICE.reset()
         previous = None
-        for _ in range(5):
+        for idx in range(5):
             durations = [rng.uniform(2000.0, 20000.0) for _ in range(5)]
-            output = _output_time_step(ring, durations, host_us, overlap)
+            output = _output_time_step(ring, durations, host_us, overlap, tag=idx)
 
             assert output[1][:4] == pytest.approx(durations[:4], abs=1)
-            if previous is None:
-                assert output[1][4] is None  # no earlier step left a draft
-            else:
-                # The output carries the draft of the step before, not its own.
-                assert output[1][4] == pytest.approx(previous[0][4], abs=1)
-                result, device_us = _check_previous_step(previous, output[1][4])
-            previous = output
+            # An unfinished draft is never misattributed to the next step's output[1][4].
+            assert output[1][4] is None
+            if previous is not None:
+                prev_idx, prev_output = previous
+                assert backfilled[prev_idx] == pytest.approx(prev_output[0][4], abs=1)
+                result, device_us = _check_previous_step(prev_output, backfilled[prev_idx])
+            previous = (idx, output)
 
         # No overlap: nothing was gained; full overlap: the smaller side was hidden.
         if overlap == 0.0:
@@ -247,7 +260,13 @@ def test_layer_two_envelope_check_rejects_a_period_outside_the_envelope():
 def test_fifteen_second_synthetic_request_conservation():
     """One request, prefill plus decode steps with MTP, in asynchronous scheduling, read at output time."""
     rng = random.Random(42)
-    ring = make_ring(num_slots=4)
+    backfilled = {}
+
+    def on_read(values, tag):
+        if values[:4] == [None, None, None, None] and values[4] is not None:
+            backfilled[tag] = values[4]
+
+    ring = make_ring(num_slots=4, on_read=on_read)
     started = time.monotonic()
     num_steps = 4000
     request_stages = [0.0] * 5
@@ -263,23 +282,24 @@ def test_fifteen_second_synthetic_request_conservation():
             rng.uniform(2000.0, 6000.0) * scale,
         ] + [rng.uniform(2000.0, 6000.0) * scale, rng.uniform(4000.0, 12000.0) * scale]
         host_us = rng.uniform(1000.0, 15000.0)
-        output = _output_time_step(ring, durations, host_us, rng.random())
+        output = _output_time_step(ring, durations, host_us, rng.random(), tag=index)
         at_output = output[1]
 
         assert at_output[:4] == pytest.approx(durations[:4], abs=1)
-        if previous is None:
-            assert at_output[4] is None  # the first step has no draft to report
-        else:
-            # The one-step misalignment of the draft: an output carries the
-            # draft of the step before.
-            assert at_output[4] == pytest.approx(previous[0][4], abs=1)
-            result, _ = _check_previous_step(previous, at_output[4])
+        assert at_output[4] is None  # own draft is still running and never replaced by prior step's draft
+        if previous is not None:
+            prev_idx, prev_output = previous
+            prev_draft = backfilled[prev_idx]
+            assert prev_draft == pytest.approx(prev_output[0][4], abs=1)
+            result, _ = _check_previous_step(prev_output, prev_draft)
             overlaps.append(result.overlap_benefit_us)
+            reported_stages[4] += prev_draft
 
-        for stage, microseconds in enumerate(durations):
-            request_stages[stage] += microseconds
+        for stage in range(4):
+            request_stages[stage] += durations[stage]
             reported_stages[stage] += at_output[stage] or 0.0
-        previous = output
+        request_stages[4] += durations[4]
+        previous = (index, output)
 
     elapsed = time.monotonic() - started
     assert elapsed < 15.0
@@ -287,7 +307,6 @@ def test_fifteen_second_synthetic_request_conservation():
     # reported add up to the device work of the request, one microsecond of
     # rounding per step.
     assert reported_stages[:4] == pytest.approx(request_stages[:4], abs=num_steps)
-    # The draft is reported one step late, so the request's reports hold
-    # every draft but the one of its last step.
-    assert reported_stages[4] == pytest.approx(request_stages[4] - previous[0][4], abs=num_steps)
+    # Every step's draft except the final still-running step was backfilled under its own tag.
+    assert reported_stages[4] == pytest.approx(request_stages[4] - previous[1][0][4], abs=num_steps)
     assert len(overlaps) == num_steps - 1 and min(overlaps) >= -COPY_TAIL_US - 3  # stage rounding

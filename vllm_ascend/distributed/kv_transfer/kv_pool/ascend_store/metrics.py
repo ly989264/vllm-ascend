@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from statistics import fmean
 from typing import Any

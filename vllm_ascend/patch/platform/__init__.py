@@ -44,7 +44,9 @@ import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
 # Must follow patch_balance_schedule: it resolves the scheduler class in use.
-import vllm_ascend.patch.platform.patch_servingbench_diag  # noqa
+# Set VLLM_ASCEND_SERVINGBENCH_DIAG=0/false/off/no to skip importing and mounting.
+if os.getenv("VLLM_ASCEND_SERVINGBENCH_DIAG", "1").strip().lower() not in ("0", "false", "off", "no"):
+    import vllm_ascend.patch.platform.patch_servingbench_diag  # noqa
 
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 import vllm_ascend.patch.platform.patch_replayssm_config  # noqa

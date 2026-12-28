@@ -459,7 +459,9 @@ def _run_candidate_step_scenario(monkeypatch, *, max_tokens=1, stalled=0):
     request = create_request(request_id=2, num_tokens=32, max_tokens=max_tokens, block_size=BLOCK_SIZE)
     scheduler.add_request(request)
     calls = []
+    flushed = []
     fold = diag._fold_schedule
+    flush = diag._flush_pending_sched
 
     def spy(scheduler, scheduler_output, outer_us, timed):
         scheduled = request.request_id in scheduler_output.num_scheduled_tokens
@@ -467,7 +469,13 @@ def _run_candidate_step_scenario(monkeypatch, *, max_tokens=1, stalled=0):
             calls.append((outer_us, getattr(request, "_ascend_sched_out_us", 0), scheduled))
         return fold(scheduler, scheduler_output, outer_us, timed)
 
+    def spy_flush(req):
+        if req is request:
+            flushed.append(getattr(req, "_ascend_sched_out_us", 0))
+        return flush(req)
+
     monkeypatch.setattr(diag, "_fold_schedule", spy)
+    monkeypatch.setattr(diag, "_flush_pending_sched", spy_flush)
     for _ in range(stalled):
         # No block for the request: it is looked up again and not scheduled.
         _step(scheduler, None, allocate_slots=MagicMock(return_value=None))
@@ -477,7 +485,7 @@ def _run_candidate_step_scenario(monkeypatch, *, max_tokens=1, stalled=0):
     # The load is reported finished; the next step schedules the request.
     _step(scheduler, None, kv_output=KVConnectorOutput(finished_recving={request.request_id}))
     terminal = _run_request(scheduler, request, ([1, 2, 3, 4, 5],) * max_tokens)
-    return terminal.kv_transfer_params[DIAG_KEY]["sched"], calls
+    return terminal.kv_transfer_params[DIAG_KEY]["sched"], calls, sum(flushed)
 
 
 def _diag_warnings(caplog):
@@ -506,26 +514,35 @@ def test_scheduling_groups_split_where_the_request_is_first_scheduled(
     # warning_once logs each message once per process: start with an empty cache.
     logger_module._print_warning_once.cache_clear()
     with caplog.at_level(logging.WARNING, logger="vllm"):
-        sched, calls = _run_candidate_step_scenario(monkeypatch, max_tokens=max_tokens, stalled=stalled)
+        sched, calls, flushed_out_us = _run_candidate_step_scenario(
+            monkeypatch, max_tokens=max_tokens, stalled=stalled
+        )
 
     # One entry per schedule() call that timed or scheduled the request: the
     # calls that did not schedule it, then one per step of the request.
     assert [was_scheduled for _, _, was_scheduled in calls] == scheduled
     assert all(value is None or (isinstance(value, int) and value >= 0) for value in sched), (sched, calls)
-    # The first-step group is the request's first step, like the first of the
-    # two step buckets: every call up to and including the one that first
-    # schedules the request goes there. Each call carries its outer duration plus
-    # any out-of-schedule() hashing time credited to it, so "other" is true
-    # in-schedule() residual time and never negative or clamped to 0.
+    # Calls where the request was not scheduled (waiting/stalled/candidate) are NOT
+    # billed to schedule groups (their wait time belongs to queued_time, avoiding 2x
+    # double-counting). The first-step group holds the first scheduled call plus its
+    # out-of-schedule hashing (and trailing final-token hashing when max_tokens == 1).
     first = scheduled.index(True)
-    assert sum(sched[:4]) == sum(outer + out_us for outer, out_us, _ in calls[: first + 1]), (sched, calls)
-    assert sched[3] > 0, (sched, calls)
+    first_outer, first_out, _ = calls[first]
     if max_tokens == 1:
+        assert sum(sched[:4]) == first_outer + first_out + flushed_out_us, (sched, calls, flushed_out_us)
+        assert sched[3] > 0, (sched, calls)
         # A request with one step has no later-steps group.
         assert sched[4:] == [None] * 4, (sched, calls)
     else:
-        # The later-steps group holds the calls after the first scheduled one, nothing else.
-        assert sum(sched[4:]) == sum(outer + out_us for outer, out_us, _ in calls[first + 1 :]), (sched, calls)
+        assert sum(sched[:4]) == first_outer + first_out, (sched, calls)
+        assert sched[3] > 0, (sched, calls)
+        # The later-steps group holds the calls after the first scheduled one plus
+        # any trailing out-of-schedule block hashing flushed at _free_request.
+        assert sum(sched[4:]) == sum(outer + out_us for outer, out_us, _ in calls[first + 1 :]) + flushed_out_us, (
+            sched,
+            calls,
+            flushed_out_us,
+        )
         assert sched[7] > 0, (sched, calls)
     # No remainder came out negative, so nothing was clamped and no warning was raised.
     assert _diag_warnings(caplog) == []

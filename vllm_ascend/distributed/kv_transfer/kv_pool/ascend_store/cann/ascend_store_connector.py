@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import threading
 from collections.abc import Iterable
 from typing import Any
@@ -54,7 +56,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
     def add_events(self, events: list[KVCacheEvent]) -> None:
         self._aggregator.add_events(events)
 
-    def aggregate(self) -> "AscendStoreKVEvents":
+    def aggregate(self) -> AscendStoreKVEvents:
         """
         Aggregate KV events and retain only common events.
         """
@@ -149,17 +151,17 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
-    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
         groups = None if self._kv_cache_config is None else self._kv_cache_config.kv_cache_groups
         return get_store_cache_group_ids(groups)
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self._pool_batch_stats.time_lookup(
             self.connector_scheduler.get_num_new_matched_tokens, request, num_computed_tokens
         )
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
@@ -172,7 +174,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished(
         self,
-        request: "Request",
+        request: Request,
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -180,7 +182,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -208,7 +210,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._kv_cache_events.increment_workers(kv_cache_events.get_number_of_workers())
         return
 
-    def take_events(self) -> Iterable["KVCacheEvent"]:
+    def take_events(self) -> Iterable[KVCacheEvent]:
         """
         Take the KV cache events from the connector.
 
@@ -229,7 +231,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
-    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+    def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         logger.debug(
@@ -258,7 +260,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker.wait_for_layer_loads(layer_names)
 
     def save_kv_layer(
-        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: "AttentionMetadata", **kwargs
+        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: AttentionMetadata, **kwargs
     ) -> Any:
         if not self.use_layerwise:
             return None
@@ -325,7 +327,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         ascend_store_kv_events.add_events(events)
         return ascend_store_kv_events
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 
@@ -346,7 +348,7 @@ class LookupKeyServer:
     def __init__(
         self,
         pool_worker: KVPoolWorker,
-        vllm_config: "VllmConfig",
+        vllm_config: VllmConfig,
         use_layerwise: bool,
         use_layerwise_range: bool = False,
     ):

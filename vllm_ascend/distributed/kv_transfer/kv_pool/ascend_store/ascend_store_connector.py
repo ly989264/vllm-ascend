@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -139,7 +141,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
     def _is_ready(self, event: KVCacheEvent, count: int) -> bool:
         return count * self._replication_factor(event) >= self._num_workers
 
-    def aggregate(self) -> "AscendStoreKVEvents":
+    def aggregate(self) -> AscendStoreKVEvents:
         """Keep partial quorums. Callers publish through pop_common_events."""
         return self
 
@@ -305,7 +307,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config,
             )
             assert self.connector_worker is not None
-            if not getattr(self.connector_worker, "load_async", load_async) and is_pool_load_stats_rank():
+            if (
+                not self.use_layerwise
+                and not getattr(self.connector_worker, "load_async", load_async)
+                and is_pool_load_stats_rank()
+            ):
                 self._pool_batch_stats.time_loads()
             if (not self.use_layerwise or self.shared_pool_enabled) and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
@@ -377,18 +383,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def set_xfer_handshake_metadata_pp_aware(
         self,
-        metadata: dict[tuple[int, int], "KVConnectorHandshakeMetadata"],
+        metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata],
     ) -> None:
         """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
         pass
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self._pool_batch_stats.time_lookup(
             self.connector_scheduler.get_num_new_matched_tokens, request, num_computed_tokens
         )
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
@@ -401,7 +407,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished(
         self,
-        request: "Request",
+        request: Request,
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -409,7 +415,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def request_finished_all_groups(
         self,
-        request: "Request",
+        request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
@@ -448,7 +454,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # step's worker count would raise the quorum on every poll.
             self._kv_cache_events.add_events(kv_cache_events.get_all_events())
 
-    def take_events(self) -> Iterable["KVCacheEvent"]:
+    def take_events(self) -> Iterable[KVCacheEvent]:
         """Yield blocks whose writers have all reported, and keep the rest."""
         if self._kv_cache_events is not None:
             ready = self._kv_cache_events.pop_common_events()
@@ -494,7 +500,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_previous_save()
 
-    def _get_shared_transfer(self) -> "SharedPoolTransfer":
+    def _get_shared_transfer(self) -> SharedPoolTransfer:
         assert self.connector_worker is not None
         transfer = self.connector_worker.shared_pool
         assert transfer is not None
@@ -515,7 +521,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._loaded_layer = None
             cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
-    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+    def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         self._current_step_has_real_forward = forward_context is not None
@@ -594,7 +600,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._mamba_state = None
 
     def save_kv_layer(
-        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: "AttentionMetadata", **kwargs
+        self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: AttentionMetadata, **kwargs
     ) -> None:
         if not self.use_layerwise:
             return
@@ -685,7 +691,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         events.add_events(list(worker.get_kv_events()))
         return events
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 

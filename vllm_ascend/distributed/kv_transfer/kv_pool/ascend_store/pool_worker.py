@@ -36,6 +36,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.distributed.kv_transfer.ascend_batch_stats import is_pool_load_stats_rank
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -166,6 +167,7 @@ class BaseKVPoolWorker(ABC):
         self._transfer_threads_started = False
         self._kv_stats = AscendStoreKVConnectorStats()
         self._kv_stats_lock = threading.Lock()
+        self._record_pool_load_batch_stats = is_pool_load_stats_rank()
         self.shared_pool = None
         if "store_tp_size" in extra_config:
             from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -972,6 +974,19 @@ class BaseKVPoolWorker(ABC):
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
         with self._kv_stats_lock:
             self._kv_stats.record_operation(operation, duration_seconds, num_keys)
+            # Async pool loads bypass the synchronous start_load_kv timer; record their
+            # actual load_get duration on TP/PP rank 0 so _ascend_pool_load stays populated.
+            if (
+                operation == "load_get"
+                and getattr(self, "load_async", False)
+                and getattr(self, "_record_pool_load_batch_stats", False)
+            ):
+                try:
+                    self._kv_stats.record_pool_load_step(duration_seconds * 1000.0, 1)
+                except Exception as exc:
+                    logger.warning_once(
+                        "Failed to record async AscendStore pool load batch stats (%s: %s)", type(exc).__name__, exc
+                    )
 
     def get_stats(self) -> AscendStoreKVConnectorStats | None:
         with self._kv_stats_lock:

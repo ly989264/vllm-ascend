@@ -17,6 +17,8 @@
 # Adapted from vllm-project/vllm/vllm/worker/gpu_worker.py
 #
 
+from __future__ import annotations
+
 import copy
 import gc
 import logging
@@ -365,7 +367,7 @@ class NPUWorker(GPUWorker):
     ) -> None:
         raise NotImplementedError("GPUWorker.save_sharded_state is not validated on Ascend.")
 
-    def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
+    def save_tensorized_model(self, tensorizer_config: TensorizerConfig) -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
@@ -1030,7 +1032,7 @@ class NPUWorker(GPUWorker):
     @fault_barrier_wrapper
     def execute_model(
         self,
-        scheduler_output: "SchedulerOutput",
+        scheduler_output: SchedulerOutput,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
@@ -1086,7 +1088,7 @@ class NPUWorker(GPUWorker):
 
     @torch.inference_mode()
     @fault_barrier_wrapper
-    def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
+    def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
         # get_output is guarded by the fault barrier. The exact class is matched: AsyncOutput itself

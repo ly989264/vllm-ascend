@@ -13,7 +13,9 @@ import openpyxl  # noqa: F401
 import pandas as pd
 import regex as re
 
-_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(r"^(?P<external>.+)-[0-9a-fA-F]{8}$")
+_VLLM_INTERNAL_REQUEST_ID_RE = re.compile(
+    r"^(?P<external>(?:\d+_)?(?:chatcmpl|cmpl|batch|embd|rerank|score|classify|pool|resp)[-_].+)-[0-9a-fA-F]{8}$"
+)
 
 # Map role-sensitive actions to the field name used in time_analysis.xlsx.
 # Actions not listed here keep their original names for every role.
@@ -216,7 +218,10 @@ def _get_step_line(
                         if match:
                             action, timestamp, request_id, role = match.groups()
                             request_id = _normalize_request_id(request_id.strip())
-                            role, ip = role.split("_")
+                            if role and "_" in role:
+                                role, ip = role.rsplit("_", 1)
+                            else:
+                                role, ip = (role or "unknown"), ""
                             action = action.strip()
                             timestamp = float(timestamp)
                             request_role[request_id][role] = ip

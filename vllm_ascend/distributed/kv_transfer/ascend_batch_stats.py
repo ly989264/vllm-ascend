@@ -11,6 +11,8 @@ synchronous pool lookups ``[lookup_ms, lookups, longest_lookup_ms]``; one of ``_
 step of the worker ``[load_ms, requests]``.
 """
 
+from __future__ import annotations
+
 import contextlib
 import copy
 import math
@@ -31,8 +33,14 @@ _POOL_KEYS = (POOL_LOOKUP_KEY, POOL_LOAD_KEY)  # the keys whose series reduce_se
 SLOW_BATCH_THRESHOLD_MS = 100.0  # a P2P transfer bucket slower than this, or failed, is a slow batch
 MAX_SAMPLES = 256  # the newest raw observations a key keeps; its figures cover every observation
 _SAMPLES = "samples"
-# Figures a merged summary adds a value to; every other figure (a maximum, a percentile) keeps the larger one.
+_RAW_HIST = "_hist"
+_RAW_SLOW_HIST = "_slow_hist"
+_HIST_KEY = "hist"
+_SLOW_HIST_KEY = "slow_hist"
+_HIST_KEYS = frozenset({_RAW_HIST, _RAW_SLOW_HIST, _HIST_KEY, _SLOW_HIST_KEY})
+# Figures a merged summary adds a value to; maxima keep the larger one, and percentiles are recomputed from hist.
 _SUMS = ("count", "total_ms", "buckets", "slow_bytes", "slow_failed", "lookups", "requests")
+_PERCENTILES = frozenset({"p90_ms", "slow_p90_ms"})
 # The figures of the pool keys beyond count, total_ms and max_ms, and the sample column each counts.
 _POOL_FIGURES = {POOL_LOOKUP_KEY: {"lookups": 1, "lookup_max_ms": 2}, POOL_LOAD_KEY: {"requests": 1}}
 # The series of the keys in the default logger's ``reduce()``: (key, figure, series name).
@@ -57,11 +65,104 @@ _LOCK_MAKER = threading.Lock()
 _LOCK_ATTR = "_ascend_batch_lock"
 
 
+def _quantize_ms(duration_ms: float) -> float:
+    """Quantize a non-negative millisecond duration to a bounded log-linear histogram bin.
+
+    Exact for common integer ms values (0..100ms in 1ms steps, 100..1000ms in 5ms steps) while keeping
+    the total number of distinct bins strictly bounded for compact cross-process serialization.
+    """
+    if duration_ms <= 0.0:
+        return 0.0
+    if duration_ms < 10.0:
+        return round(duration_ms * 10.0) / 10.0
+    if duration_ms < 100.0:
+        return float(round(duration_ms))
+    if duration_ms < 1000.0:
+        return round(duration_ms / 5.0) * 5.0
+    if duration_ms < 10000.0:
+        return round(duration_ms / 25.0) * 25.0
+    return round(duration_ms / 100.0) * 100.0
+
+
+def _hist_add(hist: dict[float, int], duration_ms: float, count: int = 1) -> None:
+    if count <= 0:
+        return
+    bucket = _quantize_ms(float(duration_ms))
+    hist[bucket] = hist.get(bucket, 0) + count
+
+
+def _hist_to_pairs(hist: dict[float, int] | Sequence[Sequence[float]] | None) -> list[list[float | int]]:
+    if not hist:
+        return []
+    if isinstance(hist, dict):
+        return [[float(bucket), int(count)] for bucket, count in sorted(hist.items()) if count > 0]
+    merged: dict[float, int] = {}
+    for entry in hist:
+        if len(entry) >= 2 and entry[1] > 0:
+            bucket = float(entry[0])
+            merged[bucket] = merged.get(bucket, 0) + int(entry[1])
+    return [[bucket, count] for bucket, count in sorted(merged.items())]
+
+
+def _merge_hist_dicts(target: dict[float, int] | None, source: dict[float, int] | None) -> dict[float, int]:
+    merged: dict[float, int] = dict(target or {})
+    for bucket, count in (source or {}).items():
+        if count > 0:
+            merged[bucket] = merged.get(bucket, 0) + int(count)
+    return merged
+
+
+def _merge_hist_pairs(
+    left: Sequence[Sequence[float]] | None,
+    right: Sequence[Sequence[float]] | None,
+) -> list[list[float | int]]:
+    merged: dict[float, int] = {}
+    for side in (left, right):
+        if not side:
+            continue
+        for entry in side:
+            if len(entry) >= 2 and entry[1] > 0:
+                bucket = float(entry[0])
+                merged[bucket] = merged.get(bucket, 0) + int(entry[1])
+    return [[bucket, count] for bucket, count in sorted(merged.items())]
+
+
+def _summary_hist_pairs(
+    summary: dict[str, Any], hist_key: str, fallback_value_key: str, fallback_count: int
+) -> list[list[float | int]]:
+    if hist_key in summary and isinstance(summary[hist_key], list):
+        return _hist_to_pairs(summary[hist_key])
+    if fallback_count > 0:
+        val = summary.get(fallback_value_key, 0.0)
+        if _is_valid_duration(val):
+            return [[_quantize_ms(float(val)), int(fallback_count)]]
+    return []
+
+
+def _hist_percentile(pairs: Sequence[Sequence[float]], fraction: float) -> float:
+    """Nearest-rank percentile over sorted ``[[bucket_ms, count], ...]`` pairs; 0.0 when empty."""
+    total = sum(int(entry[1]) for entry in pairs if len(entry) >= 2 and entry[1] > 0)
+    if total <= 0:
+        return 0.0
+    rank = max(ceil(fraction * total), 1)
+    seen = 0
+    for entry in pairs:
+        if len(entry) < 2 or entry[1] <= 0:
+            continue
+        seen += int(entry[1])
+        if seen >= rank:
+            return float(entry[0])
+    return float(pairs[-1][0])
+
+
 def new_batch_stats(key: str) -> dict[str, Any]:
     """The raw figures of ``key`` before its first observation."""
     names = ["count", "total_ms", "max_ms", *_POOL_FIGURES.get(key, ())]
     names += ["buckets", "bucket_max_ms", "slow_bytes", "slow_failed"] if key == P2P_SLOW_BATCH_KEY else []
-    return {_SAMPLES: [], **dict.fromkeys(names, 0)}
+    raw: dict[str, Any] = {_SAMPLES: [], _RAW_HIST: {}, **dict.fromkeys(names, 0)}
+    if key == P2P_SLOW_BATCH_KEY:
+        raw[_RAW_SLOW_HIST] = {}
+    return raw
 
 
 def _is_valid_duration(value: Any) -> bool:
@@ -82,12 +183,14 @@ def record_sample(key: str, stats: dict[str, Any], sample: Sequence[float]) -> N
     samples = stats.setdefault(_SAMPLES, [])
     samples.append(list(sample))
     del samples[:-MAX_SAMPLES]
+    _hist_add(stats.setdefault(_RAW_HIST, {}), duration)
     if key == P2P_SLOW_BATCH_KEY:
         # Every bucket counts here; the slow batches alone feed the figures below.
         stats["buckets"] += 1
         stats["bucket_max_ms"] = max(stats["bucket_max_ms"], duration)
         if duration <= SLOW_BATCH_THRESHOLD_MS and not sample[2]:
             return
+        _hist_add(stats.setdefault(_RAW_SLOW_HIST, {}), duration)
         stats["slow_bytes"] += sample[1]
         stats["slow_failed"] += sample[2]
     stats["count"] += 1
@@ -148,36 +251,112 @@ def batch_observed(key: str, stats: dict[str, Any] | None) -> bool:
 def merge_batch_stats(key: str, target: dict[str, Any] | None, source: dict[str, Any] | None) -> dict[str, Any] | None:
     """The observations of both sides in a new dict, or ``target`` itself when ``source`` holds none.
 
-    Two raw sides keep the newest ``MAX_SAMPLES`` samples; a summarized side has no samples, so both are
-    summarized first.
+    Two raw sides combine their raw samples and histograms; when either side is already summarized, both
+    are summarized first and their sparse histograms are summed additively so merged ``p90_ms`` /
+    ``slow_p90_ms`` reflect the true combined distribution rather than collapsing to ``max_ms``.
     """
     if not batch_observed(key, source):
         return target
     if not batch_observed(key, target):
-        return dict(source) if _SAMPLES not in source else {**source, _SAMPLES: list(source[_SAMPLES])}
-    if not (_SAMPLES in target and _SAMPLES in source):
-        target, source = summarize_batch_stats(key, target), summarize_batch_stats(key, source)
-    merged = {
-        name: target[name] + value if name in _SUMS else max(target[name], value)
-        for name, value in source.items()
-        if name != _SAMPLES
-    }
-    if _SAMPLES in target:
+        if _SAMPLES not in source:
+            return summarize_batch_stats(key, source)
+        copied = {**source, _SAMPLES: list(source[_SAMPLES])}
+        if _RAW_HIST in source:
+            copied[_RAW_HIST] = dict(source[_RAW_HIST])
+        if _RAW_SLOW_HIST in source:
+            copied[_RAW_SLOW_HIST] = dict(source[_RAW_SLOW_HIST])
+        return copied
+    if _SAMPLES in target and _SAMPLES in source:
+        merged = {
+            name: target[name] + value if name in _SUMS else max(target[name], value)
+            for name, value in source.items()
+            if name != _SAMPLES and name not in _HIST_KEYS
+        }
         merged[_SAMPLES] = _merge_samples(target, source, MAX_SAMPLES)
+        merged[_RAW_HIST] = _merge_hist_dicts(target.get(_RAW_HIST), source.get(_RAW_HIST))
+        if key == P2P_SLOW_BATCH_KEY:
+            merged[_RAW_SLOW_HIST] = _merge_hist_dicts(target.get(_RAW_SLOW_HIST), source.get(_RAW_SLOW_HIST))
+        return merged
+
+    t_sum = summarize_batch_stats(key, target)
+    s_sum = summarize_batch_stats(key, source)
+    merged = {
+        name: t_sum[name] + value if name in _SUMS else max(t_sum[name], value)
+        for name, value in s_sum.items()
+        if name not in _HIST_KEYS and name not in _PERCENTILES
+    }
+    t_obs = int(t_sum.get("buckets", t_sum.get("count", 0)))
+    s_obs = int(s_sum.get("buckets", s_sum.get("count", 0)))
+    merged_hist = _merge_hist_pairs(
+        _summary_hist_pairs(t_sum, _HIST_KEY, "p90_ms", t_obs),
+        _summary_hist_pairs(s_sum, _HIST_KEY, "p90_ms", s_obs),
+    )
+    merged[_HIST_KEY] = merged_hist
+    merged["p90_ms"] = round(_hist_percentile(merged_hist, 0.9), 3)
+    if key == P2P_SLOW_BATCH_KEY:
+        t_slow_obs = int(t_sum.get("count", 0))
+        s_slow_obs = int(s_sum.get("count", 0))
+        merged_slow_hist = _merge_hist_pairs(
+            _summary_hist_pairs(t_sum, _SLOW_HIST_KEY, "slow_p90_ms", t_slow_obs),
+            _summary_hist_pairs(s_sum, _SLOW_HIST_KEY, "slow_p90_ms", s_slow_obs),
+        )
+        merged[_SLOW_HIST_KEY] = merged_slow_hist
+        merged["slow_p90_ms"] = round(_hist_percentile(merged_slow_hist, 0.9), 3)
     return merged
 
 
 def summarize_batch_stats(key: str, stats: dict[str, Any] | None) -> dict[str, Any]:
-    """The figures a consumer reads for ``key``: those of every observation and the percentiles of the kept samples."""
+    """The figures a consumer reads for ``key``: scalar totals/maxima, percentiles, and compact merge histograms."""
     if stats and _SAMPLES not in stats:
-        return dict(stats)  # a summary that reached the logger process: a copy, the consumer keeps it
+        copied = dict(stats)
+        if _HIST_KEY in copied and isinstance(copied[_HIST_KEY], list):
+            copied[_HIST_KEY] = [list(pair) for pair in copied[_HIST_KEY]]
+        if _SLOW_HIST_KEY in copied and isinstance(copied[_SLOW_HIST_KEY], list):
+            copied[_SLOW_HIST_KEY] = [list(pair) for pair in copied[_SLOW_HIST_KEY]]
+        return copied  # a summary that reached the logger process: a copy, the consumer keeps it
     figures = dict(stats or new_batch_stats(key))
     samples = figures.pop(_SAMPLES)
-    summary = {name: value if isinstance(value, int) else round(float(value), 3) for name, value in figures.items()}
-    summary["p90_ms"] = round(percentile([sample[0] for sample in samples], 0.9), 3)
+    raw_hist = figures.pop(_RAW_HIST, None)
+    raw_slow_hist = figures.pop(_RAW_SLOW_HIST, None)
+    if raw_hist is None and samples:
+        raw_hist = {}
+        for sample in samples:
+            if sample and _is_valid_duration(sample[0]):
+                _hist_add(raw_hist, sample[0])
+    if key == P2P_SLOW_BATCH_KEY and raw_slow_hist is None and samples:
+        raw_slow_hist = {}
+        for sample in samples:
+            if sample and _is_valid_duration(sample[0]) and (sample[0] > SLOW_BATCH_THRESHOLD_MS or sample[2]):
+                _hist_add(raw_slow_hist, sample[0])
+    summary: dict[str, Any] = {
+        name: value if isinstance(value, int) else round(float(value), 3)
+        for name, value in figures.items()
+        if name not in _HIST_KEYS
+    }
+    hist_pairs = _hist_to_pairs(raw_hist)
+    obs_count = int(summary.get("buckets", summary.get("count", 0)))
+    if len(samples) >= obs_count and samples:
+        summary["p90_ms"] = round(percentile([sample[0] for sample in samples], 0.9), 3)
+    elif hist_pairs:
+        summary["p90_ms"] = round(_hist_percentile(hist_pairs, 0.9), 3)
+    else:
+        summary["p90_ms"] = 0.0
+    summary[_HIST_KEY] = hist_pairs
     if key == P2P_SLOW_BATCH_KEY:
+        slow_pairs = _hist_to_pairs(raw_slow_hist)
         slow = [sample[0] for sample in samples if sample[0] > SLOW_BATCH_THRESHOLD_MS or sample[2]]
-        summary.update(threshold_ms=SLOW_BATCH_THRESHOLD_MS, slow_p90_ms=round(percentile(slow, 0.9), 3))
+        slow_count = int(summary.get("count", 0))
+        if len(slow) >= slow_count and slow:
+            slow_p90 = round(percentile(slow, 0.9), 3)
+        elif slow_pairs:
+            slow_p90 = round(_hist_percentile(slow_pairs, 0.9), 3)
+        else:
+            slow_p90 = 0.0
+        summary.update(
+            threshold_ms=SLOW_BATCH_THRESHOLD_MS,
+            slow_p90_ms=slow_p90,
+            slow_hist=slow_pairs,
+        )
     return summary
 
 
