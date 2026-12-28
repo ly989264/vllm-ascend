@@ -131,11 +131,14 @@ def _is_struct_without_step_key(obj: Any) -> bool:
     return "engine_core_str" not in struct_fields
 
 
-def step_fingerprint(scheduler_output: Any) -> str:
+def step_fingerprint(scheduler_output: Any, *, owner: Any = None, dp_rank: int | None = None) -> str:
     """Deterministic step identifier derived solely from IPC-preserved ``SchedulerOutput`` fields.
 
     Used whenever ``engine_core_str`` is absent or cannot survive ``msgspec.Struct`` IPC serialization,
-    so EngineCore and Worker independently compute the exact same step key.
+    so EngineCore and Worker independently compute the exact same step key. The prefix embeds the fixed
+    DP / core index (``dp<rank>-step-<hex>`` or ``core0-step-<hex>``) so ``tools/trace/parse_logs.py``
+    groups all steps of one EngineCore into a single die-load column group instead of matching random
+    decimal digits inside the hex hash.
     """
     if scheduler_output is None:
         return ""
@@ -146,6 +149,26 @@ def step_fingerprint(scheduler_output: Any) -> str:
     finished = getattr(scheduler_output, "finished_req_ids", None)
     if total is None and num_sched is None and new_reqs is None and cached_reqs is None and finished is None:
         return ""
+
+    prefix = "core0"
+    if isinstance(dp_rank, int) and not isinstance(dp_rank, bool):
+        prefix = f"dp{dp_rank}"
+    else:
+        pconf = getattr(getattr(owner, "vllm_config", None), "parallel_config", None)
+        if pconf is not None:
+            rank = getattr(pconf, "data_parallel_rank", None)
+            size = getattr(pconf, "data_parallel_size", 1) or 1
+            if isinstance(rank, int) and not isinstance(rank, bool) and (size > 1 or rank > 0):
+                prefix = f"dp{rank}"
+        if prefix == "core0":
+            env_rank = os.getenv("VLLM_DP_RANK")
+            if env_rank is not None:
+                stripped = env_rank.strip()
+                if stripped.isdigit():
+                    env_size = os.getenv("VLLM_DP_SIZE", "1").strip()
+                    if stripped != "0" or (env_size.isdigit() and int(env_size) > 1):
+                        prefix = f"dp{stripped}"
+
     hasher = hashlib.blake2b(digest_size=8)
     hasher.update(f"tot={total or 0};".encode())
     if isinstance(num_sched, dict):
@@ -154,20 +177,51 @@ def step_fingerprint(scheduler_output: Any) -> str:
     for req in new_reqs or ():
         rid = getattr(req, "req_id", None) or getattr(req, "request_id", None)
         comp = getattr(req, "num_computed_tokens", 0)
-        hasher.update(f"n:{rid}:{comp};".encode())
+        b_ids = getattr(req, "block_ids", None)
+        hasher.update(f"n:{rid}:{comp}:{b_ids!r};".encode())
     if cached_reqs is not None:
         c_ids = getattr(cached_reqs, "req_ids", None) or ()
         c_comp = getattr(cached_reqs, "num_computed_tokens", None) or ()
+        c_blocks = getattr(cached_reqs, "new_block_ids", None) or ()
+        c_resumed = getattr(cached_reqs, "resumed_req_ids", None)
+        if c_resumed is None:
+            c_resumed = getattr(cached_reqs, "resumed_from_preemption", None)
         for idx, rid in enumerate(c_ids):
             comp = c_comp[idx] if idx < len(c_comp) else 0
-            hasher.update(f"c:{rid}:{comp};".encode())
+            blk = c_blocks[idx] if idx < len(c_blocks) else None
+            hasher.update(f"c:{rid}:{comp}:{blk!r};".encode())
+        if c_resumed:
+            hasher.update(f"res:{sorted(str(r) for r in c_resumed)};".encode())
+    spec_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
+    if isinstance(spec_tokens, dict) and spec_tokens:
+        for req_id, toks in sorted(spec_tokens.items(), key=lambda kv: str(kv[0])):
+            hasher.update(f"sp:{req_id}={toks!r};".encode())
+    ext_tokens = getattr(scheduler_output, "num_external_computed_tokens", None)
+    if ext_tokens is not None:
+        if isinstance(ext_tokens, dict):
+            for req_id, ntok in sorted(ext_tokens.items(), key=lambda kv: str(kv[0])):
+                hasher.update(f"ext:{req_id}={ntok};".encode())
+        else:
+            hasher.update(f"ext={ext_tokens};".encode())
+    enc_inputs = getattr(scheduler_output, "scheduled_encoder_inputs", None)
+    if isinstance(enc_inputs, dict) and enc_inputs:
+        for req_id, e_in in sorted(enc_inputs.items(), key=lambda kv: str(kv[0])):
+            hasher.update(f"enc:{req_id}={e_in!r};".encode())
+    preempted = getattr(scheduler_output, "preempted_req_ids", None)
+    if preempted:
+        for rid in sorted(str(r) for r in preempted):
+            hasher.update(f"p:{rid};".encode())
     if finished:
         for rid in sorted(str(r) for r in finished):
             hasher.update(f"f:{rid};".encode())
-    return f"step-{hasher.hexdigest()}"
+    free_mm = getattr(scheduler_output, "free_encoder_mm_hashes", None)
+    if free_mm:
+        for h in sorted(str(x) for x in free_mm):
+            hasher.update(f"mm:{h};".encode())
+    return f"{prefix}-step-{hasher.hexdigest()}"
 
 
-def step_key_for(obj: Any, fallback: str = "") -> str:
+def step_key_for(obj: Any, fallback: str = "", *, owner: Any = None, dp_rank: int | None = None) -> str:
     """Resolve the step key for a ``SchedulerOutput`` or ``InputBatch`` across both pickle and msgspec IPC."""
     if obj is None:
         return fallback
@@ -179,12 +233,12 @@ def step_key_for(obj: Any, fallback: str = "") -> str:
     direct = getattr(obj, "engine_core_str", None)
     if isinstance(direct, str) and direct:
         return direct
-    fp = step_fingerprint(obj)
+    fp = step_fingerprint(obj, owner=owner, dp_rank=dp_rank)
     return fp or fallback
 
 
-def _step_key(obj: Any, fallback: str = "") -> str:
-    return step_key_for(obj, fallback)
+def _step_key(obj: Any, fallback: str = "", *, owner: Any = None) -> str:
+    return step_key_for(obj, fallback, owner=owner)
 
 
 def _record_step_meta(scheduler_output: Any, meta: dict[str, Any]) -> None:
@@ -339,7 +393,7 @@ def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
     if _is_struct_without_step_key(scheduler_output):
         # msgspec.Struct drops non-schema dynamic attributes on IPC; use the deterministic
         # content-derived fingerprint on BOTH EngineCore and Worker so their step keys match.
-        step_key = step_fingerprint(scheduler_output) or f"{os.getpid()}-{execute_model_start}"
+        step_key = step_fingerprint(scheduler_output, owner=self) or f"{os.getpid()}-{execute_model_start}"
         _record_step_meta(
             scheduler_output,
             {
@@ -362,7 +416,7 @@ def on_schedule_exit(self: Any, arguments: dict[str, Any], result: Any) -> None:
             _record_step_meta(
                 scheduler_output,
                 {
-                    "engine_core_str": step_fingerprint(scheduler_output) or step_key,
+                    "engine_core_str": step_fingerprint(scheduler_output, owner=self) or step_key,
                     "engine_step_start_time": engine_step_start,
                     "start_free_block_num": start_free_block_num,
                     "execute_model_start_time": execute_model_start,
@@ -424,7 +478,9 @@ def on_update_from_output_exit(self: Any, arguments: dict[str, Any], result: Any
     execute_model_start = step_meta.get(
         "execute_model_start_time", getattr(scheduler_output, "execute_model_start_time", engine_step_start)
     )
-    step_key = step_meta.get("engine_core_str") or _step_key(scheduler_output, f"{os.getpid()}-{engine_step_start}")
+    step_key = step_meta.get("engine_core_str") or _step_key(
+        scheduler_output, f"{os.getpid()}-{engine_step_start}", owner=self
+    )
     execute_model_end = getattr(self, "execute_model_end_time", engine_step_finish)
     new_requests = getattr(scheduler_output, "scheduled_new_reqs", [])
     cached_requests = getattr(scheduler_output, "scheduled_cached_reqs", None)
@@ -530,7 +586,7 @@ def on_output_async(self: Any, arguments: dict[str, Any], result: Any) -> None:
 def on_execute_model_enter(self: Any, arguments: dict[str, Any]) -> None:
     self._trace_main_model_start_time = now()
     scheduler_output = arguments.get("scheduler_output")
-    _worker_state.step_key = _step_key(scheduler_output)
+    _worker_state.step_key = _step_key(scheduler_output, owner=self)
     if _is_prefill():
         for request_id in _request_ids(getattr(scheduler_output, "scheduled_new_reqs", None)):
             log_action("Prefill start execute main model", request_id)
@@ -546,7 +602,7 @@ def on_execute_model_exit(self: Any, arguments: dict[str, Any], result: Any) -> 
         end = now()
         log_raw(
             f"profile_mainmodel: {get_role()}_{ip_str()}|{start}|{end}|{(end - start) * 1000}|"
-            f"{_step_key(scheduler_output)}"
+            f"{_step_key(scheduler_output, owner=self)}"
         )
 
 

@@ -30,6 +30,7 @@ import contextlib
 import contextvars
 import functools
 import os
+import sys
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -49,8 +50,12 @@ _WRAP_MARK = "_ascend_diag_wrapped"
 _DIAG_ENV = "VLLM_ASCEND_SERVINGBENCH_DIAG"
 _CARRIER_ENV = "VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER"
 _RUST_FRONTEND_ENV = "VLLM_USE_RUST_FRONTEND"
+_HEADLESS_ENV = "VLLM_ASCEND_HEADLESS_ENGINE"
 _FALSY_ENV = frozenset({"0", "false", "off", "no"})
 _TRUTHY_ENV = frozenset({"1", "true", "on", "yes"})
+# Set to True once _mount_all() confirms OutputProcessor.process_outputs was wrapped in this process,
+# so a post-hoc wrapper (e.g. ms_service_profiler) that omits __wrapped__ does not kill diagnostics.
+_OUTPUT_PROCESSOR_MOUNTED = False
 # (previous stage, next stage) -> position in "kv" of the wait that ends there.
 _KV_SEGMENT = {
     (KV_FETCH_WAITING_TO_START, KV_FETCH_IN_PROGRESS): 0,  # queue_time
@@ -74,21 +79,102 @@ def diag_enabled() -> bool:
     return os.getenv(_DIAG_ENV, "1").strip().lower() not in _FALSY_ENV
 
 
+def _is_headless_argv(argv: Sequence[str]) -> bool:
+    """Detect ``vllm serve --headless`` (and equivalent no-API-server CLI flags) in ``argv``."""
+    args = list(argv)
+    for idx, arg in enumerate(args):
+        if arg == "--headless" or arg == "--headless-client-handshake-address":
+            return True
+        if arg.startswith("--headless="):
+            if arg.split("=", 1)[1].strip().lower() in _TRUTHY_ENV:
+                return True
+        if arg.startswith("--headless-client-handshake-address="):
+            return True
+        if arg == "--api-server-count=0":
+            return True
+        if arg == "--api-server-count" and idx + 1 < len(args) and args[idx + 1].strip() == "0":
+            return True
+    return False
+
+
+def _is_headless_process() -> bool:
+    if os.getenv(_HEADLESS_ENV, "0").strip().lower() in _TRUTHY_ENV:
+        return True
+    return _is_headless_argv(sys.argv)
+
+
+def _has_wrap_mark(fn: Any, max_nodes: int = 16) -> bool:
+    """True if ``fn`` or any wrapped target reachable via ``__wrapped__`` / closures carries ``_WRAP_MARK``."""
+    if fn is None:
+        return False
+    queue: list[Any] = [fn]
+    seen: set[int] = set()
+    visited = 0
+    while queue and visited < max_nodes:
+        curr = queue.pop(0)
+        if curr is None or id(curr) in seen:
+            continue
+        seen.add(id(curr))
+        visited += 1
+        if getattr(curr, _WRAP_MARK, False):
+            return True
+        wrapped = getattr(curr, "__wrapped__", None)
+        if wrapped is not None:
+            queue.append(wrapped)
+        func = getattr(curr, "__func__", None)
+        if func is not None:
+            queue.append(func)
+        partial_func = getattr(curr, "func", None)
+        if callable(partial_func):
+            queue.append(partial_func)
+        closure = getattr(curr, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    continue
+                if callable(cell_val):
+                    queue.append(cell_val)
+    return False
+
+
 def _carrier_enabled() -> bool:
     """Whether EngineCore may attach ``kv_transfer_params[_DIAG_KEY]`` safely.
 
-    Disabled when diagnostics are off, when ``VLLM_USE_RUST_FRONTEND`` is enabled (the Rust frontend does
-    not invoke Python ``OutputProcessor.process_outputs`` to strip ``_ascend_diag``), when explicitly
-    disabled via ``VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER=0/false/off/no`` (e.g. headless EngineCore with
-    an external non-Ascend frontend), or when ``OutputProcessor.process_outputs`` is not wrapped.
+    ``VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER`` defaults to ``"auto"``:
+    - Disabled whenever ``VLLM_ASCEND_SERVINGBENCH_DIAG`` is off, ``VLLM_USE_RUST_FRONTEND`` is truthy,
+      or ``VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER`` is explicitly falsy (``0/false/off/no``).
+    - Explicitly enabled when ``VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER`` is truthy (``1/true/on/yes``)
+      and Rust frontend is not enabled.
+    - In ``"auto"`` mode, disabled safely by default on ``--headless`` EngineCore nodes (where a remote
+      non-Ascend frontend would otherwise receive unstripped ``_ascend_diag`` over ZMQ), and enabled when
+      ``OutputProcessor.process_outputs`` was mounted or wraps our stripping hook (resilient to post-hoc
+      wrappers such as ``ms_service_profiler``).
     """
     if not diag_enabled():
         return False
     if os.getenv(_RUST_FRONTEND_ENV, "0").strip().lower() in _TRUTHY_ENV:
         return False
-    if os.getenv(_CARRIER_ENV, "1").strip().lower() in _FALSY_ENV:
+    mode = os.getenv(_CARRIER_ENV, "auto").strip().lower()
+    if mode in _FALSY_ENV:
         return False
-    return bool(getattr(getattr(OutputProcessor, "process_outputs", None), _WRAP_MARK, False))
+    if mode in _TRUTHY_ENV:
+        return True
+    if _is_headless_process():
+        logger.info_once(
+            "patch_servingbench_diag: suppressing %s carrier in --headless mode by default to prevent "
+            "leaking private diagnostics over ZMQ; set %s=1 if the remote frontend runs vllm-ascend.",
+            _DIAG_KEY,
+            _CARRIER_ENV,
+        )
+        return False
+    return bool(_OUTPUT_PROCESSOR_MOUNTED) or _has_wrap_mark(getattr(OutputProcessor, "process_outputs", None))
+
+
+if _is_headless_argv(sys.argv):
+    # Propagate headless detection to spawned EngineCoreProc children whose sys.argv is "-c".
+    os.environ.setdefault(_HEADLESS_ENV, "1")
 
 
 def _report(where: str, exc: Exception) -> None:
@@ -348,6 +434,41 @@ def _failed_kv_load_req_ids(scheduler: Any, model_runner_output: Any) -> set[str
 def _accumulate_step(scheduler: Any, args: tuple, kwargs: dict) -> None:
     # Runs before the upstream ``update_from_output``, which frees the requests that finish in this step.
     model_runner_output = _arg(args, kwargs, 1, "model_runner_output")
+    # 1. Apply any delayed MTP draft durations backfilled from earlier steps BEFORE crediting the current step,
+    #    so requests finishing in this step receive their prior step's draft before _free_request(), while new or
+    #    retried requests that have no _ascend_first yet do not inherit a stale backfill.
+    backfills = getattr(model_runner_output, "ascend_backfilled_drafts", None)
+    if backfills:
+        for entry in backfills:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            bf_req_ids, draft_us = entry
+            if (
+                draft_us is None
+                or isinstance(draft_us, bool)
+                or not isinstance(draft_us, int)
+                or draft_us < 0
+                or not isinstance(bf_req_ids, (list, tuple))
+            ):
+                continue
+            for bf_req_id in bf_req_ids:
+                bf_req = scheduler.requests.get(bf_req_id)
+                if bf_req is None:
+                    continue
+                bf_finished = getattr(bf_req, "is_finished", None)
+                if callable(bf_finished) and bf_finished():
+                    continue
+                first = getattr(bf_req, "_ascend_first", None)
+                if first is None:
+                    continue
+                if getattr(bf_req, "_ascend_first_draft_pending", False) and first["draft"] is None:
+                    first["draft"] = draft_us
+                    bf_req._ascend_first_draft_pending = False
+                else:
+                    rest = getattr(bf_req, "_ascend_rest", None)
+                    if rest is not None:
+                        rest["draft"] = draft_us if rest["draft"] is None else rest["draft"] + draft_us
+
     step_us = getattr(model_runner_output, "ascend_step_us", None)
     if not isinstance(step_us, (list, tuple)) or len(step_us) != len(_STAGES):
         step_us = None
@@ -365,6 +486,7 @@ def _accumulate_step(scheduler: Any, args: tuple, kwargs: dict) -> None:
         if getattr(request, "_ascend_first", None) is None:
             request._ascend_first = dict(zip(_STAGES, step_us)) if step_us is not None else dict.fromkeys(_STAGES)
             request._ascend_rest = {**dict.fromkeys(_STAGES), "steps": 0, "tokens": 0}
+            request._ascend_first_draft_pending = bool(step_us is not None and step_us[4] is None)
             continue
         rest = request._ascend_rest
         rest["steps"] += 1
@@ -373,6 +495,10 @@ def _accumulate_step(scheduler: Any, args: tuple, kwargs: dict) -> None:
             tokens = ()  # the placeholder of a request that sampled nothing in this step: no token
         rest["tokens"] += len(tokens) if isinstance(tokens, (list, tuple)) else 1
         if step_us is not None:
+            if step_us[4] is not None:
+                # A later step already observed a synchronous draft on the compute stream; any earlier step's
+                # draft can no longer arrive after it.
+                request._ascend_first_draft_pending = False
             for stage, value in zip(_STAGES, step_us):
                 if value is not None:
                     rest[stage] = value if rest[stage] is None else rest[stage] + value
@@ -730,6 +856,7 @@ MOUNTS = tuple(
 
 
 def _mount_all() -> None:
+    global _OUTPUT_PROCESSOR_MOUNTED
     if not diag_enabled():
         logger.info("ascend_diag_selfcheck item=patch.mounts result=disabled")
         return
@@ -745,7 +872,9 @@ def _mount_all() -> None:
     missing = []
     for (cls, method), make in factories.items():
         original = getattr(cls, method, None)
-        if getattr(original, _WRAP_MARK, False):
+        if _has_wrap_mark(original):
+            if cls is OutputProcessor and method == "process_outputs":
+                _OUTPUT_PROCESSOR_MOUNTED = True
             continue  # a repeated mount does not wrap twice
         try:
             if original is None:
@@ -753,6 +882,8 @@ def _mount_all() -> None:
             wrapper = make(original)
             setattr(wrapper, _WRAP_MARK, True)
             setattr(cls, method, wrapper)
+            if cls is OutputProcessor and method == "process_outputs":
+                _OUTPUT_PROCESSOR_MOUNTED = True
         except Exception as exc:
             missing.append(f"{cls.__name__}.{method}")
             _report(f"mount {cls.__name__}.{method}", exc)

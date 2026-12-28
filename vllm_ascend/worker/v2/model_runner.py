@@ -432,9 +432,14 @@ class NPUModelRunner(GPUModelRunner):
                 wrapped = step_timing.AscendModelRunnerOutput.from_output(inner, None)
                 setattr(target, attr, wrapped)
                 if not step_timing.attach_step_timing(output, ring, step, getattr(self, "_step_guarded", False)):
-                    wrapped.ascend_step_us = ring.read(step)
+                    req_ids = tuple(getattr(wrapped, "req_ids", ()) or ())
+                    wrapped.ascend_step_us, wrapped.ascend_backfilled_drafts = ring.read_with_backfills(
+                        step, req_ids=req_ids
+                    )
             elif isinstance(output, ModelRunnerOutput):
-                return step_timing.AscendModelRunnerOutput.from_output(output, ring.read(step))
+                req_ids = tuple(getattr(output, "req_ids", ()) or ())
+                step_us, backfills = ring.read_with_backfills(step, req_ids=req_ids)
+                return step_timing.AscendModelRunnerOutput.from_output(output, step_us, backfills)
             elif output is not None and hasattr(type(output), "get_output") and step_timing.attach_step_timing(
                 output, ring, step, getattr(self, "_step_guarded", False)
             ):
@@ -1021,7 +1026,8 @@ class NPUModelRunner(GPUModelRunner):
             or is_profile
             or bool(getattr(self, "is_pooling_model", False))
             or not scheduler_output.total_num_scheduled_tokens,
-            tag=step_timing.resolve_step_tag(scheduler_output),
+            tag=step_timing.resolve_step_tag(scheduler_output, owner=self),
+            req_ids=step_timing.resolve_step_req_ids(scheduler_output),
         )
         if timing.active:
             step_timing.bind_kv_connector_boundaries(getattr(self, "kv_connector", None), timing)

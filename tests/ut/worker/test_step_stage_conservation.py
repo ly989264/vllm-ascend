@@ -216,7 +216,7 @@ def test_layer_two_async_and_mtp_steps_satisfy_the_envelope_at_output_time(overl
         backfilled = {}
 
         def on_read(values, tag, _bf=backfilled):
-            if values[:4] == [None, None, None, None] and values[4] is not None:
+            if values[4] is not None:
                 _bf[tag] = values[4]
 
         ring = make_ring(on_read=on_read)
@@ -263,7 +263,7 @@ def test_fifteen_second_synthetic_request_conservation():
     backfilled = {}
 
     def on_read(values, tag):
-        if values[:4] == [None, None, None, None] and values[4] is not None:
+        if values[4] is not None:
             backfilled[tag] = values[4]
 
     ring = make_ring(num_slots=4, on_read=on_read)

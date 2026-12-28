@@ -175,8 +175,9 @@ def test_carrier_suppressed_under_rust_frontend_or_unwrapped_output_processor(mo
     res2 = scheduler._free_request(req2)
     assert (res2[0] if isinstance(res2, tuple) else res2) is None
 
-    # 3. Unwrapped OutputProcessor.process_outputs blocks carrier injection.
+    # 3. Unwrapped OutputProcessor.process_outputs (when mount did not occur) blocks carrier injection.
     monkeypatch.delenv("VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER", raising=False)
+    monkeypatch.setattr(diag, "_OUTPUT_PROCESSOR_MOUNTED", False)
     orig_process_outputs = OutputProcessor.process_outputs
     monkeypatch.setattr(OutputProcessor, "process_outputs", lambda self, *a, **kw: None)
     assert diag._carrier_enabled() is False
@@ -188,6 +189,65 @@ def test_carrier_suppressed_under_rust_frontend_or_unwrapped_output_processor(mo
 
     # Restoring wrapped OutputProcessor re-enables carrier injection.
     monkeypatch.setattr(OutputProcessor, "process_outputs", orig_process_outputs)
+    assert diag._carrier_enabled() is True
+
+
+def test_adv_2_carrier_headless_safe_default_and_profiler_wrap_resilience(monkeypatch):
+    """ADV-2 / P0-B:
+    1. In default ``auto`` mode, a ``--headless`` EngineCore process MUST NOT inject ``_ascend_diag``
+       over ZMQ (even though EngineCore itself imported and marked ``OutputProcessor.process_outputs``).
+    2. Explicit ``VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER=1`` opts in for Ascend-to-Ascend headless
+       deployments, while ``VLLM_USE_RUST_FRONTEND=1`` still forcibly disables it.
+    3. Post-hoc wrapping of ``OutputProcessor.process_outputs`` by ``ms_service_profiler`` (both with
+       ``@functools.wraps`` and with a plain lambda/closure omitting ``__wrapped__``) MUST NOT kill
+       cluster-wide diagnostics.
+    """
+    import functools
+
+    monkeypatch.delenv("VLLM_USE_RUST_FRONTEND", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_HEADLESS_ENGINE", raising=False)
+
+    # 1. --headless defaults to safe False in auto mode and logs info_once.
+    monkeypatch.setattr(sys, "argv", ["vllm", "serve", "DeepSeek-V3", "--headless", "--data-parallel-size", "8"])
+    assert diag._carrier_enabled() is False
+
+    # Also --api-server-count=0 and VLLM_ASCEND_HEADLESS_ENGINE=1 propagate headless suppression.
+    monkeypatch.setattr(sys, "argv", ["vllm", "serve", "DeepSeek-V3", "--api-server-count", "0"])
+    assert diag._carrier_enabled() is False
+    monkeypatch.setattr(sys, "argv", ["python", "-c", "EngineCoreProc"])
+    monkeypatch.setenv("VLLM_ASCEND_HEADLESS_ENGINE", "1")
+    assert diag._carrier_enabled() is False
+
+    # 2. Explicit opt-in CARRIER=1 enables carrier in headless mode, unless RUST frontend is enabled.
+    monkeypatch.setenv("VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER", "1")
+    assert diag._carrier_enabled() is True
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    assert diag._carrier_enabled() is False
+
+    # 3. Non-headless cluster remains enabled after ms_service_profiler wraps OutputProcessor.process_outputs.
+    monkeypatch.delenv("VLLM_USE_RUST_FRONTEND", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_SERVINGBENCH_DIAG_CARRIER", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_HEADLESS_ENGINE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["vllm", "serve", "DeepSeek-V3"])
+
+    orig_wrapped = OutputProcessor.process_outputs
+
+    # 3a. @functools.wraps post-hoc wrapper preserves __wrapped__ chain even if module flag is False.
+    @functools.wraps(orig_wrapped)
+    def wraps_profiler(self, *a, **kw):
+        return orig_wrapped(self, *a, **kw)
+
+    delattr(wraps_profiler, diag._WRAP_MARK)
+    monkeypatch.setattr(OutputProcessor, "process_outputs", wraps_profiler)
+    monkeypatch.setattr(diag, "_OUTPUT_PROCESSOR_MOUNTED", False)
+    assert diag._carrier_enabled() is True
+
+    # 3b. Plain lambda closure without __wrapped__ (ms_service_profiler style) works via BOTH
+    #     closure traversal AND _OUTPUT_PROCESSOR_MOUNTED module flag.
+    monkeypatch.setattr(OutputProcessor, "process_outputs", lambda self, *a, **kw: orig_wrapped(self, *a, **kw))
+    assert diag._carrier_enabled() is True
+    monkeypatch.setattr(diag, "_OUTPUT_PROCESSOR_MOUNTED", True)
     assert diag._carrier_enabled() is True
 
 

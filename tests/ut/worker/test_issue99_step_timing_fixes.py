@@ -103,9 +103,121 @@ def test_repro_7_mtp_delayed_draft_never_misattributed_or_silently_dropped():
     assert r1 == [1000, 20000, 2000, 1000, None]
     assert r2 == [1000, 5000, 1000, 1000, None]  # NEVER Req A's 10000us!
     assert r3 == [1000, 5000, 1000, 1000, 7000]  # Step 3's own 7000us!
-    # Both delayed drafts were backfilled under their original tags without dropping Step 2.
-    assert ("step-1-req-A", [None, None, None, None, 10000]) in published
-    assert ("step-2-req-B", [None, None, None, None, 3000]) in published
+    # Every step is published ONCE as a single complete 5-stage row under its original tag (never split
+    # into duplicate partial rows and never dropping Step 2).
+    assert published == [
+        ("step-1-req-A", [1000, 20000, 2000, 1000, 10000]),
+        ("step-2-req-B", [1000, 5000, 1000, 1000, 3000]),
+        ("step-3-req-C", [1000, 5000, 1000, 1000, 7000]),
+    ]
+
+
+def test_adv_1_mtp_async_draft_backfills_servingbench_diag_and_emits_single_trace_line():
+    """ADV-1 / P0-A: Under asynchronous MTP scheduling where ``DRAFT_END`` finishes after ``get_output()``,
+    delayed drafts must ride ``AscendModelRunnerOutput.ascend_backfilled_drafts`` across IPC back to
+    EngineCore ``_accumulate_step`` so ``diag['first'][4]`` and ``diag['rest'][4]`` are populated accurately
+    (never 100% ``None`` and never double-counting ``steps``), while Mode 2 ``on_read`` emits exactly ONE
+    complete 5-column ``profile_stages`` line per ``step_key``."""
+    from multiprocessing.reduction import ForkingPickler
+
+    from vllm_ascend.patch.platform import patch_servingbench_diag as diag
+
+    class _ManualEvent:
+        def __init__(self):
+            self.ts = 0.0
+            self.done = True
+
+        def record(self, stream):
+            self.ts = stream["t"]
+
+        def query(self):
+            return self.done
+
+        def elapsed_time(self, other):
+            return other.ts - self.ts
+
+    trace_lines: list[str] = []
+
+    def _trace_on_read(step_us, step_key=None):
+        stages = "|".join("-" if v is None else str(v) for v in step_us)
+        trace_lines.append(f"profile_stages: decode_10.0.0.1|{step_key or '-'}|{stages}")
+
+    stream = {"t": 0.0}
+    ring = st.StepStageEventRing(
+        new_event=_ManualEvent,
+        current_stream=lambda: stream,
+        capturing=lambda: False,
+        on_read=_trace_on_read,
+    )
+
+    class _SimpleAsyncOutput(AsyncModelRunnerOutput):
+        def __init__(self, mro: ModelRunnerOutput):
+            self.model_runner_output = mro
+
+        def get_output(self) -> ModelRunnerOutput:
+            return self.model_runner_output
+
+        def get_kv_connector_output(self):
+            return None
+
+    req = SimpleNamespace(request_id="req-mtp-1", is_finished=lambda: False)
+    scheduler = SimpleNamespace(requests={"req-mtp-1": req})
+    prev_step = None
+
+    for step_idx in range(1, 6):
+        if prev_step is not None:
+            prev_step.events[st.DRAFT_END].done = True
+        ring.begin_step(tag=f"core0-step-{step_idx}", req_ids=("req-mtp-1",))
+        for boundary, dur_ms in (
+            (st.PREPARE_START, 0.0),
+            (st.FORWARD_START, 1.0),
+            (st.FORWARD_END, 10.0),
+            (st.SAMPLING_START, 0.5),
+            (st.SAMPLING_END, 0.5),
+            (st.DRAFT_START, 0.2),
+            (st.DRAFT_END, 4.0),  # 4000 us real MTP draft on every step
+        ):
+            stream["t"] += dur_ms
+            ring.mark(boundary)
+        cur_step = ring.take_step()
+        cur_step.events[st.DRAFT_END].done = False  # still running when copy_event completes
+
+        async_out = _SimpleAsyncOutput(
+            st.AscendModelRunnerOutput.from_output(
+                ModelRunnerOutput(req_ids=["req-mtp-1"], sampled_token_ids=[[100, 101]]), None
+            )
+        )
+        assert st.attach_step_timing(async_out, ring, cur_step) is True
+        raw_mro = async_out.get_output()
+        # Verify cross-process pickle round-trip preserves ascend_backfilled_drafts!
+        ipc_mro = ForkingPickler.loads(ForkingPickler.dumps(raw_mro))
+        diag._accumulate_step(scheduler, (None, ipc_mro), {})
+        prev_step = cur_step
+
+    built = diag._build_diag(req)
+    # Step 1's 4000us draft landed in first[4], Steps 2..4's 3x4000=12000us drafts landed in rest[4],
+    # and rest.steps is still exactly 4 (backfills never double-count steps or tokens).
+    assert built["first"] == [1000, 10000, 500, 500, 4000]
+    assert built["rest"] == [4000, 40000, 2000, 2000, 12000, 4, 8]
+
+    # Mode 2 trace emitted EXACTLY ONE complete 5-column profile_stages line per completed step (no duplicates!).
+    for idx in range(1, 5):
+        matching = [ln for ln in trace_lines if f"|core0-step-{idx}|" in ln]
+        assert matching == [f"profile_stages: decode_10.0.0.1|core0-step-{idx}|1000|10000|500|500|4000"]
+    # Step 5 is still pending on device until drained/flushed.
+    assert [ln for ln in trace_lines if "|core0-step-5|" in ln] == []
+
+    # When Step 5's draft finishes on device and a flush / subsequent step drains it, Step 5 emits ONCE too.
+    prev_step.events[st.DRAFT_END].done = True
+    step5_backfills = ring.flush_pending_drafts()
+    assert step5_backfills == [(("req-mtp-1",), 4000)]
+    assert [ln for ln in trace_lines if "|core0-step-5|" in ln] == [
+        "profile_stages: decode_10.0.0.1|core0-step-5|1000|10000|500|500|4000"
+    ]
+    # And if that backfill rides an empty/other-req step into EngineCore before req-mtp-1 is freed:
+    follow_mro = st.AscendModelRunnerOutput.from_output(ModelRunnerOutput(req_ids=[]), None, step5_backfills)
+    diag._accumulate_step(scheduler, (None, follow_mro), {})
+    assert diag._build_diag(req)["rest"] == [4000, 40000, 2000, 2000, 16000, 4, 8]
 
 
 # ---- P0-7d: Tight boundaries around kv_connector.pre_forward and speculator.propose ---------------------

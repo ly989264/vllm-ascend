@@ -310,11 +310,12 @@ def test_draft_still_running_at_output_time_is_backfilled_under_its_own_tag_neve
     assert read_tagged("s4", [1000.0, 2000.0, 3000.0, 4000.0, 1100.0]) == pytest.approx(
         [1000, 2000, 3000, 4000, None], abs=1
     )
-    backfills = [(tag, vals[4]) for tag, vals in published if vals[:4] == [None, None, None, None]]
-    assert backfills == [
-        ("s1", pytest.approx(500, abs=1)),
-        ("s2", pytest.approx(700, abs=1)),
-        ("s3", pytest.approx(900, abs=1)),
+    # Each deferred step is published ONCE as a complete 5-stage row under its own tag (never split into
+    # two partial lines and never shifted to the next step).
+    assert published == [
+        ("s1", pytest.approx([1, 2, 3, 4, 500], abs=1)),
+        ("s2", pytest.approx([10, 20, 30, 40, 700], abs=1)),
+        ("s3", pytest.approx([100, 200, 300, 400, 900], abs=1)),
     ]
 
 
@@ -330,8 +331,9 @@ def test_step_whose_draft_runs_reports_none_and_backfills_when_later_step_reads(
     assert _read_at_output_time(ring, [100.0, 200.0, 300.0, 400.0, 900.0]) == pytest.approx(
         [100, 200, 300, 400, None], abs=1
     )
-    backfills = [vals[4] for _, vals in published if vals[:4] == [None, None, None, None]]
-    assert backfills == [pytest.approx(700, abs=1)]
+    assert len(published) == 2
+    assert published[0][1] == pytest.approx([1, 2, 3, 4, 500], abs=1)
+    assert published[1][1] == pytest.approx([10, 20, 30, 40, 700], abs=1)
 
 
 def test_a_draft_complete_at_output_time_is_reported_once_and_replaces_the_leftover():
@@ -390,12 +392,14 @@ def test_on_read_receives_each_read_and_its_error_is_contained(caplog):
     assert len(seen) == 1 and seen[0] == pytest.approx([1, 2, 3, 4, 5], abs=1)
     assert tags == [None]  # the step tag travels with its values
 
-    def _fail(values):
+    def _fail(values, tag=None):
         raise ValueError("publisher down")
 
     ring._on_read = _fail
+    step2 = _record_step(ring, [2.0, 3.0, 4.0, 5.0, 6.0])
+    _DEVICE.complete_to(_event_us(step2, st.DRAFT_END))
     with caplog.at_level(logging.WARNING, logger="vllm"):
-        assert ring.read(step) is not None
+        assert ring.read(step2) is not None
     assert ring.enabled is True  # publishing is not timing
     assert any("could not publish" in record.getMessage() for record in caplog.records)
 
@@ -649,9 +653,12 @@ def test_runner_outputs_never_misattribute_previous_step_draft_and_backfill_by_t
     runner.execute_model(s2)
     second = runner.sample_tokens(None)
     _DEVICE.complete_to(_DEVICE.enqueue_us - 700.0)
-    # Step 2 never inherits Step 1's draft; Step 1's draft is backfilled under "step-1".
-    assert second.get_output().ascend_step_us == pytest.approx([0, 0, 0, 0, None], abs=1)
-    assert ("step-1", [None, None, None, None, pytest.approx(700, abs=1)]) in published
+    # Step 2 never inherits Step 1's draft; Step 1's draft is backfilled both via ascend_backfilled_drafts
+    # (for EngineCore) and as a single complete 5-stage row under "step-1" in on_read (for Mode 2 trace).
+    second_out = second.get_output()
+    assert second_out.ascend_step_us == pytest.approx([0, 0, 0, 0, None], abs=1)
+    assert second_out.ascend_backfilled_drafts == [(("req-0",), pytest.approx(700, abs=1))]
+    assert published == [("step-1", pytest.approx([0, 0, 0, 0, 700], abs=1))]
 
 
 WORKER_TIMING_WORK = {st.FORWARD_START: 100.0, st.FORWARD_END: 5000.0, st.SAMPLING_END: 650.0}

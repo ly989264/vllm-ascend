@@ -20,7 +20,8 @@ import functools
 import importlib
 import math
 import os
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Optional
 
@@ -52,33 +53,50 @@ _EMPTY_READS_WARNING = (
 )
 
 StepUs = Optional[list[Optional[int]]]  # noqa: UP045
+BackfilledDrafts = Optional[list[tuple[tuple[str, ...], int]]]  # noqa: UP045
+_DATACLASS_KWARGS: dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10) else {}
+_MAX_BACKFILLED_DRAFTS = 64
 
 
-@dataclass(slots=True)
+@dataclass(**_DATACLASS_KWARGS)
 class AscendModelRunnerOutput(ModelRunnerOutput):
     """Model runner output that carries the step's five device stage durations.
 
     ``ascend_step_us`` is ``None`` when the step was not timed (a rank that does not time, a dummy or
     profiling step, an ACLGraph capture, the timing off or tripped); one entry is ``None`` when its events
     had not completed when the step was read or the stage does not apply (``draft`` without MTP).
+    ``ascend_backfilled_drafts`` carries ``(req_ids, draft_us)`` tuples for earlier steps whose delayed MTP
+    draft completed after their own output was sent, so EngineCore credits each request's draft accurately.
     """
 
     ascend_step_us: StepUs = None
+    ascend_backfilled_drafts: BackfilledDrafts = None
 
     @classmethod
-    def from_output(cls, output: ModelRunnerOutput, ascend_step_us: StepUs) -> AscendModelRunnerOutput:
-        """A copy of ``output`` that carries ``ascend_step_us``."""
+    def from_output(
+        cls,
+        output: ModelRunnerOutput,
+        ascend_step_us: StepUs,
+        ascend_backfilled_drafts: BackfilledDrafts = None,
+    ) -> AscendModelRunnerOutput:
+        """A copy of ``output`` that carries ``ascend_step_us`` and any backfilled drafts."""
         values = {field.name: getattr(output, field.name) for field in fields(ModelRunnerOutput)}
-        return cls(**values, ascend_step_us=ascend_step_us)
+        return cls(
+            **values,
+            ascend_step_us=ascend_step_us,
+            ascend_backfilled_drafts=ascend_backfilled_drafts,
+        )
 
 
-@dataclass(slots=True)
+@dataclass(**_DATACLASS_KWARGS)
 class _StepEvents:
     """The event set of one step and the boundaries recorded on it."""
 
     events: list[Any]
     # Identifies the step for the consumers of the durations (the trace).
     tag: Any = None
+    # Request IDs participating in this step so a delayed draft backfill reaches the right requests on EngineCore.
+    req_ids: tuple[str, ...] = ()
     marks: int = 0
     # The boundaries whose event went back to the ring's pool already, one bit each: an event of a step is
     # returned once, however often the step is read or discarded.
@@ -86,6 +104,9 @@ class _StepEvents:
     # The step's own draft duration once a read returned it: the same draft event is never reported twice.
     draft_reported: bool = False
     draft_us: int | None = None
+    # First four stages buffered while DRAFT_END is still running so ``on_read`` emits ONE complete 5-stage row.
+    head_us: list[int | None] | None = None
+    published: bool = False
 
 
 class StepStageEventRing:
@@ -110,9 +131,11 @@ class StepStageEventRing:
         self._free_events: list[list[Any]] = [[] for _ in range(NUM_BOUNDARIES)]
         self._current: _StepEvents | None = None
         # Steps whose own draft was still running when their output was read. Their completion is polled
-        # non-blockingly on subsequent reads and backfilled via ``on_read`` under each step's OWN ``tag``,
-        # never attributed to a different step's ``ascend_step_us[4]``.
+        # non-blockingly on subsequent reads, published once as a complete 5-stage row via ``on_read`` under
+        # each step's OWN ``tag``, and collected for cross-process backfill to EngineCore via
+        # ``AscendModelRunnerOutput.ascend_backfilled_drafts``.
         self._pending_drafts: list[_StepEvents] = []
+        self._completed_backfills: list[tuple[tuple[str, ...], int]] = []
         # Consecutive steps each mandatory stage read without a duration; ``None`` once that was reported.
         self._empty_reads: list[int] | None = [0] * len(_MANDATORY_STAGES)
 
@@ -121,7 +144,7 @@ class StepStageEventRing:
         """Whether a step is being timed right now."""
         return self._current is not None
 
-    def begin_step(self, skip: bool = False, tag: Any = None) -> None:
+    def begin_step(self, skip: bool = False, tag: Any = None, req_ids: Sequence[str] | None = None) -> None:
         """Start timing a step, unless ``skip`` marks a step that is never timed; ``tag`` travels with it.
 
         If a previous step was left untaken (e.g. a failed ``execute_model`` or bypassed ``sample_tokens``),
@@ -138,10 +161,10 @@ class StepStageEventRing:
         try:
             if skip or self._capturing():
                 # Events recorded inside an ACLGraph capture are no stream markers of a replayed step.
-                self._drop_pending_drafts()
+                self._drop_pending_drafts(flush_on_read=True)
                 return
             events = [free.pop() if free else self._new_event() for free in self._free_events]
-            self._current = _StepEvents(events, tag)
+            self._current = _StepEvents(events, tag, tuple(req_ids) if req_ids else ())
         except Exception as exc:
             self.trip("begin_step", exc)
 
@@ -180,42 +203,83 @@ class StepStageEventRing:
         with it, and every boundary of the step is returned when completed.
         """
         if step is not None:
-            self._drop_pending_drafts()
+            self._drop_pending_drafts(flush_on_read=True)
             for boundary in range(NUM_BOUNDARIES):
                 self._release(step, boundary)
 
-    def read(self, step: _StepEvents | None) -> StepUs:
+    def _emit_on_read(self, values: StepUs, tag: Any, label: str = "one step") -> None:
+        if self._on_read is None:
+            return
+        try:
+            self._on_read(values, tag)
+        except Exception:
+            logger.warning("Step stage timing could not publish %s", label, exc_info=True)
+
+    def _record_backfill(self, req_ids: tuple[str, ...], draft_us: int) -> None:
+        if not req_ids:
+            return
+        self._completed_backfills.append((req_ids, draft_us))
+        if len(self._completed_backfills) > _MAX_BACKFILLED_DRAFTS:
+            del self._completed_backfills[: len(self._completed_backfills) - _MAX_BACKFILLED_DRAFTS]
+
+    def take_backfilled_drafts(self) -> BackfilledDrafts:
+        """Pop completed delayed drafts ``[(req_ids, draft_us), ...]`` to carry back to EngineCore."""
+        if not self._completed_backfills:
+            return None
+        drained, self._completed_backfills = self._completed_backfills, []
+        return drained
+
+    def read_with_backfills(
+        self,
+        step: _StepEvents | None,
+        req_ids: Sequence[str] | None = None,
+    ) -> tuple[StepUs, BackfilledDrafts]:
+        """Read ``step``'s own five stages and pop any newly completed historical draft backfills."""
+        step_us = self.read(step, req_ids=req_ids)
+        return step_us, self.take_backfilled_drafts()
+
+    def read(self, step: _StepEvents | None, req_ids: Sequence[str] | None = None) -> StepUs:
         """Read the five stages of ``step`` without waiting; a later ``read`` of it sees events that completed."""
         if step is None or not self.enabled:
             return None
-        backfilled: list[tuple[int, Any]] = []
+        if req_ids and not step.req_ids:
+            step.req_ids = tuple(req_ids)
+        evicted_flushes: list[tuple[list[int | None], Any]] = []
+        backfilled: list[tuple[list[int | None], Any, tuple[str, ...], int]] = []
+        draft_pending = False
         try:
             prepare_end = PREPARE_END if (step.marks >> PREPARE_END) & 1 else FORWARD_START
-            values: list[int | None] = [
+            head: list[int | None] = [
                 self._elapsed_us(step, PREPARE_START, prepare_end),
                 self._elapsed_us(step, FORWARD_START, FORWARD_END),
                 self._elapsed_us(step, FORWARD_END, SAMPLING_START),
                 self._elapsed_us(step, SAMPLING_START, SAMPLING_END),
-                self._own_draft_us(step),
             ]
+            own_draft = self._own_draft_us(step, evicted_flushes=evicted_flushes)
+            values: list[int | None] = [*head, own_draft]
+            draft_pending = bool((step.marks >> DRAFT_END) & 1) and not step.draft_reported
+            if draft_pending:
+                # Defer on_read emission until DRAFT_END completes (or is evicted/flushed) so Mode 2 trace
+                # emits a SINGLE complete 5-column profile_stages line per step_key instead of two partials.
+                step.head_us = list(head)
             # Poll earlier steps whose draft was still running at their own output time, without ever
             # attributing their draft to ``step``'s ``values[4]``.
             backfilled = self._drain_pending_drafts(exclude=step)
+            for _full_values, _tag, pending_req_ids, draft_us in backfilled:
+                self._record_backfill(pending_req_ids, draft_us)
             self._recycle(step)
         except Exception as exc:
             self.trip("read", exc)
             return None
         self._note_read(values)
         if self._on_read is not None:
-            for draft_us, pending_tag in backfilled:
-                try:
-                    self._on_read([None, None, None, None, draft_us], pending_tag)
-                except Exception:
-                    logger.warning("Step stage timing could not publish one backfilled draft", exc_info=True)
-            try:
-                self._on_read(values, step.tag)
-            except Exception:
-                logger.warning("Step stage timing could not publish one step", exc_info=True)
+            for flushed_values, evicted_tag in evicted_flushes:
+                self._emit_on_read(flushed_values, evicted_tag, "one evicted step")
+            for full_values, pending_tag, _req_ids, _draft_us in backfilled:
+                self._emit_on_read(full_values, pending_tag, "one backfilled step")
+            if not draft_pending and not step.published:
+                step.published = True
+                self._emit_on_read(values, step.tag, "one step")
         return values
 
     def drain_pending_drafts(self) -> list[tuple[int, Any]]:
@@ -224,16 +288,24 @@ class StepStageEventRing:
             return []
         try:
             completed = self._drain_pending_drafts()
+            for _full_values, _tag, pending_req_ids, draft_us in completed:
+                self._record_backfill(pending_req_ids, draft_us)
         except Exception as exc:
             self.trip("drain_pending_drafts", exc)
             return []
         if self._on_read is not None:
-            for draft_us, pending_tag in completed:
-                try:
-                    self._on_read([None, None, None, None, draft_us], pending_tag)
-                except Exception:
-                    logger.warning("Step stage timing could not publish one backfilled draft", exc_info=True)
-        return completed
+            for full_values, pending_tag, _req_ids, _draft_us in completed:
+                self._emit_on_read(full_values, pending_tag, "one backfilled step")
+        return [(draft_us, pending_tag) for _full, pending_tag, _req_ids, draft_us in completed]
+
+    def flush_pending_drafts(self) -> BackfilledDrafts:
+        """Publish any completed pending drafts and flush remaining incomplete steps once (e.g. at shutdown)."""
+        if not self._pending_drafts:
+            return self.take_backfilled_drafts()
+        if self.enabled:
+            self.drain_pending_drafts()
+        self._drop_pending_drafts(flush_on_read=True)
+        return self.take_backfilled_drafts()
 
     def _note_read(self, values: StepUs) -> None:
         """Warn once when a mandatory stage stays untimed for ``_EMPTY_READS_BEFORE_WARNING`` consecutive steps."""
@@ -263,7 +335,12 @@ class StepStageEventRing:
     def _draft_start_boundary(step: _StepEvents) -> int:
         return DRAFT_START if (step.marks >> DRAFT_START) & 1 else SAMPLING_END
 
-    def _own_draft_us(self, step: _StepEvents) -> int | None:
+    def _own_draft_us(
+        self,
+        step: _StepEvents,
+        *,
+        evicted_flushes: list[tuple[list[int | None], Any]] | None = None,
+    ) -> int | None:
         """Return ``step``'s own draft duration when complete, else ``None`` (never another step's draft)."""
         if step.draft_reported:
             return step.draft_us  # a later read of the same step repeats its value
@@ -280,15 +357,20 @@ class StepStageEventRing:
             max_pending = max(self._num_event_sets, 4)
             while len(self._pending_drafts) >= max_pending:
                 evicted = self._pending_drafts.pop(0)
+                if evicted_flushes is not None and evicted.head_us is not None and not evicted.published:
+                    evicted.published = True
+                    evicted_flushes.append(([*evicted.head_us, None], evicted.tag))
                 self._release_draft_events(evicted)
             self._pending_drafts.append(step)
         return None
 
-    def _drain_pending_drafts(self, exclude: _StepEvents | None = None) -> list[tuple[int, Any]]:
+    def _drain_pending_drafts(
+        self, exclude: _StepEvents | None = None
+    ) -> list[tuple[list[int | None], Any, tuple[str, ...], int]]:
         """Collect all completed pending drafts (except ``exclude``) and return their draft events to the pool."""
         if not self._pending_drafts:
             return []
-        completed: list[tuple[int, Any]] = []
+        completed: list[tuple[list[int | None], Any, tuple[str, ...], int]] = []
         still_pending: list[_StepEvents] = []
         for pending in self._pending_drafts:
             if pending is exclude:
@@ -301,7 +383,9 @@ class StepStageEventRing:
             if draft_val is not None:
                 pending.draft_reported, pending.draft_us = True, draft_val
                 self._release_draft_events(pending)
-                completed.append((draft_val, pending.tag))
+                head = list(pending.head_us) if pending.head_us is not None else [None, None, None, None]
+                pending.published = True
+                completed.append(([*head, draft_val], pending.tag, pending.req_ids, draft_val))
             else:
                 still_pending.append(pending)
         self._pending_drafts = still_pending
@@ -312,10 +396,13 @@ class StepStageEventRing:
         self._release(step, DRAFT_START)
         self._release(step, DRAFT_END)
 
-    def _drop_pending_drafts(self) -> None:
+    def _drop_pending_drafts(self, *, flush_on_read: bool = False) -> None:
         """Give up on any drafts still running; their completed events go back to the pool."""
         pending, self._pending_drafts = self._pending_drafts, []
         for item in pending:
+            if flush_on_read and self._on_read is not None and item.head_us is not None and not item.published:
+                item.published = True
+                self._emit_on_read([*item.head_us, None], item.tag, "one dropped step")
             self._release_draft_events(item)
 
     def _recycle(self, step: _StepEvents) -> None:
@@ -401,9 +488,14 @@ def _timed_output_class(base: type, guarded: bool) -> type | None:
             ring, step = self._ascend_step_timing
             try:
                 if isinstance(result, AscendModelRunnerOutput):
-                    result.ascend_step_us = ring.read(step)
+                    req_ids = tuple(getattr(result, "req_ids", ()) or ())
+                    result.ascend_step_us, result.ascend_backfilled_drafts = ring.read_with_backfills(
+                        step, req_ids=req_ids
+                    )
                 elif isinstance(result, ModelRunnerOutput):
-                    result = AscendModelRunnerOutput.from_output(result, ring.read(step))
+                    req_ids = tuple(getattr(result, "req_ids", ()) or ())
+                    step_us, backfills = ring.read_with_backfills(step, req_ids=req_ids)
+                    result = AscendModelRunnerOutput.from_output(result, step_us, backfills)
                 else:
                     # The get_output of this output class returned something that is not the step output the
                     # runner timed: nothing can carry the stages of the step.
@@ -658,7 +750,7 @@ def bind_kv_connector_boundaries(kv_connector: Any, ring: StepStageEventRing) ->
         )
 
 
-def resolve_step_tag(scheduler_output: Any) -> Any:
+def resolve_step_tag(scheduler_output: Any, owner: Any = None) -> Any:
     """Resolve the step tag carried to trace exits, falling back to content fingerprint if IPC stripped it."""
     tag = getattr(scheduler_output, "engine_core_str", None)
     if tag:
@@ -667,8 +759,24 @@ def resolve_step_tag(scheduler_output: Any) -> Any:
         with contextlib.suppress(Exception):
             from vllm_ascend.trace.hooks import step_key_for
 
-            return step_key_for(scheduler_output)
+            return step_key_for(scheduler_output, owner=owner)
     return None
+
+
+def resolve_step_req_ids(scheduler_output: Any) -> tuple[str, ...]:
+    """Extract the scheduled request IDs from ``scheduler_output`` for delayed draft backfill attribution."""
+    num_sched = getattr(scheduler_output, "num_scheduled_tokens", None)
+    if isinstance(num_sched, dict) and num_sched:
+        return tuple(num_sched.keys())
+    req_ids: list[str] = []
+    for req in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
+        rid = getattr(req, "req_id", None) or getattr(req, "request_id", None)
+        if rid is not None:
+            req_ids.append(rid)
+    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+    if cached is not None:
+        req_ids.extend(getattr(cached, "req_ids", None) or ())
+    return tuple(req_ids)
 
 
 def is_step_timing_rank() -> bool:

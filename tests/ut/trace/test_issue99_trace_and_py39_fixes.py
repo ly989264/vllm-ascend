@@ -25,10 +25,12 @@ import ast
 import importlib
 import json
 import os
+import subprocess
 import threading
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import msgspec
 import pytest
@@ -107,8 +109,134 @@ def test_repro_5a_msgspec_struct_ipc_preserves_matching_enginecore_and_worker_st
     engine_key = profile_line.split("|")[-1]
     main_key = main_line.split("|")[-1]
     mtp_key = mtp_line.split("|")[-1]
-    assert engine_key and engine_key.startswith("step-")
+    assert engine_key and engine_key.startswith("core0-step-")
     assert engine_key == main_key == mtp_key
+
+
+# ---- P1-C / ADV-7: step_fingerprint DP prefix, parse_logs grouping & FIFO duplicate matching -----------
+
+
+def test_adv_7_step_fingerprint_prefix_parse_logs_no_column_explosion_and_fifo_retry(tmp_path, monkeypatch):
+    """ADV-7 / P1-C:
+    1. ``step_fingerprint`` embeds a stable ``core0-step-<hex>`` / ``dp<rank>-step-<hex>`` prefix and
+       incorporates ``scheduled_spec_decode_tokens`` / ``num_external_computed_tokens`` / block IDs.
+    2. ``parse_logs.py`` maps 50 sequential decode steps on one EngineCore (and all-``[a-f]`` hex
+       fingerprints) to exactly ONE ``decode_die_load`` column group without NaN / ``ValueError``.
+    3. Identical recompute/retry step fingerprints are paired in FIFO order via ``deque`` so attempt 2
+       never overwrites attempt 1's main/mtp timings.
+    """
+    monkeypatch.delenv("VLLM_DP_RANK", raising=False)
+    monkeypatch.delenv("VLLM_DP_SIZE", raising=False)
+
+    class _SO(msgspec.Struct):
+        total_num_scheduled_tokens: int
+        num_scheduled_tokens: dict[str, int]
+        scheduled_new_reqs: list[Any] = []
+        scheduled_cached_reqs: _MockCachedReqs | None = None
+        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        num_external_computed_tokens: int = 0
+        finished_req_ids: list[str] = []
+
+    # 1. Distinguishing fields differentiate fingerprints; DP owner sets dp<rank> prefix.
+    so_a = _SO(1, {"chatcmpl-r1": 1}, scheduled_cached_reqs=_MockCachedReqs(["chatcmpl-r1"], [10]))
+    so_b = _SO(
+        1,
+        {"chatcmpl-r1": 1},
+        scheduled_cached_reqs=_MockCachedReqs(["chatcmpl-r1"], [10]),
+        scheduled_spec_decode_tokens={"chatcmpl-r1": [42, 43]},
+    )
+    so_c = _SO(
+        1,
+        {"chatcmpl-r1": 1},
+        scheduled_cached_reqs=_MockCachedReqs(["chatcmpl-r1"], [10]),
+        num_external_computed_tokens=16,
+    )
+    fp_a = hooks.step_fingerprint(so_a)
+    fp_b = hooks.step_fingerprint(so_b)
+    fp_c = hooks.step_fingerprint(so_c)
+    assert fp_a.startswith("core0-step-")
+    assert len({fp_a, fp_b, fp_c}) == 3
+
+    dp_owner = SimpleNamespace(
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=8, data_parallel_rank=3))
+    )
+    assert hooks.step_fingerprint(so_a, owner=dp_owner).startswith("dp3-step-")
+
+    # 2. Load tools/trace/parse_logs.py with lightweight pandas/openpyxl stubs if not installed.
+    parse_logs = _load_parser()
+
+    # Check _extract_core_group_id directly on 50 sequential steps + all-[a-f] hex + legacy pid-ts.
+    sample_fps = [
+        hooks.step_fingerprint(_SO(1, {"chatcmpl-r1": 1}, scheduled_cached_reqs=_MockCachedReqs(["chatcmpl-r1"], [i])))
+        for i in range(1, 51)
+    ]
+    sample_fps.extend(["step-abcdefabcdefabcd", "step-1234567890abcdef", "core0-step-abcdefabcdefabcd"])
+
+    class _FakeStrAccessor:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def strip(self):
+            return _FakeSeries([v.strip() for v in self._vals])
+
+        def extract(self, pat, expand=False):
+            import re as _re
+
+            out = []
+            for v in self._vals:
+                m = _re.search(pat, v)
+                out.append(m.group(1) if m else None)
+            return _FakeSeries(out)
+
+    class _FakeSeries:
+        def __init__(self, vals):
+            self._vals = list(vals)
+
+        def fillna(self, other):
+            if isinstance(other, _FakeSeries):
+                return _FakeSeries([a if a is not None else b for a, b in zip(self._vals, other._vals)])
+            return _FakeSeries([a if a is not None else other for a in self._vals])
+
+        def astype(self, typ):
+            return _FakeSeries([typ(v) for v in self._vals])
+
+        @property
+        def str(self):
+            return _FakeStrAccessor(self._vals)
+
+    groups = parse_logs._extract_core_group_id(_FakeSeries(sample_fps))._vals
+    assert set(groups) == {"0"}, f"Expected single group '0' across 50+ steps & all-[a-f] hex, got {set(groups)}"
+    legacy_and_dp = parse_logs._extract_core_group_id(
+        _FakeSeries(["12345-1700000000.1", "dp4-step-abcdefabcdefabcd"])
+    )._vals
+    assert legacy_and_dp == ["12345", "4"]
+
+    # 3. FIFO duplicate fingerprint matching in _collect_engine_core_timing + _set_decode_info:
+    dup_key = fp_a
+    log_file = tmp_path / "decode_worker.log"
+    log_file.write_text(
+        "\n".join(
+            [
+                f"profile_mainmodel: decode_10.0.0.1|10.0|10.5|500.0|{dup_key}",
+                f"profile_mtpmodel: decode_10.0.0.1|10.5|10.6|100.0|{dup_key}",
+                f"profile_mainmodel: decode_10.0.0.1|20.0|20.8|800.0|{dup_key}",
+                f"profile_mtpmodel: decode_10.0.0.1|20.8|20.9|120.0|{dup_key}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    info_map = parse_logs._collect_engine_core_timing(str(tmp_path))
+    decode_lines: list[str] = []
+    base_profile = (
+        f"decode_10.0.0.1|10.0|10.6|600.0|1|128|0|[]|[]|10.0|10.6|600.0|0.1|100|90|89|1|{dup_key}"
+    )
+    parse_logs._set_decode_info(decode_lines, info_map, base_profile)
+    parse_logs._set_decode_info(decode_lines, info_map, base_profile)
+    assert len(decode_lines) == 2
+    # Attempt 1 keeps 500.0 / 100.0; Attempt 2 keeps 800.0 / 120.0 (no overwrite!).
+    assert decode_lines[0].strip().endswith("|10.0|10.5|500.0|10.5|10.6|100.0")
+    assert decode_lines[1].strip().endswith("|20.0|20.8|800.0|20.8|20.9|120.0")
 
 
 # ---- P0-10 / REPRO-5b: Default ROLE="unknown" & parse_logs.py rsplit("_", 1) ----------------------------
@@ -318,6 +446,18 @@ def test_repro_9_py39_ast_compatibility_across_servingbench_diag_modules():
         "vllm_ascend/trace/utils.py",
         "tools/trace/parse_logs.py",
     ]
+    servingbench_owned = {
+        "vllm_ascend/patch/platform/__init__.py",
+        "vllm_ascend/patch/platform/patch_servingbench_diag.py",
+        "vllm_ascend/worker/v2/step_timing.py",
+        "vllm_ascend/observability/ms_metrics/handlers/step_stage.py",
+        "vllm_ascend/distributed/kv_transfer/ascend_batch_stats.py",
+        "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/stats.py",
+        "vllm_ascend/trace/hooks.py",
+        "vllm_ascend/trace/patcher.py",
+        "vllm_ascend/trace/utils.py",
+        "tools/trace/parse_logs.py",
+    }
     violations: list[str] = []
     for rel in rel_paths:
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -331,15 +471,20 @@ def test_repro_9_py39_ast_compatibility_across_servingbench_diag_modules():
         for node in ast.walk(tree):
             if isinstance(node, ast.Match):
                 violations.append(f"{rel}:{node.lineno}: match/case")
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in ("isinstance", "issubclass")
-            ):
-                if len(node.args) >= 2 and any(
-                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr) for sub in ast.walk(node.args[1])
-                ):
-                    violations.append(f"{rel}:{node.lineno}: {node.func.id}(..., A | B)")
+            if isinstance(node, ast.Call):
+                fn = node.func
+                fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if fn_name in ("isinstance", "issubclass") and len(node.args) >= 2:
+                    if any(
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                        for sub in ast.walk(node.args[1])
+                    ):
+                        violations.append(f"{rel}:{node.lineno}: {fn_name}(..., A | B)")
+                for kw in node.keywords:
+                    if fn_name == "dataclass" and kw.arg in ("slots", "kw_only", "match_args"):
+                        violations.append(f"{rel}:{node.lineno}: dataclass({kw.arg}=...) requires Python 3.10+")
+                    if rel in servingbench_owned and fn_name == "zip" and kw.arg == "strict":
+                        violations.append(f"{rel}:{node.lineno}: zip(..., strict=...) requires Python 3.10+")
             if not has_future and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.AnnAssign)):
                 if isinstance(node, ast.AnnAssign):
                     annots = [node.annotation]
@@ -357,3 +502,49 @@ def test_repro_9_py39_ast_compatibility_across_servingbench_diag_modules():
                         break
 
     assert violations == [], f"Python 3.9 compatibility violations found: {violations}"
+
+
+def test_adv_8_1_real_python39_imports_and_instantiates_step_timing():
+    """ADV-8.1 / P1-D: Real Python 3.9 (``/usr/bin/python3``) must import ``step_timing.py`` and
+    instantiate ``AscendModelRunnerOutput`` and ``_StepEvents`` without ``TypeError`` on ``slots=True``."""
+    py39 = Path("/usr/bin/python3")
+    if not py39.exists():
+        pytest.skip("/usr/bin/python3 not available in this environment")
+    probe = """
+import importlib.util, sys, types
+from dataclasses import dataclass
+vllm_mod = types.ModuleType("vllm")
+vllm_logger = types.ModuleType("vllm.logger")
+vllm_logger.logger = types.SimpleNamespace(warning=lambda *a, **k: None, warning_once=lambda *a, **k: None)
+vllm_v1 = types.ModuleType("vllm.v1")
+vllm_outputs = types.ModuleType("vllm.v1.outputs")
+@dataclass
+class FakeMRO:
+    req_ids: list
+class FakeAsyncMRO:
+    pass
+vllm_outputs.ModelRunnerOutput = FakeMRO
+vllm_outputs.AsyncModelRunnerOutput = FakeAsyncMRO
+sys.modules.update({
+    "vllm": vllm_mod, "vllm.logger": vllm_logger,
+    "vllm.v1": vllm_v1, "vllm.v1.outputs": vllm_outputs,
+})
+spec = importlib.util.spec_from_file_location("step_timing_py39", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["step_timing_py39"] = mod
+spec.loader.exec_module(mod)
+out = mod.AscendModelRunnerOutput.from_output(FakeMRO(req_ids=["r1"]), [1, 2, 3, 4, None], [(("r1",), 4000)])
+ev = mod._StepEvents(events=[], tag="core0-step-1", req_ids=("r1",), head_us=[1, 2, 3, 4])
+assert out.ascend_step_us == [1, 2, 3, 4, None]
+assert out.ascend_backfilled_drafts == [(("r1",), 4000)]
+assert ev.req_ids == ("r1",) and ev.head_us == [1, 2, 3, 4]
+print("OK", sys.version_info[:2])
+"""
+    proc = subprocess.run(
+        [str(py39), "-B", "-c", probe, str(REPO_ROOT / "vllm_ascend/worker/v2/step_timing.py")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Python 3.9 import failed: {proc.stderr}"
+    assert proc.stdout.strip().startswith("OK ")
